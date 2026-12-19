@@ -1,6 +1,7 @@
 """Named disposable Colab sessions with a loopback SSH reverse forward."""
 
 import re
+import shlex
 import subprocess
 import time
 from collections.abc import Callable
@@ -16,8 +17,8 @@ from ..types import (
     PendingVerify,
     ReleaseResult,
 )
-from .compute_ssh import SSH
 from .remote import (
+    RemoteConfig,
     Runner,
     TunnelLease,
     checked,
@@ -34,13 +35,16 @@ from .remote import (
 
 # Planning estimates, replace with account-specific (RAM GiB, disk GiB, CU/h).
 SHAPES = {
-    "A100": (83.5, 78, 5.30),
-    "L4": (53, 78, 1.54),
-    "T4": (12.7, 78, 1.07),
-    "v5e1": (47.1, 78, 2.92),
-    "v6e1": (173, 78, 4.08),
+    "H100": (167.1, 235, 11.80),
+    "G4": (48.0, 235, 3.60),
+    "A100": (83.5, 170, 11.77),
+    "L4": (53.0, 170, 4.82),
+    "T4": (12.7, 170, 1.07),
+    "CPU": (12.7, 107, 0.08),
+    "v5e1": (47.1, 170, 2.92),
+    "v6e1": (173.0, 170, 4.08),
 }
-FIXED = {"l4", "v5e1", "v6e1"}
+FIXED = {"l4", "g4", "h100", "v5e1", "v6e1", "cpu"}
 
 
 def clean(text: str) -> str:
@@ -66,16 +70,44 @@ class ColabAdapter(TunnelLease):
         shapes: dict[str, tuple[float, float, float]] | None = None,
         high_mem: bool = False,
         timeout: float = 300,
+        provider_id: str = "colab",
+        command: tuple[str, ...] = ("colab",),
+        absence_grace_s: float = 30.0,
+        fixed_ram: tuple[str, ...] | None = None,
+        remote_root: str = RemoteConfig.remote_root,
+        python: str = RemoteConfig.python,
+        connect_timeout_s: int = RemoteConfig.connect_timeout_s,
+        forward_timeout_s: int = RemoteConfig.forward_timeout_s,
+        keepalive_interval_s: int = RemoteConfig.keepalive_interval_s,
+        keepalive_count: int = RemoteConfig.keepalive_count,
+        control_timeout_s: float = RemoteConfig.control_timeout_s,
     ):
         self.root, self.runner, self.timeout = root, runner, max(240, timeout)
         self.create_timeout_s = self.timeout
-        self.shapes = dict(shapes or SHAPES)
+        self.remote = RemoteConfig(
+            remote_root,
+            python,
+            connect_timeout_s,
+            forward_timeout_s,
+            keepalive_interval_s,
+            keepalive_count,
+            control_timeout_s,
+        )
+        self.control_timeout_s = control_timeout_s
+        if not command or absence_grace_s < 0:
+            raise ValueError("invalid Colab command or absence grace")
+        self.provider_id, self.command = provider_id, tuple(command)
+        self.absence_grace_s = absence_grace_s
+        self.shapes = dict(SHAPES if shapes is None else shapes)
+        self.fixed_ram = set(FIXED) if fixed_ram is None else {s.lower() for s in fixed_ram}
         self.high_mem = high_mem
         if high_mem and shapes is None:
-            self.shapes.update(A100=(167.1, 78, 6.77), T4=(51, 78, 1.27))
+            for model, ram, rate in (("A100", 167.1, SHAPES["A100"][2]), ("T4", 51, 1.27)):
+                if model.lower() not in self.fixed_ram:
+                    self.shapes[model] = (ram, SHAPES[model][1], rate)
 
     def usage(self) -> float | None:
-        report = clean(checked(self.runner(["colab", "usage"], timeout=30)))
+        report = clean(checked(self.runner([*self.command, "usage"], timeout=self.control_timeout_s)))
         match = re.search(
             r"(?i)(?:balance|remaining|available)(?:\s+compute units)?[^0-9\n-]*(-?[\d,.]+)", report
         )
@@ -84,9 +116,11 @@ class ColabAdapter(TunnelLease):
         return float(match[1].replace(",", "")) if match else None
 
     def offers(self, needs: HardwareNeeds) -> list[Offer]:
+        if not self.shapes:
+            return []
         balance = self.snapshot()
         return [
-            Offer("colab", model, ram, disk, "CU", rate, balance, "ephemeral", False)
+            Offer(self.provider_id, model, ram, disk, "CU", rate, balance, "ephemeral", False)
             for model, (ram, disk, rate) in self.shapes.items()
         ]
 
@@ -97,12 +131,29 @@ class ColabAdapter(TunnelLease):
             return None
 
     def sessions(self) -> set[str]:
-        output = clean(checked(self.runner(["colab", "sessions"], timeout=30)))
-        names = set(re.findall(r"(?<![\w-])orch-([A-Za-z0-9_-]+)", output))
-        for did, endpoint in re.findall(r"\[orch-([\w-]+)\]\s+(\S+)", output):
-            for slot in slots(self.root, did):
-                (slot / "endpoint").write_text(endpoint)
-        return names | {"?" + s for s in re.findall(r"\[\?\][ \t]+(\S+)", output)}
+        raw = checked(self.runner([*self.command, "sessions"], timeout=self.control_timeout_s))
+        output = clean(raw)
+        if raw.strip() and not output.strip():
+            raise OSError("missing Colab sessions report")
+        names = set()
+        for line in output.splitlines():
+            if not line.strip() or re.search(r"(?i)\bno active sessions\b", line):
+                continue
+            row = re.search(r"\[([^\]\s]+)\][ \t]+(\S+)", line)
+            if row and row[1].lower() not in {"error", "warning", "warn", "fatal", "info", "debug"}:
+                name, endpoint = row.groups()
+                if name == "?":
+                    names.add("?" + endpoint)
+                elif re.fullmatch(r"orch-[\w-]+", name):
+                    did = name[5:]
+                    names.add(did)
+                    for slot in slots(self.root, did):
+                        (slot / "endpoint").write_text(endpoint)
+            elif match := re.fullmatch(r"\s*orch-([\w-]+)\s*", line):
+                names.add(match[1])
+            else:
+                raise OSError("unrecognized Colab sessions output")
+        return names
 
     def ensure(
         self,
@@ -126,15 +177,10 @@ class ColabAdapter(TunnelLease):
         )
         if new:
             model = spec.offer.hardware
-            cmd = [
-                "colab",
-                "new",
-                "-s",
-                name,
-                "--tpu" if model.lower().startswith("v") else "--gpu",
-                model,
-            ]
-            if self.high_mem and model.lower() not in FIXED:
+            cmd = [*self.command, "new", "-s", name]
+            if model.lower() != "cpu":
+                cmd.extend(["--tpu" if model.lower().startswith("v") else "--gpu", model])
+            if self.high_mem and model.lower() not in self.fixed_ram:
                 cmd.append("--high-mem")
             timeout = min(self.timeout, stop_by - time.time())
             if timeout <= 0:
@@ -159,20 +205,23 @@ class ColabAdapter(TunnelLease):
                 self.release(did, name)
                 raise PendingVerify(name)
             ssh = [
-                *SSH,
+                *self.remote.ssh(),
                 "-o",
                 "StrictHostKeyChecking=accept-new",
                 "-o",
-                f"ProxyCommand=colab ssh --proxy-mode --rm -s {name}",
+                f"ProxyCommand={shlex.join(self.command)} ssh --proxy-mode --rm -s {name}",
             ]
-            tunnel(self.runner, ssh, "root@" + name, slot, spec, stop_by)
+            tunnel(self.runner, ssh, "root@" + name, slot, spec, stop_by, remote=self.remote)
         return EnsureResult(name, spec.offer)
 
     def inspect(self, device_lease_id: str | None = None) -> list[InspectResult]:
         sessions = self.sessions()
+        known = slots(self.root, device_lease_id)
+        for slot in known:
+            if slot.parent.name in sessions:
+                (slot / "absent").unlink(missing_ok=True)
         balance = self.snapshot()
         rows = []
-        known = slots(self.root, device_lease_id)
         if device_lease_id is None:
             for did in sessions - {s.parent.name for s in known}:
                 if not did.startswith("?"):
@@ -196,7 +245,7 @@ class ColabAdapter(TunnelLease):
                 gone = slot / "absent"
                 if not gone.exists():
                     gone.touch()
-                if time.time() - gone.stat().st_mtime > 10:
+                if time.time() - gone.stat().st_mtime >= self.absence_grace_s:
                     status = "lost"
             rows.append(
                 InspectResult(did, "orch-" + did, status, balance=balance, generation=int(slot.name))
@@ -207,7 +256,10 @@ class ColabAdapter(TunnelLease):
         did = device_lease_id
         d = lease(self.root, did)
         with slot_lock(d):
-            return self._release(d)
+            try:
+                return self._release(d)
+            except (OSError, subprocess.SubprocessError):
+                return ReleaseResult(False, warning="Colab release could not be verified")
 
     def _release(self, d: Path) -> ReleaseResult:
         did = d.name
@@ -215,10 +267,12 @@ class ColabAdapter(TunnelLease):
         sessions = self.sessions()
         known = slots(self.root, did)
         if did in sessions or any((s / "active").exists() for s in known):
-            self.runner(["colab", "stop", "-s", "orch-" + did], timeout=60)
+            stopped = self.runner(
+                [*self.command, "stop", "-s", "orch-" + did], timeout=self.control_timeout_s
+            )
             sessions = self.sessions()
-            if did in sessions:
-                return ReleaseResult(False, balance=self.snapshot())
+            if did in sessions or (stopped.returncode and any(s.startswith("?") for s in sessions)):
+                return ReleaseResult(False, balance=self.snapshot(), warning="Colab stop not confirmed")
             for slot in known:
                 (slot / "pending").unlink(missing_ok=True)
         if any((s / "uncertain").exists() for s in known):

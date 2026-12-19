@@ -90,6 +90,7 @@ CREATE TABLE IF NOT EXISTS task_leases (
     exit_code           INTEGER,
     log_gap             INTEGER NOT NULL DEFAULT 0 CHECK (log_gap IN (0, 1)),
     telemetry_json      TEXT,
+    oom_kill_baseline   INTEGER,
     last_heartbeat_at   REAL,
     created_at          REAL NOT NULL,
     started_at          REAL,
@@ -196,11 +197,13 @@ class Database:
         if os.name != "nt":
             with suppress(OSError):
                 path.parent.chmod(0o700)
-        with closing(self.connect()) as conn:
+        with closing(self.connect()) as conn, conn:
             if os.name != "nt":
                 with suppress(OSError):
                     path.chmod(0o600)
-            conn.executescript("BEGIN IMMEDIATE;" + SCHEMA + "COMMIT;")
+            conn.executescript("BEGIN IMMEDIATE;" + SCHEMA)
+            if "oom_kill_baseline" not in {r[1] for r in conn.execute("PRAGMA table_info(task_leases)")}:
+                conn.execute("ALTER TABLE task_leases ADD COLUMN oom_kill_baseline INTEGER")
 
     def connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, isolation_level=None)

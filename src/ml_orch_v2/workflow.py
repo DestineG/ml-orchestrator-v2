@@ -266,7 +266,7 @@ class WorkflowEngine:
             )
         return self.show(workflow_id)
 
-    def tick(self, workflow_id: str, *, wait: bool = False) -> Json:
+    def tick(self, workflow_id: str, *, wait: bool = False, interval: float | None = None) -> Json:
         wf = self.refresh(workflow_id)
         if wf["status"] == "active":
             for name, node in wf["nodes"].items():
@@ -286,7 +286,7 @@ class WorkflowEngine:
                         continue
         result = self.show(workflow_id)
         while wait and any(n["status"] == "running" for n in result["nodes"].values()):
-            time.sleep(0.1)
+            time.sleep(self.master.poll_delay(interval))
             result = self.refresh(workflow_id)
         return result
 

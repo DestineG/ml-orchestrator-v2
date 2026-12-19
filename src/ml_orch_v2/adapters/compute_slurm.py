@@ -20,6 +20,7 @@ from ..types import (
     ReleaseResult,
 )
 from .remote import (
+    RemoteConfig,
     Runner,
     bootstrap,
     checked,
@@ -47,11 +48,45 @@ class SlurmAdapter:
         submit_host: str | None = None,
         root: Path = Path(".ml-orch-v2/slots/slurm"),
         runner: Runner = run,
+        provider_id: str = "slurm",
+        sbatch_args: tuple[str, ...] = (),
+        gpu_count: int = 1,
+        billing_unit: str = "NONE",
+        rate_per_hour: float = 0.0,
+        remote_root: str = RemoteConfig.remote_root,
+        python: str = RemoteConfig.python,
+        connect_timeout_s: int = RemoteConfig.connect_timeout_s,
+        forward_timeout_s: int = RemoteConfig.forward_timeout_s,
+        keepalive_interval_s: int = RemoteConfig.keepalive_interval_s,
+        keepalive_count: int = RemoteConfig.keepalive_count,
+        control_timeout_s: float = RemoteConfig.control_timeout_s,
     ):
         if submit_host and (proxy_url or submit_host.startswith("-")):
             raise ValueError("configure one trusted callback route")
         self.submit_host = submit_host
-        self.offer = Offer("slurm", hardware, ram_gb, disk_gb, ownership="ephemeral", reusable=False)
+        self.remote = RemoteConfig(
+            remote_root,
+            python,
+            connect_timeout_s,
+            forward_timeout_s,
+            keepalive_interval_s,
+            keepalive_count,
+            control_timeout_s,
+        )
+        self.control_timeout_s = control_timeout_s
+        if type(gpu_count) is not int or gpu_count < 1:
+            raise ValueError("gpu_count must be positive")
+        self.gpu_count, self.sbatch_args = gpu_count, tuple(sbatch_args)
+        self.offer = Offer(
+            provider_id,
+            hardware,
+            ram_gb,
+            disk_gb,
+            billing_unit,
+            rate_per_hour,
+            ownership="ephemeral",
+            reusable=False,
+        )
         self.root, self.runner, self.partition, self.proxy_url = root, runner, partition, proxy_url
 
     def offers(self, needs: HardwareNeeds) -> list[Offer]:
@@ -73,6 +108,7 @@ class SlurmAdapter:
             seconds = max(1, math.floor(stop_by - time.time()))
             cmd = [
                 "sbatch",
+                *self.sbatch_args,
                 "--parsable",
                 "--export=NONE",
                 "--no-requeue",
@@ -83,21 +119,23 @@ class SlurmAdapter:
             if self.partition:
                 cmd.append("--partition=" + self.partition)
             if self.offer.hardware != "cpu":
-                cmd.append("--gres=gpu:" + self.offer.hardware + ":1")
+                cmd.append(f"--gres=gpu:{self.offer.hardware}:{self.gpu_count}")
             if self.proxy_url:
                 spec = replace(spec, proxy_url=self.proxy_url)
+            python = shlex.quote(self.remote.python)
             setup = ""
             if self.submit_host:
                 port = urlsplit(spec.proxy_url).port
                 if not port:
                     raise ValueError("missing submit host port")
-                setup = f"""export ML_FORWARD_PORT=$(python3 -Ic 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
-ssh -NT -o BatchMode=yes -o ExitOnForwardFailure=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -L "127.0.0.1:$ML_FORWARD_PORT:127.0.0.1:{port}" -- {shlex.quote(self.submit_host)} &
+                setup = f"""export ML_FORWARD_PORT=$({python} -Ic 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+ssh -NT -o BatchMode=yes -o ExitOnForwardFailure=yes -o ConnectTimeout={self.remote.connect_timeout_s} -o ServerAliveInterval={self.remote.keepalive_interval_s} -o ServerAliveCountMax={self.remote.keepalive_count} -L "127.0.0.1:$ML_FORWARD_PORT:127.0.0.1:{port}" -- {shlex.quote(self.submit_host)} &
 SSH_PID=$!
 trap 'kill "$SSH_PID" 2>/dev/null || true' EXIT
-python3 -I - <<'WAIT_FOR_SSH' || exit 1
+{python} -I - <<'WAIT_FOR_SSH' || exit 1
 import os,socket,time
-for attempt in range(120):
+deadline=time.monotonic()+{self.remote.forward_timeout_s!r}
+while time.monotonic()<deadline:
     try:
         with socket.create_connection(("127.0.0.1",int(os.environ["ML_FORWARD_PORT"])),timeout=.2):
             break
@@ -112,12 +150,18 @@ kill -0 "$SSH_PID" || exit 1
                 "#!/bin/sh\n"
                 + setup
                 + ("" if setup else "exec ")
-                + "python3 -I - <<'ML_ORCH_AGENT'\n"
-                + bootstrap(slot, spec, stop_by, forward=bool(setup))
+                + f"{python} -I - <<'ML_ORCH_AGENT'\n"
+                + bootstrap(
+                    slot, spec, stop_by, forward=bool(setup), remote_root=self.remote.remote_root
+                )
                 + "\nML_ORCH_AGENT\n"
             )
             try:
-                result = self.runner(cmd, input=script, timeout=max(1, create_by - time.time()))
+                result = self.runner(
+                    cmd,
+                    input=script,
+                    timeout=min(self.control_timeout_s, max(1, create_by - time.time())),
+                )
             except (OSError, subprocess.TimeoutExpired) as exc:
                 (slot / "uncertain").touch()
                 raise PendingVerify(did) from exc
@@ -150,7 +194,10 @@ kill -0 "$SSH_PID" || exit 1
     def queue(self, cluster: str = "") -> dict[tuple[str, str], tuple[str, str]]:
         scope = ["--clusters=" + cluster] if cluster else []
         text = checked(
-            self.runner(["squeue", *scope, "--me", "--noheader", "--format=%i|%j|%T"], timeout=30)
+            self.runner(
+                ["squeue", *scope, "--me", "--noheader", "--format=%i|%j|%T"],
+                timeout=self.control_timeout_s,
+            )
         )
         jobs = {}
         for line in text.splitlines():
@@ -258,7 +305,7 @@ kill -0 "$SSH_PID" || exit 1
                 (device / "released").unlink(missing_ok=True)
                 (slot / "absent").unlink(missing_ok=True)
                 scope = ["--clusters=" + cluster] if cluster else []
-                cancelled = self.runner(["scancel", *scope, job], timeout=30)
+                cancelled = self.runner(["scancel", *scope, job], timeout=self.control_timeout_s)
                 if cancelled.returncode or (cluster, job) in self.queue(cluster):
                     return ReleaseResult(False)
             elif not (device / "released").exists() and not self._absent(slot):

@@ -67,8 +67,14 @@ def interruptible(p: subprocess.Popen[bytes], cancel: threading.Event | None) ->
 class RcloneTransport:
     """gdrive://remote/path references a preconfigured local rclone remote."""
 
-    def __init__(self, command: tuple[str, ...] = ("rclone",)):
-        self.command = [*command, "--drive-skip-shortcuts"]
+    def __init__(
+        self,
+        command: tuple[str, ...] = ("rclone",),
+        metadata_timeout_s: float = 300.0,
+        extra_args: tuple[str, ...] = (),
+    ):
+        self.command = [*command, *extra_args, "--drive-skip-shortcuts"]
+        self.metadata_timeout_s = metadata_timeout_s
 
     def path(self, uri: str) -> str:
         u = urlsplit(str(canonical(uri)))
@@ -87,7 +93,7 @@ class RcloneTransport:
             interruptible(p, cancel),
         ):
             try:
-                out, err = p.communicate(timeout=120)
+                out, err = p.communicate(timeout=self.metadata_timeout_s)
             except subprocess.TimeoutExpired as exc:
                 raise TimeoutError("rclone timed out") from exc
         if p.returncode in (3, 4):
@@ -186,10 +192,22 @@ class RcloneTransport:
 
 class GDriveAdapter:
     storage_id = "gdrive"
-    _publish = threading.Lock()
+    _publish = tuple(threading.Lock() for _ in range(64))
 
-    def __init__(self, transport: DriveTransport | None = None, readonly_roots: Iterable[str] = ()):
-        self.transport = transport or RcloneTransport()
+    def __init__(
+        self,
+        transport: DriveTransport | None = None,
+        readonly_roots: Iterable[str] = (),
+        *,
+        command: tuple[str, ...] = ("rclone",),
+        metadata_timeout_s: float = 300.0,
+        extra_args: tuple[str, ...] = (),
+    ):
+        self.transport = (
+            transport
+            if transport is not None
+            else RcloneTransport(command, metadata_timeout_s, extra_args)
+        )
         self.readonly = tuple(map(canonical, readonly_roots))
 
     def guard(self, ns: str) -> str:
@@ -261,7 +279,7 @@ class GDriveAdapter:
 
                 def install() -> None:
                     nonlocal moved
-                    with self._publish:
+                    with self._publish[hash(ns) % len(self._publish)]:
                         moved = self.install(tmp, result, guard)
 
                 def discard() -> None:
@@ -269,7 +287,7 @@ class GDriveAdapter:
                         self.transport.delete(tmp)
 
                 def publish() -> None:
-                    with self._publish:
+                    with self._publish[hash(ns) % len(self._publish)]:
                         if int(self.latest(ns).get("seq", 0)) >= seq:
                             return
                         payload = json.dumps(result.ref(kind) | {"seq": seq}).encode()
@@ -340,7 +358,7 @@ class GDriveAdapter:
 
     def prune(self, namespace: str, keep_uris: frozenset[str]) -> int:
         ns = self.guard(namespace)
-        with self._publish:
+        with self._publish[hash(ns) % len(self._publish)]:
             keep = {canonical(u) for u in keep_uris}
             keep.add(join_uri(ns, "latest.json"))
             if latest := self.latest(ns).get("uri"):

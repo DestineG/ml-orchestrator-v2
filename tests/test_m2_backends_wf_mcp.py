@@ -170,7 +170,7 @@ def test_colab_503_fallback_and_late_release(tmp_path):
     commands.reject = "A100"
     adapter = ColabAdapter(root=tmp_path / "slots", runner=commands)
     with closing(LocalMaster(tmp_path, {"colab": adapter})) as m:
-        m.create_grant(Grant("g", ("colab",), budgets={"CU": Budget(10)}))
+        m.create_grant(Grant("g", ("colab",), budgets={"CU": Budget(15)}))
         run = m.submit("g", TaskSpec(("python", "test.py"), needs=HardwareNeeds(("A100", "L4"))))
         assert run["phase"] == "running" and m.leases()[0]["rate_per_hour"] == SHAPES["L4"][2]
         assert m.leases()[0]["balance_before"] == 1234.5

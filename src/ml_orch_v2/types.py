@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Self
 
 type Json = dict[str, Any]
+MAX_RECEIPT_GRACE_S = 120
 
 
 class OrchError(Exception):
@@ -92,6 +93,15 @@ class TaskSpec:
     graceful_stop_s: float | None = None
     receipt_grace_s: float = 15
     env: dict[str, str] = field(default_factory=dict)
+    input_stall_s: float = 120.0
+    heartbeat_interval_s: float = 2.0
+    checkpoint_keep: int = 3
+
+    def __post_init__(self) -> None:
+        if type(self.checkpoint_keep) is not int or self.checkpoint_keep < 1:
+            raise OrchError("checkpoint_keep must be a positive integer")
+        if not (0 < self.input_stall_s < float("inf") and 0 < self.heartbeat_interval_s < float("inf")):
+            raise OrchError("invalid transfer or heartbeat interval")
 
     @staticmethod
     def validate_fields(data: Json) -> None:

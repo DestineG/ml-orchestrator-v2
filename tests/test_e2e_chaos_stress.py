@@ -834,7 +834,7 @@ def test_colab_failure_then_l4_quoted_literal(tmp_path):
     cmds = Commands()
     adapter = ColabAdapter(root=tmp_path, runner=cmds, high_mem=True, timeout=1)
     offer = next(o for o in adapter.offers(HardwareNeeds()) if o.hardware == "L4")
-    assert offer.account_balance == 1234.5 and offer.ram_gb == 53 and offer.rate_per_hour == 1.54
+    assert offer.account_balance == 1234.5 and offer.ram_gb == 53 and offer.rate_per_hour == 4.82
     payload = "a ' \"\nML_ORCH_AGENT\n$(echo not-a-command) ; echo * & %PATH% \\"
     spec = replace(assignment(offer), task=TaskSpec(("trainer", payload)))
     now = time.time()
@@ -993,7 +993,7 @@ out = Path(os.environ['ML_OUTPUT_DIR'])
 (out/'answer').write_bytes(b'42')
 """
     spec = TaskSpec.parse(job(script, required_outputs=["missing", "directory", "answer"]))
-    with closing(LocalMaster(tmp_path, {"ssh": backend})) as master:
+    with closing(LocalMaster(tmp_path, {"ssh": backend}, poll_interval_s=0.1)) as master:
         master.create_grant(Grant("g", ("ssh",)))
         result = master.wait(master.submit("g", spec)["run"])
         assert (result["task_result"], result["reason"]) == ("failed", "MISSING_OUTPUT")
@@ -1003,7 +1003,7 @@ out = Path(os.environ['ML_OUTPUT_DIR'])
         assert master.fetch(result["run"], result["outputs"]["answer"]) == b"42"
 
 
-@pytest.mark.parametrize("failures", [2, 100])
+@pytest.mark.parametrize("failures", [5, 100])
 def test_output_transient_retry_limit_and_continuation(tmp_path, failures):
     attempts = []
 
@@ -1022,11 +1022,11 @@ for name in ('first','last'):
 """
     with closing(LocalMaster(tmp_path, storage=Unavailable())) as master:
         master.create_grant(Grant("g"))
-        spec = TaskSpec.parse(job(script, required_outputs=["first", "last"]))
+        spec = TaskSpec.parse(job(script, duration_s=60, required_outputs=["first", "last"]))
         result = master.wait(master.submit("g", spec)["run"])
-        assert attempts == [1, 1, 1]
+        assert attempts == [1] * 6
         assert master.fetch(result["run"], result["outputs"]["last"]) == b"last"
-        if failures == 2:
+        if failures == 5:
             assert result["task_result"] == "succeeded"
             assert master.fetch(result["run"], result["outputs"]["first"]) == b"first"
         else:

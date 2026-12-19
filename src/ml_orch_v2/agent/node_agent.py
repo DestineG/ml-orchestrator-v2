@@ -63,17 +63,16 @@ class Checkpoints:
     def offer(self, seq: int, file: Path) -> None:
         with self.cv:
             if seq > self.high:
-                self.high = seq
-                self.pending = (seq, file)
+                self.high, self.pending = seq, (seq, file)
                 self.cv.notify()
 
     def consume(self) -> None:
         while True:
             with self.cv:
                 self.cv.wait_for(lambda: self.deadline is not None or self.pending is not None)
-                if not self.pending:
-                    return
                 item, self.pending = self.pending, None
+                if not item:
+                    return
             try:
                 self.send(*item)
             except ERRORS as exc:
@@ -95,18 +94,17 @@ class Checkpoints:
 
 def training_env(extra: dict[str, str]) -> dict[str, str]:
     blocked = re.compile(
-        r"^(AWS|GOOGLE|GCP|AZURE|COLAB|RCLONE|ML_ORCH|SSH|CLOUD|OPENAI|GITHUB|HF|WANDB|HUGGING_?FACE)_"
-        r"|TOKEN|SECRET|PASSWORD|CREDENTIAL|API_KEY|PRIVATE_KEY|ACCESS_KEY",
-        re.IGNORECASE,
+        r"(?i)^(AWS|GOOGLE|GCP|AZURE|COLAB|RCLONE|ML_ORCH|SSH|CLOUD|OPENAI|GITHUB|HF|WANDB|HUGGING_?FACE)_"
+        r"|TOKEN|SECRET|PASSWORD|CREDENTIAL|API_KEY|PRIVATE_KEY|ACCESS_KEY"
     )
-    return {k: v for k, v in extra.items() if not blocked.search(k)}
+    safe = {"HF_HOME", "HF_HUB_OFFLINE", "WANDB_MODE", "TOKENIZERS_PARALLELISM"}
+    return {k: v for k, v in extra.items() if k in safe or not blocked.search(k)}
 
 
 def environment(root: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
-    allowed = {"PATH", "SystemRoot", "WINDIR", "LANG", "LC_ALL"}
+    allowed = {"PATH", "SystemRoot", "WINDIR", "LANG", "LC_ALL", "ROCR_VISIBLE_DEVICES", "PJRT_DEVICE"}
     allowed.update(("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "LD_LIBRARY_PATH"))
-    env = {k: os.environ[k] for k in allowed if k in os.environ}
-    env.update(training_env(extra or {}))
+    env = {k: os.environ[k] for k in allowed if k in os.environ} | training_env(extra or {})
     (root / "control").mkdir(parents=True)
     for directory in ("code", "inputs", "resume", "work", "ckpt", "out"):
         key = {"inputs": "INPUT", "out": "OUTPUT"}.get(directory, directory.upper())
@@ -124,8 +122,7 @@ def launch(command: list[str], root: Path, env: Json) -> tuple[Popen[bytes], Cal
     if sys.platform == "win32":
         import ctypes
 
-        flags = subprocess.CREATE_NEW_PROCESS_GROUP
-        proc = Popen(command, cwd=cwd, env=env, creationflags=flags, **io)
+        proc = Popen(command, cwd=cwd, env=env, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP, **io)
         kernel = ctypes.WinDLL("kernel32")
         kernel.CreateJobObjectW.restype = ctypes.c_void_p
         job = ctypes.c_void_p(kernel.CreateJobObjectW(None, None))
@@ -187,10 +184,10 @@ class Agent:
         self.slot, self.root = slot, slot / "sandbox"
         self.config, self.spec, self.stop_by = config, config["task"], config["stop_by"]
         self.env = environment(self.root, self.spec.get("env"))
-        self.grace = self.spec.get("receipt_grace_s", 15)
+        self.grace = min(120, self.spec.get("receipt_grace_s", 15))
         self.upload_timeout = max(30, self.spec.get("stall_timeout_s", 120))
         self.logs: deque[bytes] = deque(maxlen=64)
-        self.flush, self.stop = threading.Event(), threading.Event()
+        self.stop = threading.Event()
         self.kill: Callable[[], None] | None = None
 
     def request(self, route: str, data: Json | Path, timeout: float = 3) -> Json:
@@ -224,7 +221,6 @@ class Agent:
                         dest.write(chunk)
                     dest.flush()
                     evict(dest.fileno(), dest.tell())
-                data.chmod(0o444)
                 return {"sha256": digest.hexdigest()}
             return dict(json.loads(response.read()))
 
@@ -233,6 +229,23 @@ class Agent:
         if reply["generation"] != int(self.config["fence"].split(":")[1]) or reply["stop"]:
             self.stop.set()
         self.stop_by = reply["stop_by"]
+
+    def prepare(self, item: Json | None) -> None:
+        path = self.root / item["dir"] / item["name"] if item else None
+        for delay in (0.1, 0.2, 0):
+            try:
+                if not item or not path:
+                    return self.heartbeat()
+                reply = self.request("in/" + item["ref"], path, self.spec.get("input_stall_s", 120))
+                if reply["sha256"] != item["sha256"]:
+                    raise ValueError("input digest mismatch")
+                path.chmod(0o444)
+                return
+            except ERRORS as exc:
+                if path and not isinstance(exc, FileExistsError):
+                    path.unlink(missing_ok=True)
+                if not delay or getattr(exc, "errno", None) in (400, 403) or self.stop.wait(delay):
+                    raise
 
     def guard(self) -> None:
         early = self.spec.get("graceful_stop_s")
@@ -257,9 +270,7 @@ class Agent:
 
     def stream_logs(self) -> None:
         token, partial = self.config["token"], b""
-        while True:
-            self.flush.wait(0 if self.logs else 1)
-            self.flush.clear()
+        while not self.stop.wait(0 if self.logs else 0.1):
             data = b"".join(self.logs.popleft() for _ in range(min(2, len(self.logs))))
             if data:
                 combined = partial + data
@@ -271,7 +282,7 @@ class Agent:
     def deliver(self, route: str, data: Json | Path) -> None:
         output = isinstance(data, Path)
         end = time.monotonic() + (self.stop_by - time.time() if output else self.grace)
-        retries, delay = 2, 0.1
+        retries, delay = (5, 1.0) if output else (0, 0.1)
         while (left := end - time.monotonic()) > 0 and not (output and self.stop.is_set()):
             try:
                 self.request(route, data, min(left, self.upload_timeout if output else self.grace))
@@ -283,7 +294,7 @@ class Agent:
                     return
                 retries -= 1
                 time.sleep(max(0, min(delay, end - time.monotonic())))
-                delay = min(1, 2 * delay)
+                delay = min(16 if output else 1, 2 * delay)
 
     def checkpoint(self, seq: int, file: Path) -> None:
         self.request(f"out/checkpoint/{quote(file.name)}?seq={seq}", file, self.upload_timeout)
@@ -295,14 +306,13 @@ class Agent:
 
     def run(self) -> None:
         def monitor() -> None:
-            while not self.stop.wait(0.4):
+            while not self.stop.wait(self.spec.get("heartbeat_interval_s", 2.0)):
                 with suppress(Exception):
                     self.heartbeat()
 
         for job in (self.guard, monitor, self.stream_logs):
             threading.Thread(target=job, daemon=True).start()
-        tail, lock = bytearray(), threading.Lock()
-        code, gap = -1, False
+        tail, code, gap = b"", -1, False
         queue = Checkpoints(self.checkpoint)
 
         def scan() -> None:
@@ -311,27 +321,21 @@ class Agent:
                     queue.offer(int(file.name), file)
 
         try:
-            for item in self.config["files"]:
-                path = self.root / item["dir"] / item["name"]
-                if self.request("in/" + item["ref"], path, 30)["sha256"] != item["sha256"]:
-                    raise ValueError("input digest mismatch")
+            for item in (*self.config["files"], None):
+                self.prepare(item)
             for folder in ("code", "inputs", "resume"):
                 (self.root / folder).chmod(0o555)
-            self.heartbeat()
             if self.stop.is_set() or time.time() >= self.stop_by:
                 return
             proc, self.kill = launch(self.spec["command"], self.root, self.env)
 
             def drain() -> None:
+                nonlocal tail
                 assert proc.stdout
                 with proc.stdout as output:
                     while block := os.read(output.fileno(), 8192):
-                        with lock:
-                            tail.extend(block)
-                            del tail[:-TAIL]
+                        tail = (tail + block)[-TAIL:]
                         self.logs.append(block)
-                        if len(self.logs) >= 2 or len(block) >= 8192:
-                            self.flush.set()
 
             reader = threading.Thread(target=drain, daemon=True)
             reader.start()
@@ -344,15 +348,11 @@ class Agent:
             reader.join(3)
             gap = reader.is_alive()
         except ERRORS as exc:
-            with lock:
-                tail.extend(str(exc).encode())
-            gap = True
+            tail, gap = tail + str(exc).encode(), True
         finally:
             if self.kill:
                 self.kill()
-            self.flush.set()
-            with lock:
-                text = redact(tail[-TAIL:], self.config["token"])
+            text = redact(tail[-TAIL:], self.config["token"])
             receipt = {"exit_code": code, "log_gap": gap, "memory": telemetry(), "tail": text}
             while len(text.encode()) > TAIL or len(json.dumps(receipt).encode()) > 2 * TAIL:
                 receipt["tail"] = text = text[1024:]

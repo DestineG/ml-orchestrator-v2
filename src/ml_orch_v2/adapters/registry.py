@@ -3,7 +3,7 @@
 import tomllib
 from pathlib import Path
 
-from ..protocols import ComputeAdapter, StorageAdapter
+from ..protocols import ComputeAdapter, StorageAdapter, component
 from ..types import Json
 from .compute_colab import ColabAdapter
 from .compute_local import LocalProcessCompute
@@ -25,12 +25,24 @@ def targets(root: Path, config: Json | None = None) -> dict[str, ComputeAdapter]
         "mock": MockCloudCompute(root / "mock"),
     }
     config = config or {}
-    if "colab" in config:
-        result["colab"] = ColabAdapter(root=root / "colab", **config["colab"])
-    if "ssh" in config:
-        result["ssh"] = SSHAdapter(root=root / "ssh", **config["ssh"])
-    if "slurm" in config:
-        result["slurm"] = SlurmAdapter(root=root / "slurm", **config["slurm"])
+    kinds = ("colab", "ssh", "slurm")
+    entries = {kind: {**config[kind], "type": kind} for kind in kinds if kind in config}
+    for name, options in config.get("targets", {}).items():
+        if name in entries or name in result:
+            raise ValueError(f"duplicate target {name}")
+        entries[name] = options
+    for name, options in entries.items():
+        params = dict(options)
+        kind = params.pop("type", None)
+        if kind not in kinds:
+            raise ValueError(f"unknown target type {kind}")
+        slot = root / component(name)
+        if kind == "ssh":
+            result[name] = SSHAdapter(root=slot, provider_id=name, **params)
+        elif kind == "slurm":
+            result[name] = SlurmAdapter(root=slot, provider_id=name, **params)
+        else:
+            result[name] = ColabAdapter(root=slot, provider_id=name, **params)
     return result
 
 

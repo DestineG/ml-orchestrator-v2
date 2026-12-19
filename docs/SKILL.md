@@ -26,6 +26,8 @@ uv run --project . ml-orch-v2 --json run submit demo '{"command":["python","-c",
 
 A task needs an argv array in `command`. Optional `code`, `inputs` and `resume_from` take sealed refs or files inside the grant's `readonly_roots`. Stage distinct basenames. Read from `ML_CODE_DIR`, `ML_INPUT_DIR` and `ML_RESUME_DIR`. Write temporary files under `ML_WORK_DIR`, rename complete checkpoint files to `ML_CKPT_DIR/ready/<positive-sequence>`, poll `ML_STOP_FILE`, and place every `required_outputs` file under `ML_OUTPUT_DIR` before exiting 0.
 
+The input stall timeout defaults to 120 seconds (`input_stall_s`), with two retries and a fresh digest check on each download. Heartbeats default to every 2 seconds (`heartbeat_interval_s`). Keep `heartbeat_timeout_s` comfortably above that interval. Set `checkpoint_keep` to a positive integer to retain the newest checkpoints (default 3). Pinned inputs are preserved. Receipt grace is capped at 120 seconds. Paid leases still end at `stop_by`.
+
 Save this example as `flow.json`.
 
 ```json
@@ -52,10 +54,15 @@ Save this example as `flow.json`.
 Enable only needed tables in `ROOT/targets.toml`. Install and authenticate the relevant provider commands separately. Remote agents require Linux and Python 3.12+ on PATH. The sample hardware capacities and CU rates are planning inputs. Verify them against the target before authorizing paid work.
 
 ```toml
+[master]
+poll_interval_s = 5.0
+
 [colab]
+command = ["colab"]
+absence_grace_s = 30.0
 timeout = 300
 high_mem = false
-shapes = { L4 = [53, 78, 1.54] }
+# shapes = { L4 = [53, 170, 4.82] }  # Overrides the full catalog
 
 [ssh]
 host = "lab-alias"
@@ -71,12 +78,28 @@ disk_gb = 250
 partition = "gpu"
 submit_host = "login-alias"
 
+[targets.lab]
+type = "ssh"
+host = "lab-alias"
+gpus = [2]
+hardware = "L4"
+ram_gb = 53
+disk_gb = 170
+remote_root = "~/scratch/ml-orch"
+python = "/opt/ml/bin/python3"
+ssh_args = ["-p", "2222"]
+
 [gdrive]
+command = ["rclone"]
+metadata_timeout_s = 300.0
+extra_args = []
 readonly_roots = ["gdrive://research/datasets"]
 ```
 
+- Named targets use `[targets.NAME]` with `type` set to `ssh`, `slurm` or `colab`. Use the name as the provider ID. Remote waits default to 5 seconds between checks. Local and mock waits use 0.1 seconds.
+- Remote settings include `connect_timeout_s`, `forward_timeout_s`, `keepalive_interval_s`, `keepalive_count` and `control_timeout_s`. SSH and Slurm also accept `billing_unit` and `rate_per_hour`. Use `sbatch_args` and `gpu_count` for Slurm.
 - Set grant `allowed_compute` to approved provider IDs. Example paid grant settings are `{"allowed_compute":["colab"],"budgets":{"CU":{"max_total":5,"min_balance":10}}}`. Set `needs.preferences` to ordered hardware names. Inspect `plan GRANT --prefer cost` first.
-- Colab uses named disposable sessions, local `colab usage`, and OpenSSH through `colab ssh --proxy-mode`. Configure a recognized SSH key. Each shape tuple is RAM, disk and CU/hour. L4, v5e1 and v6e1 ignore high memory. Default estimates are based on [measured shapes](https://github.com/jouyang4/AgenticColab#readme). Account balance changes may include sibling jobs.
+- Colab uses named disposable sessions, local `colab usage`, and OpenSSH through `colab ssh --proxy-mode`. Configure a recognized SSH key. Each shape tuple is RAM, disk and CU/hour. By default H100, G4, L4, CPU, v5e1 and v6e1 ignore high memory. Use `fixed_ram` to override that list. A 503 permits fallback only after release is confirmed. Account balance changes may include sibling jobs.
 - SSH reserves the configured GPU set together. Verify noninteractive login, host keys and reverse loopback forwarding. Release removes only that lease's processes and generation directories.
 - Run Slurm on the submit host with `sbatch`, `squeue` and `scancel`. For distinct compute nodes configure `submit_host` for site-approved noninteractive loopback forwarding back to the submit host, or set `proxy_url` to an existing trusted tunnel endpoint. One job owns one task. Set the full duration on submission. Slurm rejects extensions and handoff.
 - Enabling Drive selects the local rclone bridge for the state directory. Configure a Drive remote named `research` locally, then use a grant with `readonly_roots` such as `["gdrive://research/datasets"]` and a disjoint `managed_output_prefix` such as `"gdrive://research/runs"`. Keep a single writer per task namespace. Do not switch storage settings while leases or refs are in use.

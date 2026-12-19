@@ -1,5 +1,6 @@
 """An attached slot is a configured set of GPUs, never the host itself."""
 
+import shlex
 from pathlib import Path
 
 from ..types import (
@@ -12,6 +13,7 @@ from ..types import (
     ReleaseResult,
 )
 from .remote import (
+    RemoteConfig,
     Runner,
     TunnelLease,
     checked,
@@ -26,8 +28,6 @@ from .remote import (
     write_marker,
 )
 
-SSH = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
-
 
 class SSHAdapter(TunnelLease):
     def __init__(
@@ -40,6 +40,17 @@ class SSHAdapter(TunnelLease):
         *,
         root: Path = Path(".ml-orch-v2/slots/ssh"),
         runner: Runner = run,
+        provider_id: str = "ssh",
+        ssh_args: tuple[str, ...] = (),
+        billing_unit: str = "NONE",
+        rate_per_hour: float = 0.0,
+        remote_root: str = RemoteConfig.remote_root,
+        python: str = RemoteConfig.python,
+        connect_timeout_s: int = RemoteConfig.connect_timeout_s,
+        forward_timeout_s: int = RemoteConfig.forward_timeout_s,
+        keepalive_interval_s: int = RemoteConfig.keepalive_interval_s,
+        keepalive_count: int = RemoteConfig.keepalive_count,
+        control_timeout_s: float = RemoteConfig.control_timeout_s,
     ):
         if (
             not host
@@ -49,7 +60,18 @@ class SSHAdapter(TunnelLease):
         ):
             raise ValueError("invalid SSH target")
         self.host, self.gpus, self.root, self.runner = host, tuple(gpus), root, runner
-        self.offer = Offer("ssh", hardware, ram_gb, disk_gb)
+        self.remote = RemoteConfig(
+            remote_root,
+            python,
+            connect_timeout_s,
+            forward_timeout_s,
+            keepalive_interval_s,
+            keepalive_count,
+            control_timeout_s,
+        )
+        self.control_timeout_s = control_timeout_s
+        self.ssh = self.remote.ssh(*ssh_args)
+        self.offer = Offer(provider_id, hardware, ram_gb, disk_gb, billing_unit, rate_per_hour)
 
     def offers(self, needs: HardwareNeeds) -> list[Offer]:
         return [self.offer]
@@ -77,7 +99,9 @@ class SSHAdapter(TunnelLease):
                 if (slot.parent / "release").exists():
                     raise CapacityUnavailable("released")
                 write_marker(owner, spec.fence)
-                tunnel(self.runner, SSH, self.host, slot, spec, stop_by, self.gpus)
+                tunnel(
+                    self.runner, self.ssh, self.host, slot, spec, stop_by, self.gpus, remote=self.remote
+                )
                 mark(slot, did)
         return EnsureResult(did, self.offer)
 
@@ -101,7 +125,7 @@ class SSHAdapter(TunnelLease):
         # outside the generation workspaces to fence a late tunnel startup.
         cleanup = f"""import os,signal,time,shutil
 from pathlib import Path
-root=Path.home()/'.ml-orch-v2'/{d.name!r}
+root=Path({self.remote.remote_root!r}).expanduser().resolve()/{d.name!r}
 root.mkdir(parents=True,exist_ok=True)
 (root/'release').touch()
 for slot in root.iterdir():
@@ -123,7 +147,21 @@ for slot in root.iterdir():
             raise SystemExit('unable to confirm process group cleanup')
     shutil.rmtree(slot)
 """
-        checked(self.runner([*SSH, "--", self.host, "python3", "-I", "-"], input=cleanup, timeout=30))
+        checked(
+            self.runner(
+                [
+                    *self.ssh,
+                    *self.remote.keepalive(),
+                    "--",
+                    self.host,
+                    shlex.quote(self.remote.python),
+                    "-I",
+                    "-",
+                ],
+                input=cleanup,
+                timeout=self.control_timeout_s,
+            )
+        )
         with slot_lock(self.root):
             (d / "released").touch()
             if owner.exists() and owner.read_text() == epoch:

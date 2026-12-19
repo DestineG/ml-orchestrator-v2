@@ -17,6 +17,7 @@ from .db import Database
 from .protocols import ComputeAdapter, GuardedStorage, StorageAdapter, canonical, component, within
 from .proxy import ScopedTransferProxy
 from .types import (
+    MAX_RECEIPT_GRACE_S,
     BalanceBelowFloor,
     BudgetExceeded,
     CapacityUnavailable,
@@ -25,6 +26,7 @@ from .types import (
     Grant,
     HardwareNeeds,
     IdempotencyConflict,
+    InspectResult,
     Json,
     Offer,
     OrchError,
@@ -85,6 +87,7 @@ class LocalMaster:
         compute: dict[str, ComputeAdapter] | None = None,
         storage: StorageAdapter | None = None,
         heartbeat_timeout_s: float = 180.0,
+        poll_interval_s: float | None = None,
     ):
         if heartbeat_timeout_s <= 0 or not math.isfinite(heartbeat_timeout_s):
             raise OrchError("invalid heartbeat timeout")
@@ -92,13 +95,19 @@ class LocalMaster:
         self.root = root.resolve()
         self.db = Database(self.root / "state.db")
         config = settings(self.root)
+        if poll_interval_s is None:
+            poll_interval_s = config.get("master", {}).get("poll_interval_s", 5.0)
+        if poll_interval_s is None or not math.isfinite(poll_interval_s) or poll_interval_s <= 0:
+            raise OrchError("invalid poll interval")
+        self.poll_interval_s = poll_interval_s
         self.compute = compute if compute is not None else targets(self.root / "slots", config)
-        for adapter in self.compute.values():
+        for provider_id, adapter in self.compute.items():
             if isinstance(adapter, ColabAdapter):
-                adapter.is_active = lambda did: bool(
+                adapter.is_active = lambda did, provider=provider_id: bool(
                     self.db.rows(
-                        "SELECT 1 FROM device_leases WHERE device_lease_id=? AND provider_id='colab' AND NOT release_requested",
+                        "SELECT 1 FROM device_leases WHERE device_lease_id=? AND provider_id=? AND NOT release_requested",
                         did,
+                        provider,
                     )
                 )
         self.storage = storage or storage_backend(config)
@@ -286,8 +295,14 @@ class LocalMaster:
         for name in spec.required_outputs:
             component(name)
         spec = replace(spec, env=training_env(spec.env))
-        raw = json.dumps(asdict(spec), sort_keys=True, allow_nan=False)
-        digest = hashlib.sha256(json.dumps([raw, reuse_device, parent]).encode()).hexdigest()
+        fields = asdict(spec)
+        raw = json.dumps(fields, sort_keys=True, allow_nan=False)
+        # Default controls must not invalidate request keys sealed by older masters.
+        for name in ("input_stall_s", "heartbeat_interval_s", "checkpoint_keep"):
+            if fields[name] == getattr(TaskSpec, name):
+                del fields[name]
+        identity = json.dumps(fields, sort_keys=True)
+        digest = hashlib.sha256(json.dumps([identity, reuse_device, parent]).encode()).hexdigest()
 
         # Replay needs neither mutable inputs nor a currently available provider.
         def replay(prior: Json | sqlite3.Row) -> Json:
@@ -422,7 +437,8 @@ class LocalMaster:
                     did, assignment, deadline, stop, reuse_device
                 )
             except CapacityUnavailable:
-                self.release(did, "CAPACITY_UNAVAILABLE")
+                if not self.release(did, "CAPACITY_UNAVAILABLE"):
+                    return self.status(run)
                 if reuse_device:
                     break
                 attempt += 1
@@ -724,7 +740,11 @@ class LocalMaster:
             result, reason = "succeeded", None
             memory = json.loads(t["telemetry_json"] or "{}")
             kills = memory.get("oom_kill") if isinstance(memory, dict) else None
-            if t["exit_code"] in (-9, 137) and type(kills) is int and kills > 0:
+            if (
+                t["exit_code"] in (-9, 137)
+                and type(kills) is int
+                and kills > (t["oom_kill_baseline"] or 0)
+            ):
                 result, reason = "failed", "OOM"
             elif state in ("lost", "oom") or not t["receipt_ref"]:
                 result, reason = "lost", "OOM" if state == "oom" else "AGENT_LOST"
@@ -761,6 +781,21 @@ class LocalMaster:
 
     def reconcile(self, now: float | None = None) -> None:
         now = time.time() if now is None else now
+        inventories: dict[str, dict[str, InspectResult]] = {}
+        failures: dict[str, Exception] = {}
+
+        def inventory(provider_id: str) -> dict[str, InspectResult]:
+            if provider_id in failures:
+                raise failures[provider_id]
+            if provider_id not in inventories:
+                try:
+                    rows = self.compute[provider_id].inspect(None)
+                except Exception as exc:
+                    failures[provider_id] = exc
+                    raise
+                inventories[provider_id] = {row.device_lease_id: row for row in rows}
+            return inventories[provider_id]
+
         for d in sorted(
             self.leases(), key=lambda row: not (row["release_requested"] or now >= row["stop_by"])
         ):
@@ -780,7 +815,9 @@ class LocalMaster:
                     # Only the attached local supervisor may drain a receipt after
                     # its independent child-kill deadline. Paid leases stop immediately.
                     grace = (
-                        min(30, json.loads(task["spec_json"]).get("receipt_grace_s", 15))
+                        min(
+                            MAX_RECEIPT_GRACE_S, json.loads(task["spec_json"]).get("receipt_grace_s", 15)
+                        )
                         if d["provider_id"] == "local" and d["phase"] == "active"
                         else 0
                     )
@@ -790,7 +827,8 @@ class LocalMaster:
                         self.release(did, "DEADLINE", gen)
                         continue
                 try:
-                    seen = self.compute[d["provider_id"]].inspect(did)
+                    # Consume this device so an old snapshot cannot trigger a second release.
+                    item = inventory(d["provider_id"]).pop(did, None)
                 except Exception:
                     task = self.db.one(
                         "SELECT * FROM task_leases WHERE device_lease_id=? AND generation=?", did, gen
@@ -804,14 +842,13 @@ class LocalMaster:
                         if now - last > timeout:
                             self.finish(d, "lost", now, heartbeat_cutoff=now - timeout)
                     raise
-                if not seen:
+                if item is None:
                     if d["phase"] == "acquiring":
                         if now >= d["create_by"] + d["visibility_grace_s"]:
                             self.release(did, "CREATE_EXPIRED", gen)
                     else:
                         self.finish(d, "lost", now)
                     continue
-                item = seen[0]
                 if item.generation is not None and item.generation != gen:
                     if now >= d["create_by"] + d["visibility_grace_s"]:
                         self.release(did, "CREATE_EXPIRED", gen)
@@ -859,9 +896,15 @@ class LocalMaster:
 
         # A create can become visible after an earlier absence proof. Only act on
         # leases owned by this database with an irreversible release decision.
-        for provider_id, provider in self.compute.items():
+        # A target with no release history cannot own a late allocation.
+        for provider in self.db.rows(
+            "SELECT DISTINCT provider_id FROM device_leases WHERE release_requested"
+        ):
+            provider_id = provider["provider_id"]
+            if provider_id not in self.compute:
+                continue
             try:
-                for instance in provider.inspect(None):
+                for instance in inventory(provider_id).values():
                     rows = self.db.rows(DEV, instance.device_lease_id)
                     if rows and rows[0]["provider_id"] == provider_id and rows[0]["release_requested"]:
                         self.release(
@@ -873,13 +916,25 @@ class LocalMaster:
             except Exception as exc:  # noqa: BLE001 - isolate inventory failures
                 self.db.event("inventory_error", {}, provider=provider_id, error=redact(str(exc)))
 
-    def wait(self, run: str) -> Json:
+    def poll_delay(self, interval: float | None = None) -> float:
+        if interval is not None:
+            if interval < 0 or not math.isfinite(interval):
+                raise OrchError("invalid poll interval")
+            return interval
+        leases = self.leases()
+        if all(d["provider_id"] in ("local", "mock") for d in leases):
+            return 0.1
+        now = time.time()
+        deadlines = [d["stop_by"] - now for d in leases if d["stop_by"] > now]
+        return min([self.poll_interval_s, *deadlines])
+
+    def wait(self, run: str, interval: float | None = None) -> Json:
         while True:
             self.reconcile()
             status = self.status(run)
             if status["phase"] == "ended":
                 return status
-            time.sleep(0.1)
+            time.sleep(self.poll_delay(interval))
 
     def logs(self, run: str, tail_bytes: int = 65536) -> Json:
         if tail_bytes < 0:

@@ -3,12 +3,13 @@
 import errno
 import json
 import re
+import shlex
 import subprocess
 import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from queue import Empty, Queue
 from tempfile import NamedTemporaryFile
@@ -16,8 +17,50 @@ from typing import Protocol
 from urllib.parse import urlsplit
 
 from ..agent.node_agent import lock_agent
-from ..types import CapacityUnavailable, EnsureSpec, PendingVerify
+from ..types import MAX_RECEIPT_GRACE_S, CapacityUnavailable, EnsureSpec, PendingVerify
 from .compute_local import AGENT
+
+
+@dataclass(frozen=True)
+class RemoteConfig:
+    remote_root: str = "~/.ml-orch-v2"
+    python: str = "python3"
+    connect_timeout_s: int = 20
+    forward_timeout_s: int = 60
+    keepalive_interval_s: int = 30
+    keepalive_count: int = 4
+    control_timeout_s: float = 60.0
+
+    def __post_init__(self) -> None:
+        if (
+            not self.remote_root
+            or not self.python
+            or any(
+                type(v) is not int or v < 0
+                for v in (self.connect_timeout_s, self.keepalive_interval_s, self.keepalive_count)
+            )
+            or min(self.connect_timeout_s, self.forward_timeout_s, self.control_timeout_s) <= 0
+        ):
+            raise ValueError("invalid remote configuration")
+
+    def keepalive(self) -> list[str]:
+        return [
+            "-o",
+            f"ServerAliveInterval={self.keepalive_interval_s}",
+            "-o",
+            f"ServerAliveCountMax={self.keepalive_count}",
+        ]
+
+    def ssh(self, *args: str) -> list[str]:
+        return [
+            "ssh",
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            f"ConnectTimeout={self.connect_timeout_s}",
+            *args,
+        ]
 
 
 class Runner(Protocol):
@@ -138,7 +181,13 @@ def mark(slot: Path, ref: str) -> None:
 
 
 def bootstrap(
-    slot: Path, spec: EnsureSpec, stop_by: float, gpus: tuple[int, ...] = (), *, forward: bool = False
+    slot: Path,
+    spec: EnsureSpec,
+    stop_by: float,
+    gpus: tuple[int, ...] = (),
+    *,
+    forward: bool = False,
+    remote_root: str = "~/.ml-orch-v2",
 ) -> str:
     config = asdict(spec)
     config["stop_by"] = stop_by
@@ -155,12 +204,14 @@ sys.stdin=io.StringIO(json.dumps(cfg))"""
     return f"""import os,sys,io,time,fcntl,json
 from pathlib import Path
 os.umask(0o077)
-root=Path.home()/'.ml-orch-v2'/{slot.parent.name!r}
+root=Path({remote_root!r}).expanduser().resolve()/{slot.parent.name!r}
 slot=root/{slot.name!r}
 slot.mkdir(parents=True,exist_ok=True)
 locks=[]
 for gpu in {gpus!r}:
-    locks.append((root.parent/f'gpu-{{gpu}}').open('a'))
+    lock_dir=Path.home()/'.ml-orch-v2'
+    lock_dir.mkdir(exist_ok=True)
+    locks.append((lock_dir/f'gpu-{{gpu}}').open('a'))
     fcntl.flock(locks[-1],fcntl.LOCK_EX|fcntl.LOCK_NB)
 os.chdir(slot)
 if os.getpgrp()!=os.getpid(): os.setpgid(0,0)
@@ -182,7 +233,12 @@ class TunnelLease:
 
 
 def run_forward(
-    command: list[str], slot: Path, spec: EnsureSpec, stop_by: float, gpus: tuple[int, ...]
+    command: list[str],
+    slot: Path,
+    spec: EnsureSpec,
+    stop_by: float,
+    gpus: tuple[int, ...],
+    remote: RemoteConfig = RemoteConfig(),
 ) -> None:
     """OpenSSH reports the port assigned by sshd on stderr before remote Python reads stdin."""
     ports: Queue[int] = Queue()
@@ -203,7 +259,7 @@ def run_forward(
         reader.start()
         try:
             try:
-                port = ports.get(timeout=max(0.01, min(30, stop_by - time.time())))
+                port = ports.get(timeout=max(0.01, min(remote.forward_timeout_s, stop_by - time.time())))
             except Empty as exc:
                 raise TimeoutError("remote port allocation") from exc
             if not 0 < port <= 65535 or (slot.parent / "release").exists():
@@ -211,13 +267,19 @@ def run_forward(
             url = urlsplit(spec.proxy_url)._replace(netloc=f"127.0.0.1:{port}")
             with child.stdin:
                 child.stdin.write(
-                    bootstrap(slot, replace(spec, proxy_url=url.geturl()), stop_by, gpus).encode()
+                    bootstrap(
+                        slot,
+                        replace(spec, proxy_url=url.geturl()),
+                        stop_by,
+                        gpus,
+                        remote_root=remote.remote_root,
+                    ).encode()
                 )
             while child.poll() is None:
                 deadline = slot / "stop_by"
                 if deadline.exists():
                     stop_by = float(deadline.read_text())
-                if time.time() >= stop_by + 30:
+                if time.time() >= stop_by + min(MAX_RECEIPT_GRACE_S, spec.task.receipt_grace_s):
                     raise TimeoutError("tunnel deadline")
                 time.sleep(0.2)
             if child.returncode:
@@ -237,23 +299,22 @@ def tunnel(
     spec: EnsureSpec,
     stop_by: float,
     gpus: tuple[int, ...] = (),
+    *,
+    remote: RemoteConfig = RemoteConfig(),
 ) -> None:
     port = urlsplit(spec.proxy_url).port
     if not port:
         raise ValueError("missing local proxy port")
     command = [
         *ssh,
+        *remote.keepalive(),
         "-o",
         "ExitOnForwardFailure=yes",
-        "-o",
-        "ServerAliveInterval=15",
-        "-o",
-        "ServerAliveCountMax=3",
         "-R",
         f"127.0.0.1:0:127.0.0.1:{port}",
         "--",
         host,
-        "python3",
+        shlex.quote(remote.python),
         "-I",
         "-",
     ]
@@ -262,9 +323,15 @@ def tunnel(
         state = "lost"
         try:
             if runner is run:
-                run_forward(command, slot, spec, stop_by, gpus)
+                run_forward(command, slot, spec, stop_by, gpus, remote)
             else:
-                checked(runner(command, input=bootstrap(slot, spec, stop_by, gpus), timeout=None))
+                checked(
+                    runner(
+                        command,
+                        input=bootstrap(slot, spec, stop_by, gpus, remote_root=remote.remote_root),
+                        timeout=None,
+                    )
+                )
             state = "finished"
         except (OSError, subprocess.SubprocessError):
             pass

@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from .agent.node_agent import redact
 from .db import Database
 from .protocols import GuardedStorage, StorageAdapter, UploadGuard, component, join_uri, staging
-from .types import Json, OrchError, PutResult, StaleLease
+from .types import MAX_RECEIPT_GRACE_S, Json, OrchError, PutResult, StaleLease
 
 BLOCK = 256 * 1024
 AUTH = """SELECT t.*,d.stop_by,g.managed_output_prefix,g.readonly_roots_json
@@ -94,7 +94,8 @@ class Request(BaseHTTPRequestHandler):
         if len(fence) != 3:
             raise StaleLease()
         receipt = self.command == "POST" and urlsplit(self.path).path == "/v1/receipt"
-        args = (*fence, time.time() - (30 if receipt else 0))
+        now = time.time()
+        args = (*fence, now - (MAX_RECEIPT_GRACE_S if receipt else 0))
         rows = list(conn.execute(AUTH, args)) if conn else self.proxy.db.rows(AUTH, *args)
         auth = self.headers.get("Authorization", "")
         if (
@@ -103,6 +104,10 @@ class Request(BaseHTTPRequestHandler):
             or not hmac.compare_digest(
                 rows[0]["token_hash"] or "", hashlib.sha256(auth[7:].encode()).hexdigest()
             )
+        ):
+            raise StaleLease()
+        if receipt and now >= rows[0]["stop_by"] + min(
+            MAX_RECEIPT_GRACE_S, json.loads(rows[0]["spec_json"]).get("receipt_grace_s", 15)
         ):
             raise StaleLease()
         return dict(rows[0])
@@ -185,10 +190,13 @@ class Request(BaseHTTPRequestHandler):
                 with db.transaction() as conn:
                     task = self.authorize(conn)
                     seen(conn)
+                    kills = value.get("oom_kill")
+                    baseline = kills if type(kills) is int and 0 <= kills < 2**63 else 0
                     conn.execute(
-                        "UPDATE task_leases SET telemetry_json=CASE WHEN receipt_ref IS NULL THEN ? ELSE telemetry_json END,last_heartbeat_at=? "
+                        "UPDATE task_leases SET oom_kill_baseline=CASE WHEN last_heartbeat_at IS NULL AND receipt_ref IS NULL THEN ? ELSE oom_kill_baseline END, "
+                        "telemetry_json=CASE WHEN receipt_ref IS NULL THEN ? ELSE telemetry_json END,last_heartbeat_at=? "
                         "WHERE task_lease_id=?",
-                        (body.decode(), time.time(), tid),
+                        (baseline, body.decode(), time.time(), tid),
                     )
                 return self.reply(
                     200,
@@ -354,14 +362,14 @@ class Request(BaseHTTPRequestHandler):
                                 )
                         raise
                 with db.transaction() as conn:
-                    # Retain the last three sequences and all pinned inputs.
+                    # Retain the requested window and all pinned inputs.
                     expired = conn.execute(
                         """DELETE FROM artifacts WHERE producer_task_lease_id=?
                         AND kind='checkpoint' AND NOT pinned AND seq < (
                             SELECT seq FROM artifacts WHERE producer_task_lease_id=?
-                            AND kind='checkpoint' ORDER BY seq DESC LIMIT 1 OFFSET 2
+                            AND kind='checkpoint' ORDER BY seq DESC LIMIT 1 OFFSET ?
                         ) RETURNING seq,artifact_ref""",
-                        (tid, tid),
+                        (tid, tid, spec.get("checkpoint_keep", 3) - 1),
                     ).fetchall()
                 for row in expired:
                     with suppress(OSError, OrchError):

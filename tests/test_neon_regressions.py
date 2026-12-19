@@ -603,7 +603,7 @@ s=socket.socket()
 s.bind(("127.0.0.1",0))
 port=s.getsockname()[1]
 assert "127.0.0.1:0:127.0.0.1:8765" in sys.argv
-assert "ServerAliveInterval=15" in sys.argv and "ServerAliveCountMax=3" in sys.argv
+assert "ServerAliveInterval=30" in sys.argv and "ServerAliveCountMax=4" in sys.argv
 print(f"Allocated port {port} for remote forward to 127.0.0.1:8765",file=sys.stderr,flush=True)
 data=sys.stdin.read()
 assert f"http://127.0.0.1:{port}" in data
