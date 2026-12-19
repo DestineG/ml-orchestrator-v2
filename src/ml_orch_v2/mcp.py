@@ -1,0 +1,177 @@
+"""Line-delimited MCP stdio. Dispatch through the same in-process actions as the CLI."""
+
+import argparse
+import json
+import sqlite3
+import sys
+from contextlib import closing
+from pathlib import Path
+
+from .cli import execute, failure
+from .master import LocalMaster
+from .types import Json, OrchError, envelope
+
+# The first identifier maps to the CLI's positional id. A ? marks an optional field.
+TOOLS = {
+    "grant_create": "grant_id spec?",
+    "grant_show": "grant_id",
+    "grant_revoke": "grant_id",
+    "plan": "grant_id spec? prefer?",
+    "run_submit": "grant_id spec key? reuse_device? wait?",
+    "run_resume": "run spec? wait?",
+    "run_status": "run",
+    "run_logs": "run tail_bytes?",
+    "run_stop": "run keep_device?",
+    "run_extend": "run seconds",
+    "run_fetch": "run ref destination",
+    "lease_list": "",
+    "lease_release": "device",
+    "lease_handoff": "device window?",
+    "events": "after?",
+    "reconcile": "",
+    "wf_create": "workflow_id grant_id spec",
+    "wf_plan": "grant_id spec",
+    "wf_show": "workflow_id",
+    "wf_patch": "workflow_id node_id spec? retry? resume?",
+    "wf_tick": "workflow_id wait?",
+    "wf_watch": "workflow_id interval?",
+}
+DEFAULTS: Json = {
+    "spec": {},
+    "prefer": "speed",
+    "key": None,
+    "reuse_device": None,
+    "wait": False,
+    "tail_bytes": 65536,
+    "keep_device": False,
+    "window": None,
+    "after": 0,
+    "retry": False,
+    "resume": False,
+    "interval": 1,
+}
+KINDS = {
+    "spec": "object",
+    "seconds": "number",
+    "window": "number",
+    "interval": "number",
+    "after": "integer",
+    "tail_bytes": "integer",
+    "wait": "boolean",
+    "keep_device": "boolean",
+    "retry": "boolean",
+    "resume": "boolean",
+}
+
+
+def schema(name: str) -> Json:
+    fields = TOOLS[name].split()
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {k.rstrip("?"): {"type": KINDS.get(k.rstrip("?"), "string")} for k in fields},
+        "required": [k for k in fields if not k.endswith("?")],
+    }
+
+
+def call(master: LocalMaster, name: str, arguments: Json) -> Json:
+    spec = schema(name)
+    if (
+        not isinstance(arguments, dict)
+        or set(spec["required"]) - arguments.keys()
+        or arguments.keys() - spec["properties"].keys()
+    ):
+        raise ValueError("invalid tool arguments")
+    for k, v in arguments.items():
+        kind = spec["properties"][k]["type"]
+        valid = {
+            "object": (dict,),
+            "number": (float, int),
+            "integer": (int,),
+            "boolean": (bool,),
+            "string": (str,),
+        }
+        if type(v) not in valid[kind]:
+            raise ValueError(f"invalid {k}")
+    values = DEFAULTS | arguments
+    primary = next(iter(TOOLS[name].split()), "")
+    cmd = name if name.startswith("wf_") else name.split("_")[-1]
+    if "destination" in values:
+        values["destination"] = Path(values["destination"])
+    args = argparse.Namespace(cmd=cmd, id=values.get(primary), **values)
+    try:
+        result = envelope(execute(master, args))
+    except (OrchError, sqlite3.Error, ValueError, KeyError, TypeError, OSError) as exc:
+        result = failure(exc)
+    return {
+        "content": [{"type": "text", "text": json.dumps(result)}],
+        "structuredContent": result,
+        "isError": not result["ok"],
+    }
+
+
+def handle(master: LocalMaster, request: Json) -> Json | None:
+    reply: Json = {"jsonrpc": "2.0", "id": request.get("id") if isinstance(request, dict) else None}
+
+    def error(code: int, message: str) -> Json:
+        return reply | {"error": {"code": code, "message": message}}
+
+    if (
+        not isinstance(request, dict)
+        or request.get("jsonrpc") != "2.0"
+        or not isinstance(request.get("method"), str)
+    ):
+        return error(-32600, "Invalid request")
+    if "id" not in request:
+        return None
+    params = request.get("params", {})
+    if not isinstance(params, dict):
+        return error(-32602, "Invalid params")
+    result: Json
+    match request["method"]:
+        case "initialize":
+            versions = ("2025-06-18", "2025-03-26", "2024-11-05")
+            version = params.get("protocolVersion")
+            result = {
+                "protocolVersion": version if version in versions else versions[0],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "ml-orch-v2", "version": "0.1.0"},
+            }
+        case "ping":
+            result = {}
+        case "tools/list":
+            result = {
+                "tools": [
+                    {"name": n, "description": n.replace("_", " "), "inputSchema": schema(n)}
+                    for n in TOOLS
+                ]
+            }
+        case "tools/call":
+            try:
+                result = call(master, params["name"], params.get("arguments", {}))
+            except (KeyError, TypeError, ValueError) as exc:
+                return error(-32602, str(exc))
+        case _:
+            return error(-32601, "Method not found")
+    return reply | {"result": result}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--root", type=Path, default=Path(".ml-orch-v2"))
+    with closing(LocalMaster(parser.parse_args().root)) as master:
+        for line in sys.stdin.buffer:
+            try:
+                response = handle(master, json.loads(line))
+            except (ValueError, UnicodeError):
+                response = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": "Parse error"},
+                }
+            if response is not None:
+                print(json.dumps(response), flush=True)
+
+
+if __name__ == "__main__":
+    main()

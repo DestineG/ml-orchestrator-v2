@@ -1,0 +1,269 @@
+"""Persist templates and dependency edges. Only dispatch resolves upstream artifacts."""
+
+import errno
+import json
+import time
+from collections.abc import Callable
+from graphlib import TopologicalSorter
+
+from .agent.node_agent import training_env
+from .master import GRANT, LocalMaster
+from .protocols import TreeCache, canonical, component, within
+from .types import ConcurrencyLimit, Json, OrchError, ReadOnlyViolationError, TaskSpec
+
+WF = "SELECT * FROM workflows WHERE workflow_id=?"
+NODES = "SELECT * FROM workflow_nodes WHERE workflow_id=? ORDER BY node_id"
+
+
+def validate(nodes: Json) -> None:
+    if not nodes:
+        raise OrchError("empty workflow")
+    graph = {}
+    for name, node in nodes.items():
+        component(name)
+        deps = node.get("deps", [])
+        if not isinstance(deps, list) or set(deps) - nodes.keys() or not node.get("command"):
+            raise OrchError(f"invalid node {name}")
+        graph[name] = deps
+        for value in [*node.get("inputs", []), node.get("code"), node.get("resume_from")]:
+            if value and value.startswith("@"):
+                source, sep, artifact = value[1:].partition("/")
+                if source not in deps or not sep or not artifact:
+                    raise OrchError(f"undeclared dependency {value}")
+    tuple(TopologicalSorter(graph).static_order())
+
+
+class WorkflowEngine:
+    def __init__(self, master: LocalMaster):
+        self.master, self.db = master, master.db
+
+    def plan(self, grant_id: str, nodes: Json) -> Json:
+        grant = self.db.one(GRANT, grant_id)
+        allowed = [canonical(r) for r in json.loads(grant["readonly_roots_json"])]
+        cache = TreeCache(self.master.storage)
+        result = {}
+        for name, template in nodes.items():
+            if not isinstance(template, dict):
+                raise OrchError("expected node template")
+            spec = template.copy()
+            if "env" in spec:
+                spec["env"] = training_env(spec["env"])
+            inputs = list(spec.get("inputs", []))
+            for root in spec.pop("input_roots", []):
+                if not any(within(canonical(root), r) for r in allowed):
+                    raise ReadOnlyViolationError(root)
+                inputs.extend(obj.uri for obj in cache.list_tree(root))
+            spec["inputs"] = list(dict.fromkeys(inputs))
+            result[name] = spec
+        validate(result)
+        return result
+
+    def create(self, workflow_id: str, grant_id: str, nodes: Json) -> Json:
+        nodes = self.plan(grant_id, nodes)
+        now = time.time()
+        with self.db.transaction() as c:
+            c.execute(
+                "INSERT INTO workflows VALUES(?,?,?,'active',?,?)",
+                (workflow_id, grant_id, workflow_id, now, now),
+            )
+            for name, spec in nodes.items():
+                deps = spec.pop("deps", [])
+                c.execute(
+                    """INSERT INTO workflow_nodes(workflow_id,node_id,deps_json,spec_template_json,updated_at)
+                              VALUES(?,?,?,?,?)""",
+                    (workflow_id, name, json.dumps(deps), json.dumps(spec), now),
+                )
+        return self.show(workflow_id)
+
+    def show(self, workflow_id: str) -> Json:
+        wf = self.db.one(WF, workflow_id)
+        wf["nodes"] = {
+            n["node_id"]: {
+                "status": n["status"],
+                "run": n["active_run_id"],
+                "task_lease": n["active_task_lease_id"],
+                "outputs": json.loads(n["resolved_outputs_json"] or "{}"),
+                "spec": json.loads(n["spec_template_json"]) | {"deps": json.loads(n["deps_json"])},
+            }
+            for n in self.db.rows(NODES, workflow_id)
+        }
+        return wf
+
+    def patch(
+        self, workflow_id: str, node_id: str, changes: Json, *, retry: bool = False, resume: bool = False
+    ) -> Json:
+        if retry and resume:
+            raise OrchError("choose either retry or resume")
+        wf = self.show(workflow_id)
+        node = wf["nodes"][node_id]
+        expected = "failed" if retry or resume else "pending"
+        if node["status"] != expected:
+            raise OrchError(f"node must be {expected}")
+        update = node["spec"] | changes
+        if resume:
+            update["resume_from"] = self.master.status(node["run"])["checkpoint"]
+            if not update["resume_from"]:
+                raise OrchError("missing checkpoint")
+        if retry or resume:
+            grant = self.db.one(GRANT, wf["grant_id"])
+            parent = node["run"]
+            count = 0
+            while parent:
+                count += 1
+                parent = self.db.one("SELECT parent_run_id FROM task_leases WHERE run_id=?", parent)[
+                    "parent_run_id"
+                ]
+            if count > grant["max_retries_per_run"]:
+                raise OrchError("retry limit")
+        plans = self.plan(
+            wf["grant_id"], {k: update if k == node_id else v["spec"] for k, v in wf["nodes"].items()}
+        )
+        spec = plans[node_id]
+        now = time.time()
+        with self.db.transaction() as c:
+            if c.execute(WF, (workflow_id,)).fetchone()["updated_at"] != wf["updated_at"]:
+                raise OrchError("workflow changed")
+            changed = c.execute(
+                """UPDATE workflow_nodes SET deps_json=?,spec_template_json=?,status='pending',
+                active_task_lease_id=NULL,resolved_outputs_json=NULL,updated_at=?
+                WHERE workflow_id=? AND node_id=? AND status=?""",
+                (
+                    json.dumps(spec.pop("deps", [])),
+                    json.dumps(spec),
+                    now,
+                    workflow_id,
+                    node_id,
+                    expected,
+                ),
+            )
+            if not changed.rowcount:
+                raise OrchError("node already dispatched")
+            c.execute(
+                "UPDATE workflows SET status='active',updated_at=? WHERE workflow_id=?",
+                (now, workflow_id),
+            )
+        return self.show(workflow_id)
+
+    def dispatch(self, wf: Json, name: str, node: Json) -> None:
+        workflow_id = wf["workflow_id"]
+        template = node["spec"].copy()
+        if any(wf["nodes"][dep]["status"] != "succeeded" for dep in template.pop("deps")):
+            return
+
+        def resolve(ref: str) -> str:
+            if not ref.startswith("@"):
+                return ref
+            dep, key = ref[1:].split("/", 1)
+            return str(wf["nodes"][dep]["outputs"][key])
+
+        for field in ("code", "resume_from"):
+            if template.get(field):
+                template[field] = resolve(template[field])
+        template["inputs"] = [resolve(r) for r in template["inputs"]]
+        spec = TaskSpec.parse(self.master.prepare(template, wf["grant_id"]))
+        with self.db.transaction() as c:
+            if c.execute(WF, (workflow_id,)).fetchone()["updated_at"] != wf["updated_at"]:
+                return
+            # An unbound claim can be replayed after a disconnect using the same request key.
+            claim = c.execute(
+                """UPDATE workflow_nodes SET status='running' WHERE workflow_id=? AND node_id=?
+                AND active_task_lease_id IS NULL AND status IN ('pending','running') RETURNING updated_at""",
+                (workflow_id, name),
+            ).fetchone()
+            if not claim:
+                return
+        key = json.dumps([workflow_id, name, claim[0], node["run"]])
+        try:
+            run = self.master.submit(wf["grant_id"], spec, request_key=key, parent=node["run"])
+        except (OrchError, OSError):
+            with self.db.transaction() as c:
+                c.execute(
+                    """UPDATE workflow_nodes SET status='pending' WHERE workflow_id=? AND node_id=?
+                    AND active_task_lease_id IS NULL AND updated_at=?""",
+                    (workflow_id, name, claim[0]),
+                )
+            raise
+        with self.db.transaction() as c:
+            c.execute(
+                """UPDATE workflow_nodes SET active_run_id=?,active_task_lease_id=?
+                WHERE workflow_id=? AND node_id=? AND updated_at=? AND status='running'""",
+                (run["run"], run["task_lease"], workflow_id, name, claim[0]),
+            )
+
+    def refresh(self, workflow_id: str) -> Json:
+        self.master.reconcile()
+        for n in self.db.rows(NODES, workflow_id):
+            if n["status"] != "running" or not n["active_task_lease_id"]:
+                continue
+            run = self.master.status(n["active_run_id"])
+            if run["phase"] != "ended":
+                continue
+            outputs = run["outputs"].copy()
+            if run["checkpoint"]:
+                outputs["checkpoint"] = run["checkpoint"]
+            with self.db.transaction() as c:
+                c.execute(
+                    """UPDATE workflow_nodes SET status=?,resolved_outputs_json=?,updated_at=?
+                    WHERE workflow_id=? AND node_id=? AND status='running' AND active_task_lease_id=?""",
+                    (
+                        "succeeded" if run["task_result"] == "succeeded" else "failed",
+                        json.dumps(outputs),
+                        time.time(),
+                        workflow_id,
+                        n["node_id"],
+                        n["active_task_lease_id"],
+                    ),
+                )
+        with self.db.transaction() as c:
+            states = {n["status"] for n in c.execute(NODES, (workflow_id,))}
+            status = "active"
+            if states == {"succeeded"}:
+                status = "succeeded"
+            elif "failed" in states and "running" not in states:
+                status = "failed"
+            c.execute(
+                "UPDATE workflows SET status=?,updated_at=? WHERE workflow_id=? AND status!=?",
+                (status, time.time(), workflow_id, status),
+            )
+        return self.show(workflow_id)
+
+    def tick(self, workflow_id: str, *, wait: bool = False) -> Json:
+        wf = self.refresh(workflow_id)
+        if wf["status"] == "active":
+            for name, node in wf["nodes"].items():
+                if node["status"] == "pending" or (
+                    node["status"] == "running" and not node["task_lease"]
+                ):
+                    try:
+                        self.dispatch(wf, name, node)
+                    except ConcurrencyLimit:
+                        break
+        result = self.show(workflow_id)
+        while wait and any(n["status"] == "running" for n in result["nodes"].values()):
+            time.sleep(0.1)
+            result = self.refresh(workflow_id)
+        return result
+
+    def watch(
+        self, workflow_id: str, *, interval: float = 1, sleep: Callable[[float], None] = time.sleep
+    ) -> Json:
+        if interval < 0:
+            raise OrchError("invalid watch interval")
+        delay = 1.0
+        while True:
+            try:
+                wf = self.tick(workflow_id)
+            except OSError as exc:
+                if (
+                    not isinstance(exc, (ConnectionError, TimeoutError))
+                    and exc.errno not in (errno.ECONNREFUSED, errno.ECONNRESET, 10061, 10054)
+                    and getattr(exc, "winerror", None) != 10061
+                ):
+                    raise
+                sleep(delay)
+                delay = min(delay * 2, 30)
+                continue
+            if wf["status"] != "active":
+                return wf
+            delay = 1
+            sleep(interval)

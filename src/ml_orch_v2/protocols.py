@@ -148,6 +148,7 @@ class TreeCache:
         self.cache: dict[str, list[ObjectMeta]] = {}
 
     def list_tree(self, root_uri: str) -> builtins.list[ObjectMeta]:
+        root_uri = str(canonical(root_uri))
         if root_uri not in self.cache:
             self.cache[root_uri] = self.storage.list_tree(root_uri)
         return self.cache[root_uri]

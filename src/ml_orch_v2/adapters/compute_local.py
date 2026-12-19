@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -70,6 +71,8 @@ class LocalProcessCompute:
                     stderr=warnings,
                 )
             self.children[slot] = child
+            # A sibling master may observe cleanup first. Always reap our own process.
+            threading.Thread(target=child.wait, daemon=True).start()
             assert child.stdin
             with child.stdin as stream:
                 stream.write(json.dumps(asdict(spec) | {"stop_by": stop_by}).encode())
@@ -85,7 +88,9 @@ class LocalProcessCompute:
             return "absent", 0
         slot = max(slots, key=lambda p: int(p.name))
         child = self.children.get(slot)
-        if child and child.poll() is not None:
+        if child:
+            if child.poll() is None:
+                return "running", int(slot.name)
             self.children.pop(slot, None)
             if not (slot / "clean").exists():
                 (slot / "lost").touch()

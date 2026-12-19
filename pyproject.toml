@@ -6,6 +6,7 @@ dependencies = []
 
 [project.scripts]
 ml-orch-v2 = "ml_orch_v2.cli:main"
+ml-orch-v2-mcp = "ml_orch_v2.mcp:main"
 
 [build-system]
 requires = ["uv_build>=0.9,<0.12"]

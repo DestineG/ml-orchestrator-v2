@@ -9,8 +9,7 @@ import time
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from .adapters.registry import targets
-from .adapters.storage_local import LocalFSStorage
+from .adapters.registry import settings, storage_backend, targets
 from .agent.node_agent import training_env
 from .db import Database
 from .protocols import ComputeAdapter, GuardedStorage, StorageAdapter, canonical, component, within
@@ -83,8 +82,9 @@ class LocalMaster:
         self.heartbeat_timeout_s = heartbeat_timeout_s
         self.root = root.resolve()
         self.db = Database(self.root / "state.db")
-        self.compute = compute if compute is not None else targets(self.root / "slots")
-        self.storage = storage or LocalFSStorage()
+        config = settings(self.root)
+        self.compute = compute if compute is not None else targets(self.root / "slots", config)
+        self.storage = storage or storage_backend(config)
         self.proxy = ScopedTransferProxy(self.db, self.storage)
 
     def close(self) -> None:
@@ -127,10 +127,34 @@ class LocalMaster:
             grant_id,
         )
 
-    def seal(self, path: Path, kind: str) -> str:
-        path = path.resolve()
-        with path.open("rb") as f:
-            digest = hashlib.file_digest(f, "sha256").hexdigest()
+    def prepare(self, data: Json, grant_id: str) -> Json:
+        """Resolve CLI paths and workflow inputs to immutable references."""
+        g = self.db.one(GRANT, grant_id)
+        roots = [canonical(r) for r in json.loads(g["readonly_roots_json"])]
+
+        def resolve(value: str, kind: str) -> str:
+            if value.startswith("ref:"):
+                return value
+            if not any(within(canonical(value), r) for r in roots):
+                raise ReadOnlyViolationError(value)
+            return self.seal(value, kind)
+
+        spec = data.copy()
+        for key, kind in (("code", "code"), ("resume_from", "checkpoint")):
+            if spec.get(key):
+                spec[key] = resolve(spec[key], kind)
+        if "inputs" in spec:
+            spec["inputs"] = [resolve(r, "dataset") for r in spec["inputs"]]
+        return spec
+
+    def seal(self, path: Path | str, kind: str) -> str:
+        path = canonical(str(path))
+        hasher = hashlib.sha256()
+        size = 0
+        for block in self.storage.get(str(path)):
+            hasher.update(block)
+            size += len(block)
+        digest = hasher.hexdigest()
         storage_id = getattr(self.storage, "storage_id", "local")
         ref = (
             "ref:"
@@ -140,7 +164,7 @@ class LocalMaster:
             c.execute(
                 """INSERT INTO artifacts(artifact_ref,storage_id,uri,kind,sha256,size_bytes,
                       created_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(artifact_ref) DO NOTHING""",
-                (ref, storage_id, str(path), kind, digest, path.stat().st_size, time.time()),
+                (ref, storage_id, str(path), kind, digest, size, time.time()),
             )
         return ref
 
@@ -236,7 +260,11 @@ class LocalMaster:
             with self.db.transaction() as c:
                 now = time.time()
                 stop = now + spec.duration_s
-                deadline = min(stop, now + spec.create_timeout_s)
+                create_window = max(
+                    spec.create_timeout_s,
+                    getattr(self.compute[offer.provider_id], "create_timeout_s", 0),
+                )
+                deadline = min(stop, now + create_window)
                 g = c.execute(GRANT, (grant_id,)).fetchone()
                 if attempt == 1:
                     prior = c.execute(
@@ -636,7 +664,16 @@ class LocalMaster:
                               balance_after=coalesce(?,balance_after) WHERE device_lease_id=? AND generation=? AND NOT release_requested""",
                         (now, item.actual_cost, item.balance, did, gen),
                     )
+                    if item.state == "queued":
+                        c.execute(
+                            "UPDATE task_leases SET started_at=NULL,phase='queued' WHERE device_lease_id=? AND generation=? AND phase='running'",
+                            (did, gen),
+                        )
                     if item.state == "running":
+                        c.execute(
+                            "UPDATE task_leases SET started_at=?,phase='running' WHERE device_lease_id=? AND generation=? AND phase='queued'",
+                            (now, did, gen),
+                        )
                         active = c.execute(
                             """SELECT coalesce(last_heartbeat_at,started_at,created_at),spec_json
                             FROM task_leases WHERE device_lease_id=? AND generation=? AND phase!='ended'""",
@@ -649,6 +686,8 @@ class LocalMaster:
                         )
                         if now - active[0] <= timeout:
                             continue
+                if item.state == "queued":
+                    continue
                 if item.state == "running":
                     self.finish(d, "lost", now, heartbeat_cutoff=now - timeout)
                 else:

@@ -7,11 +7,14 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from .master import GRANT, LocalMaster
+from .master import GRANT, TASK, LocalMaster
 from .types import Budget, Grant, HardwareNeeds, Json, OrchError, TaskSpec, envelope
+from .workflow import WorkflowEngine
 
 
-def read(value: str) -> Json:
+def read(value: str | Json) -> Json:
+    if isinstance(value, dict):
+        return value.copy()
     data = json.loads(Path(value[1:]).read_bytes() if value.startswith("@") else value)
     if not isinstance(data, dict):
         raise OrchError("expected JSON object")
@@ -20,6 +23,23 @@ def read(value: str) -> Json:
 
 def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
     cmd, key = args.cmd, args.id
+    if cmd.startswith("wf_"):
+        engine = WorkflowEngine(m)
+        match cmd:
+            case "wf_create":
+                return engine.create(key, args.grant_id, read(args.spec))
+            case "wf_plan":
+                return engine.plan(key, read(args.spec))
+            case "wf_show":
+                return engine.show(key)
+            case "wf_tick":
+                return engine.tick(key, wait=args.wait)
+            case "wf_watch":
+                return engine.watch(key, interval=args.interval)
+            case "wf_patch":
+                return engine.patch(
+                    key, args.node_id, read(args.spec), retry=args.retry, resume=args.resume
+                )
     match cmd:
         case "create":
             config = read(args.spec)
@@ -35,18 +55,14 @@ def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
         case "handoff":
             return {"device_lease": key, "keep_warm_until": m.set_handoff(key, args.window)}
         case "submit" | "resume":
-            data = read(args.spec)
-            for field, kind in (("code", "code"), ("resume_from", "checkpoint")):
-                if data.get(field) and not data[field].startswith("ref:"):
-                    data[field] = m.seal(Path(data[field]), kind)
-            if "inputs" in data:
-                data["inputs"] = [
-                    r if r.startswith("ref:") else m.seal(Path(r), "dataset") for r in data["inputs"]
-                ]
+            grant_id = m.db.one(TASK, key)["grant_id"] if cmd == "resume" else key
+            data = m.prepare(read(args.spec), grant_id)
             if cmd == "resume":
                 run = m.resume(key, **data)
             else:
                 run = m.submit(key, TaskSpec.parse(data), args.key, args.reuse_device)
+            if not args.wait:
+                return run
             try:
                 return m.wait(run["run"])
             except KeyboardInterrupt:
@@ -77,6 +93,17 @@ def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
     raise OrchError(cmd)
 
 
+def failure(exc: Exception) -> Json:
+    return envelope(
+        error={
+            "code": getattr(exc, "code", OrchError.code),
+            "message": str(exc),
+            "retryable": getattr(exc, "retryable", False),
+            "hint": getattr(exc, "hint", OrchError.hint),
+        }
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="ml-orch-v2", description=__doc__)
     parser.add_argument("--json", action="store_true")
@@ -86,12 +113,28 @@ def main() -> int:
         "grant": "create show revoke",
         "run": "submit resume status logs stop extend fetch",
         "lease": "list handoff release",
+        "wf": "create plan show patch tick watch",
         "": "plan reconcile events",
     }.items():
         sub = commands.add_parser(group).add_subparsers(dest="cmd", required=True) if group else commands
         for name in actions.split():
             p = sub.add_parser(name)
-            p.set_defaults(id=None)
+            p.set_defaults(id=None, wait=True)
+            if group == "wf":
+                p.set_defaults(cmd="wf_" + name)
+                p.add_argument("id", help="grant ID for plan, otherwise workflow ID")
+                if name == "create":
+                    p.add_argument("grant_id")
+                if name == "patch":
+                    p.add_argument("node_id")
+                    flags = p.add_mutually_exclusive_group()
+                    flags.add_argument("--retry", action="store_true")
+                    flags.add_argument("--resume", action="store_true")
+                if name in ("create", "plan", "patch"):
+                    p.add_argument("spec", nargs="?", default="{}", help="JSON object or @file")
+                if name == "watch":
+                    p.add_argument("--interval", type=float, default=1)
+                continue
             if name not in ("events", "reconcile", "list"):
                 p.add_argument(
                     "id",
@@ -127,14 +170,7 @@ def main() -> int:
         finally:
             master.close()
     except (OrchError, sqlite3.Error, ValueError, KeyError, TypeError, OSError) as exc:
-        result = envelope(
-            error={
-                "code": getattr(exc, "code", OrchError.code),
-                "message": str(exc),
-                "retryable": getattr(exc, "retryable", False),
-                "hint": getattr(exc, "hint", OrchError.hint),
-            }
-        )
+        result = failure(exc)
     print(json.dumps(result, indent=None if args.json else 2))
     return int(not result["ok"])
 
