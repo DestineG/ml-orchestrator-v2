@@ -1,0 +1,30 @@
+[project]
+name = "ml-orchestrator-v2"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+ml-orch-v2 = "ml_orch_v2.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.9,<0.12"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "ml_orch_v2"
+
+[dependency-groups]
+dev = ["pytest>=8", "mypy>=1.13", "ruff>=0.9"]
+
+[tool.mypy]
+strict = true
+python_version = "3.12"
+mypy_path = "src"
+explicit_package_bases = true
+
+[tool.ruff]
+line-length = 105
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,235 @@
+"""One short-lived connection per operation, shared WAL across agents."""
+
+import json
+import sqlite3
+import time
+from collections.abc import Iterator
+from contextlib import closing, contextmanager, suppress
+from pathlib import Path
+from typing import Any
+
+from .types import Json, OrchError
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS grants (
+    grant_id               TEXT PRIMARY KEY,
+    name                   TEXT NOT NULL,
+    status                 TEXT NOT NULL DEFAULT 'active'
+                           CHECK (status IN ('active', 'exhausted', 'revoked')),
+    budgets_json           TEXT NOT NULL,
+    allowed_compute_json   TEXT NOT NULL,
+    readonly_roots_json    TEXT NOT NULL,
+    managed_output_prefix  TEXT NOT NULL,
+    max_concurrent_devices INTEGER NOT NULL DEFAULT 2 CHECK (max_concurrent_devices >= 1),
+    max_retries_per_run    INTEGER NOT NULL DEFAULT 3 CHECK (max_retries_per_run >= 0),
+    created_at             REAL NOT NULL,
+    expires_at             REAL
+);
+
+CREATE TABLE IF NOT EXISTS device_leases (
+    device_lease_id     TEXT PRIMARY KEY,
+    grant_id            TEXT NOT NULL REFERENCES grants(grant_id),
+    idempotency_key     TEXT UNIQUE,
+    provider_id         TEXT NOT NULL,
+    backend_ref         TEXT,
+    ownership           TEXT NOT NULL CHECK (ownership IN ('ephemeral', 'attached')),
+    reusable            INTEGER NOT NULL DEFAULT 0 CHECK (reusable IN (0, 1)),
+    generation          INTEGER NOT NULL DEFAULT 0 CHECK (generation >= 0),
+    phase               TEXT NOT NULL CHECK (phase IN ('acquiring', 'active', 'releasing', 'released')),
+    release_requested   INTEGER NOT NULL DEFAULT 0 CHECK (release_requested IN (0, 1)),
+    device_released     INTEGER NOT NULL DEFAULT 0 CHECK (device_released IN (0, 1)),
+    spec_requested_json TEXT NOT NULL,
+    spec_actual_json    TEXT,
+    billing_unit        TEXT NOT NULL DEFAULT 'NONE',
+    rate_per_hour       REAL NOT NULL DEFAULT 0.0 CHECK (rate_per_hour >= 0.0),
+    worst_case_cost     REAL NOT NULL DEFAULT 0.0 CHECK (worst_case_cost >= 0.0),
+    actual_cost         REAL CHECK (actual_cost IS NULL OR actual_cost >= 0.0),
+    balance_before      REAL,
+    balance_after       REAL,
+    create_by           REAL NOT NULL,
+    stop_by             REAL NOT NULL,
+    visibility_grace_s  REAL NOT NULL DEFAULT 120.0,
+    keep_warm_until     REAL,
+    last_seen_at        REAL,
+    created_at          REAL NOT NULL,
+    released_at         REAL,
+    release_reason      TEXT,
+    CHECK (stop_by >= create_by),
+    CHECK (device_released = 0 OR release_requested = 1)
+);
+
+CREATE INDEX IF NOT EXISTS idx_dl_grant_active
+    ON device_leases(grant_id, device_released, phase);
+CREATE INDEX IF NOT EXISTS idx_dl_provider_ref
+    ON device_leases(provider_id, backend_ref);
+CREATE INDEX IF NOT EXISTS idx_dl_reconcile
+    ON device_leases(device_released, release_requested, stop_by);
+
+CREATE TABLE IF NOT EXISTS task_leases (
+    task_lease_id       TEXT PRIMARY KEY,
+    run_id              TEXT NOT NULL,
+    parent_run_id       TEXT,
+    attempt_no          INTEGER NOT NULL DEFAULT 1 CHECK (attempt_no >= 1),
+    grant_id            TEXT NOT NULL REFERENCES grants(grant_id),
+    request_key         TEXT,
+    request_hash        TEXT,
+    device_lease_id     TEXT REFERENCES device_leases(device_lease_id),
+    generation          INTEGER,
+    phase               TEXT NOT NULL CHECK (phase IN ('queued', 'acquiring', 'running', 'finalizing', 'ended')),
+    task_result         TEXT CHECK (task_result IS NULL OR task_result IN ('succeeded', 'failed', 'stopped', 'lost')),
+    reason_code         TEXT,
+    error_message       TEXT,
+    stop_requested      INTEGER NOT NULL DEFAULT 0 CHECK (stop_requested IN (0, 1)),
+    spec_json           TEXT NOT NULL,
+    token_hash          TEXT,
+    token_revoked       INTEGER NOT NULL DEFAULT 0 CHECK (token_revoked IN (0, 1)),
+    latest_ckpt_ref     TEXT REFERENCES artifacts(artifact_ref),
+    receipt_ref         TEXT REFERENCES artifacts(artifact_ref),
+    outputs_json        TEXT,
+    exit_code           INTEGER,
+    log_gap             INTEGER NOT NULL DEFAULT 0 CHECK (log_gap IN (0, 1)),
+    telemetry_json      TEXT,
+    last_heartbeat_at   REAL,
+    created_at          REAL NOT NULL,
+    started_at          REAL,
+    ended_at            REAL,
+    UNIQUE (run_id, attempt_no),
+    CHECK ((device_lease_id IS NULL AND generation IS NULL)
+        OR (device_lease_id IS NOT NULL AND generation IS NOT NULL AND generation >= 1)),
+    CHECK ((phase = 'ended' AND task_result IS NOT NULL)
+        OR (phase != 'ended' AND task_result IS NULL))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_tl_device_gen
+    ON task_leases(device_lease_id, generation)
+    WHERE device_lease_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_tl_request_key
+    ON task_leases(grant_id, request_key)
+    WHERE request_key IS NOT NULL AND attempt_no = 1;
+CREATE INDEX IF NOT EXISTS idx_tl_run ON task_leases(run_id, attempt_no);
+CREATE INDEX IF NOT EXISTS idx_tl_active ON task_leases(phase, last_heartbeat_at);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+    artifact_ref            TEXT PRIMARY KEY,
+    storage_id              TEXT NOT NULL,
+    uri                     TEXT NOT NULL,
+    kind                    TEXT NOT NULL CHECK (kind IN ('code', 'dataset', 'env', 'checkpoint', 'receipt', 'output')),
+    sha256                  TEXT NOT NULL,
+    size_bytes              INTEGER NOT NULL CHECK (size_bytes >= 0),
+    format                  TEXT NOT NULL DEFAULT 'file',
+    producer_task_lease_id  TEXT REFERENCES task_leases(task_lease_id),
+    seq                     INTEGER CHECK (seq IS NULL OR seq >= 1),
+    pinned                  INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+    meta_json               TEXT,
+    created_at              REAL NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_art_task_kind_seq
+    ON artifacts(producer_task_lease_id, kind, seq)
+    WHERE producer_task_lease_id IS NOT NULL AND seq IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_art_storage_uri ON artifacts(storage_id, uri);
+
+CREATE TABLE IF NOT EXISTS workflows (
+    workflow_id TEXT PRIMARY KEY,
+    grant_id    TEXT NOT NULL REFERENCES grants(grant_id),
+    name        TEXT NOT NULL,
+    status      TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'succeeded', 'failed', 'stopped')),
+    created_at  REAL NOT NULL,
+    updated_at  REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workflow_nodes (
+    workflow_id           TEXT NOT NULL REFERENCES workflows(workflow_id) ON DELETE CASCADE,
+    node_id               TEXT NOT NULL,
+    deps_json             TEXT NOT NULL DEFAULT '[]',
+    spec_template_json    TEXT NOT NULL,
+    status                TEXT NOT NULL DEFAULT 'pending'
+                          CHECK (status IN ('pending', 'running', 'succeeded', 'failed', 'skipped')),
+    active_run_id         TEXT,
+    active_task_lease_id  TEXT REFERENCES task_leases(task_lease_id),
+    resolved_outputs_json TEXT,
+    updated_at            REAL NOT NULL,
+    PRIMARY KEY (workflow_id, node_id)
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    event_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts              REAL NOT NULL,
+    grant_id        TEXT,
+    run_id          TEXT,
+    device_lease_id TEXT,
+    task_lease_id   TEXT,
+    generation      INTEGER,
+    event_type      TEXT NOT NULL,
+    billing_unit    TEXT,
+    cost_delta      REAL,
+    payload_json    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ev_ts ON events(ts);
+CREATE INDEX IF NOT EXISTS idx_ev_run ON events(run_id, event_id);
+CREATE INDEX IF NOT EXISTS idx_ev_device ON events(device_lease_id, event_id);
+"""
+
+
+class Database:
+    def __init__(self, path: Path):
+        self.path = path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(self.connect()) as conn:
+            conn.executescript("BEGIN IMMEDIATE;" + SCHEMA + "COMMIT;")
+
+    def connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.executescript("""
+            PRAGMA busy_timeout=10000;
+            PRAGMA journal_mode=WAL;
+            PRAGMA foreign_keys=ON;
+            PRAGMA synchronous=NORMAL;
+        """)
+        return conn
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        with closing(self.connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+
+    def rows(self, sql: str, *params: Any) -> list[Json]:
+        with closing(self.connect()) as conn:
+            return [dict(row) for row in conn.execute(sql, params)]
+
+    def one(self, sql: str, *params: Any) -> Json:
+        rows = self.rows(sql, *params)
+        if not rows:
+            raise OrchError("Unknown id")
+        return rows[0]
+
+    def event(self, name: str, task: Json, **payload: Any) -> None:
+        # Audit failures never veto cleanup.
+        with suppress(Exception), self.transaction() as conn:
+            conn.execute(
+                """INSERT INTO events(ts,grant_id,run_id,device_lease_id,
+                task_lease_id,generation,event_type,payload_json) VALUES(?,?,?,?,?,?,?,?)""",
+                (
+                    time.time(),
+                    task.get("grant_id"),
+                    task.get("run_id"),
+                    task.get("device_lease_id"),
+                    task.get("task_lease_id"),
+                    task.get("generation"),
+                    name,
+                    json.dumps(payload),
+                ),
+            )
+
+    def events(self, after: int = 0, run: str | None = None, limit: int = 100) -> list[Json]:
+        return self.rows(
+            """SELECT * FROM events WHERE event_id>? AND (? IS NULL OR run_id=?)
+            ORDER BY event_id LIMIT ?""",
+            after,
+            run,
+            run,
+            limit,
+        )

@@ -1,0 +1,530 @@
+"""Durable decisions under BEGIN IMMEDIATE. Provider and transfer I/O outside it."""
+
+import hashlib
+import json
+import math
+import secrets
+import sqlite3
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+from .adapters.registry import targets
+from .adapters.storage_local import LocalFSStorage
+from .db import Database
+from .protocols import ComputeAdapter, GuardedStorage, StorageAdapter, canonical, component
+from .proxy import ScopedTransferProxy
+from .types import (
+    BudgetExceeded,
+    CapacityUnavailable,
+    EnsureSpec,
+    Grant,
+    HardwareNeeds,
+    Json,
+    Offer,
+    OrchError,
+    PendingVerify,
+    ReadOnlyViolationError,
+    StaleLease,
+    TaskSpec,
+)
+
+DEV = "SELECT * FROM device_leases WHERE device_lease_id=?"
+TASK = "SELECT * FROM task_leases WHERE run_id=? ORDER BY attempt_no DESC LIMIT 1"
+GRANT = "SELECT * FROM grants WHERE grant_id=?"
+
+
+def costs(conn: sqlite3.Connection, grant_id: str, unit: str) -> tuple[float, float]:
+    actual, upper = conn.execute(
+        """SELECT total(actual_cost), total(CASE
+        WHEN actual_cost IS NOT NULL OR (device_released AND backend_ref IS NULL) THEN 0
+        ELSE rate_per_hour/3600 * max(0,(CASE WHEN device_released THEN
+        min(coalesce(last_seen_at,released_at),stop_by) ELSE stop_by END)-created_at) END)
+        FROM device_leases WHERE grant_id=? AND billing_unit=?""",
+        (grant_id, unit),
+    ).fetchone()
+    return actual, upper
+
+
+def admit(conn: sqlite3.Connection, grant: sqlite3.Row, offer: Offer, seconds: float) -> float:
+    unit = offer.billing_unit
+    budget = json.loads(grant["budgets_json"]).get(unit)
+    if budget is None and unit != "NONE":
+        raise BudgetExceeded(unit)
+    actual, upper = costs(conn, grant["grant_id"], unit)
+    new = seconds / 3600 * offer.rate_per_hour
+    limit = (budget or {}).get("max_total")
+    if (limit is not None and actual + upper + new > limit) or offer.account_balance - upper - new < (
+        budget or {}
+    ).get("min_balance", 0):
+        raise BudgetExceeded(unit)
+    return new
+
+
+class LocalMaster:
+    def __init__(
+        self,
+        root: Path,
+        compute: dict[str, ComputeAdapter] | None = None,
+        storage: StorageAdapter | None = None,
+    ):
+        self.root = root.resolve()
+        self.db = Database(self.root / "state.db")
+        self.compute = compute if compute is not None else targets(self.root / "slots")
+        self.storage = storage or LocalFSStorage()
+        self.proxy = ScopedTransferProxy(self.db, self.storage)
+
+    def close(self) -> None:
+        self.proxy.close()
+
+    def create_grant(self, grant: Grant) -> None:
+        roots = [str(canonical(r)) for r in grant.readonly_roots]
+        prefix = str((self.root / grant.managed_output_prefix).resolve())
+        GuardedStorage(self.storage, prefix, roots).writable(prefix)
+        with self.db.transaction() as c:
+            c.execute(
+                """INSERT INTO grants(grant_id,name,budgets_json,allowed_compute_json,
+                readonly_roots_json,managed_output_prefix,max_concurrent_devices,max_retries_per_run,
+                created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    grant.grant_id,
+                    grant.grant_id,
+                    json.dumps(asdict(grant)["budgets"] or {}, allow_nan=False),
+                    json.dumps(grant.allowed_compute),
+                    json.dumps(roots),
+                    prefix,
+                    grant.max_concurrent_devices,
+                    grant.max_retries_per_run,
+                    time.time(),
+                    grant.expires_at,
+                ),
+            )
+
+    def revoke(self, grant_id: str) -> None:
+        with self.db.transaction() as c:
+            c.execute("UPDATE grants SET status='revoked' WHERE grant_id=?", (grant_id,))
+        for d in self.leases(grant_id):
+            self.release(d["device_lease_id"], "GRANT_REVOKED")
+
+    def leases(self, grant_id: str | None = None) -> list[Json]:
+        return self.db.rows(
+            "SELECT * FROM device_leases WHERE NOT device_released AND (? IS NULL OR grant_id=?)",
+            grant_id,
+            grant_id,
+        )
+
+    def seal(self, path: Path, kind: str) -> str:
+        path = path.resolve()
+        with path.open("rb") as f:
+            digest = hashlib.file_digest(f, "sha256").hexdigest()
+        ref = "ref:" + hashlib.sha256(json.dumps([str(path), kind, digest]).encode()).hexdigest()
+        with self.db.transaction() as c:
+            c.execute(
+                """INSERT INTO artifacts(artifact_ref,storage_id,uri,kind,sha256,size_bytes,
+                      created_at) VALUES(?,'local',?,?,?,?,?) ON CONFLICT(artifact_ref) DO NOTHING""",
+                (ref, str(path), kind, digest, path.stat().st_size, time.time()),
+            )
+        return ref
+
+    def files(self, grant: Json, spec: TaskSpec) -> tuple[Json, ...]:
+        roots = [canonical(r) for r in json.loads(grant["readonly_roots_json"])]
+        managed = canonical(grant["managed_output_prefix"])
+        files = []
+        for folder, ref in [
+            ("code", spec.code),
+            ("resume", spec.resume_from),
+            *(("inputs", r) for r in spec.inputs),
+        ]:
+            if not ref:
+                continue
+            item = self.db.one("SELECT * FROM artifacts WHERE artifact_ref=?", ref)
+            path = canonical(item["uri"])
+            own = path.is_relative_to(managed) and self.db.rows(
+                "SELECT 1 FROM task_leases WHERE task_lease_id=? AND grant_id=?",
+                item["producer_task_lease_id"],
+                grant["grant_id"],
+            )
+            if not own and not any(path.is_relative_to(root) for root in roots):
+                raise ReadOnlyViolationError(str(path))
+            if folder == "code" and item["kind"] != "code":
+                raise OrchError("expected code")
+            if folder == "resume" and item["kind"] != "checkpoint":
+                raise OrchError("expected checkpoint")
+            files.append(
+                {"dir": folder, "name": component(path.name), "ref": ref, "sha256": item["sha256"]}
+            )
+        return tuple(files)
+
+    def plan(self, grant_id: str, needs: HardwareNeeds | None = None) -> list[Offer]:
+        grant = self.db.one(GRANT, grant_id)
+        needs = needs or HardwareNeeds()
+        prefs = needs.preferences
+        offers = [
+            o
+            for provider in json.loads(grant["allowed_compute_json"])
+            for o in self.compute[provider].offers(needs)
+            if o.provider_id == provider
+            and (not prefs or o.hardware in prefs)
+            and o.ram_gb >= needs.ram_gb
+            and o.disk_gb >= needs.disk_gb
+        ]
+        return sorted(offers, key=lambda o: prefs.index(o.hardware) if prefs else 0)
+
+    def submit(
+        self,
+        grant_id: str,
+        spec: TaskSpec,
+        request_key: str | None = None,
+        reuse_device: str | None = None,
+        parent: str | None = None,
+    ) -> Json:
+        if (
+            not spec.command
+            or min(spec.duration_s, spec.create_timeout_s, spec.stall_timeout_s) <= 0
+            or not 0 <= spec.keep_warm_s <= 900
+        ):
+            raise OrchError("invalid task")
+        for name in spec.required_outputs:
+            component(name)
+        raw = json.dumps(asdict(spec), sort_keys=True, allow_nan=False)
+        digest = hashlib.sha256(json.dumps([raw, reuse_device, parent]).encode()).hexdigest()
+        grant = self.db.one(GRANT, grant_id)
+        files = self.files(grant, spec)
+        offers = self.plan(grant_id, spec.needs)
+        run = "r" + secrets.token_hex(10)
+        for attempt, offer in enumerate(offers, 1):
+            tid, token = "t" + secrets.token_hex(10), secrets.token_urlsafe(32)
+            with self.db.transaction() as c:
+                now = time.time()
+                stop = now + spec.duration_s
+                deadline = min(stop, now + spec.create_timeout_s)
+                g = c.execute(GRANT, (grant_id,)).fetchone()
+                if attempt == 1:
+                    prior = c.execute(
+                        "SELECT * FROM task_leases WHERE grant_id=? AND request_key=? AND attempt_no=1",
+                        (grant_id, request_key),
+                    ).fetchone()
+                    if prior:
+                        if prior["request_hash"] != digest:
+                            raise OrchError("idempotency key conflict")
+                        return self.status(prior["run_id"])
+                if g["status"] != "active" or (g["expires_at"] is not None and now >= g["expires_at"]):
+                    raise OrchError("inactive grant")
+                if reuse_device:
+                    did = reuse_device
+                    old = c.execute(DEV, (did,)).fetchone()
+                    if (
+                        not old
+                        or old["grant_id"] != grant_id
+                        or old["release_requested"]
+                        or not old["reusable"]
+                        or (old["keep_warm_until"] or 0) <= now
+                    ):
+                        raise StaleLease()
+                    if (
+                        offer.provider_id != old["provider_id"]
+                        or offer.hardware != json.loads(old["spec_actual_json"])["hardware"]
+                    ):
+                        continue
+                    admit(c, g, offer, 0)
+                    gen, stop = old["generation"] + 1, old["stop_by"]
+                    deadline = min(deadline, stop)
+                    c.execute(
+                        """UPDATE device_leases SET generation=?,keep_warm_until=NULL,
+                              phase='acquiring',create_by=? WHERE device_lease_id=?""",
+                        (gen, deadline, did),
+                    )
+                else:
+                    if attempt > g["max_retries_per_run"] + 1:
+                        break
+                    count = c.execute(
+                        "SELECT count(*) FROM device_leases WHERE grant_id=? AND NOT device_released",
+                        (grant_id,),
+                    ).fetchone()[0]
+                    if count >= g["max_concurrent_devices"]:
+                        raise BudgetExceeded("concurrency")
+                    if g["expires_at"] is not None and stop > g["expires_at"]:
+                        raise OrchError("grant expires before stop_by")
+                    worst = admit(c, g, offer, spec.duration_s)
+                    did, gen = "d" + secrets.token_hex(10), 1
+                    c.execute(
+                        """INSERT INTO device_leases(device_lease_id,grant_id,provider_id,
+                        ownership,reusable,generation,phase,spec_requested_json,billing_unit,rate_per_hour,
+                        worst_case_cost,balance_before,create_by,stop_by,created_at)
+                        VALUES(?,?,?,?,?,1,'acquiring',?,?,?,?,?,?,?,?)""",
+                        (
+                            did,
+                            grant_id,
+                            offer.provider_id,
+                            offer.ownership,
+                            offer.reusable,
+                            json.dumps(asdict(offer)),
+                            offer.billing_unit,
+                            offer.rate_per_hour,
+                            worst,
+                            offer.account_balance,
+                            deadline,
+                            stop,
+                            now,
+                        ),
+                    )
+                c.execute(
+                    """INSERT INTO task_leases(task_lease_id,run_id,parent_run_id,attempt_no,grant_id,
+                    request_key,request_hash,device_lease_id,generation,phase,spec_json,token_hash,created_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,'acquiring',?,?,?)""",
+                    (
+                        tid,
+                        run,
+                        parent,
+                        1 if reuse_device else attempt,
+                        grant_id,
+                        request_key,
+                        digest,
+                        did,
+                        gen,
+                        raw,
+                        hashlib.sha256(token.encode()).hexdigest(),
+                        now,
+                    ),
+                )
+                for file in files:
+                    if not c.execute(
+                        "UPDATE artifacts SET pinned=1 WHERE artifact_ref=?", (file["ref"],)
+                    ).rowcount:
+                        raise OrchError("expired input")
+            assignment = EnsureSpec(offer, spec, f"{did}:{gen}:{tid}", token, self.proxy.url, files)
+            try:
+                result = self.compute[offer.provider_id].ensure(
+                    did, assignment, deadline, stop, reuse_device
+                )
+            except CapacityUnavailable:
+                self.release(did, "CAPACITY_UNAVAILABLE")
+                if reuse_device:
+                    break
+                continue
+            except (PendingVerify, OSError):
+                self.db.event("pending_verify", self.db.one(TASK, run))
+                return self.status(run)
+            self.activate(did, gen, result.backend_ref, asdict(result.offer))
+            self.db.event("dispatch", self.db.one(TASK, run))
+            return self.status(run)
+        if self.db.rows(TASK, run):
+            return self.status(run)
+        raise CapacityUnavailable()
+
+    def activate(self, did: str, gen: int, backend: str, offer: Json) -> None:
+        with self.db.transaction() as c:
+            d = c.execute(DEV, (did,)).fetchone()
+            if d["generation"] != gen:
+                return
+            late = d["release_requested"] or time.time() >= d["stop_by"]
+            c.execute(
+                """UPDATE device_leases SET backend_ref=?,spec_actual_json=?,last_seen_at=?,
+                phase=CASE WHEN release_requested THEN phase ELSE 'active' END WHERE device_lease_id=?""",
+                (backend, json.dumps(offer), time.time(), did),
+            )
+            c.execute(
+                """UPDATE task_leases SET phase='running',started_at=? WHERE device_lease_id=?
+                      AND generation=? AND phase='acquiring'""",
+                (time.time(), did, gen),
+            )
+        if late:
+            self.release(did, "LATE_CREATE")
+
+    def status(self, run: str) -> Json:
+        t = self.db.one(TASK, run)
+        d = self.db.one(DEV, t["device_lease_id"])
+        return {
+            "v": 1,
+            "run": run,
+            "device_lease": d["device_lease_id"],
+            "task_lease": t["task_lease_id"],
+            "generation": t["generation"],
+            "phase": t["phase"],
+            "task_result": t["task_result"],
+            "reason": t["reason_code"],
+            "device_released": bool(d["device_released"]),
+            "checkpoint": t["latest_ckpt_ref"],
+            "receipt": t["receipt_ref"],
+            "exit_code": t["exit_code"],
+            "log_gap": bool(t["log_gap"]),
+            "outputs": json.loads(t["outputs_json"] or "{}"),
+            "next": "status" if not d["device_released"] else None,
+            "retry_after_s": 1,
+        }
+
+    def resume(self, run: str, **changes: object) -> Json:
+        t = self.db.one(TASK, run)
+        data = json.loads(t["spec_json"])
+        data.update(resume_from=t["latest_ckpt_ref"])
+        data.update(changes)
+        if not data["resume_from"]:
+            raise OrchError("missing checkpoint")
+        return self.submit(t["grant_id"], TaskSpec.parse(data), parent=run)
+
+    def extend(self, run: str, seconds: float) -> None:
+        t = self.db.one(TASK, run)
+        with self.db.transaction() as c:
+            d = c.execute(DEV, (t["device_lease_id"],)).fetchone()
+            g = c.execute(GRANT, (d["grant_id"],)).fetchone()
+            if (
+                d["generation"] != t["generation"]
+                or d["stop_by"] <= time.time()
+                or d["release_requested"]
+                or t["phase"] != "running"
+                or g["status"] != "active"
+                or seconds <= 0
+                or not math.isfinite(seconds)
+                or (g["expires_at"] and d["stop_by"] + seconds > g["expires_at"])
+            ):
+                raise StaleLease()
+            extra = admit(c, g, Offer(**json.loads(d["spec_actual_json"])), seconds)
+            c.execute(
+                "UPDATE device_leases SET stop_by=stop_by+?,worst_case_cost=worst_case_cost+? "
+                "WHERE device_lease_id=?",
+                (seconds, extra, d["device_lease_id"]),
+            )
+
+    def stop(self, run: str) -> bool:
+        t = self.db.one(TASK, run)
+        return self.release(t["device_lease_id"], "STOP", t["generation"])
+
+    def release(self, did: str, reason: str = "RELEASE", generation: int | None = None) -> bool:
+        with self.db.transaction() as c:
+            d = c.execute(DEV, (did,)).fetchone()
+            if not d or (generation is not None and generation != d["generation"]):
+                raise StaleLease()
+            if d["device_released"] and reason != "LATE_CREATE":
+                return True
+            c.execute(
+                """UPDATE device_leases SET release_requested=1,device_released=0,phase='releasing',
+                release_reason=coalesce(release_reason,?),keep_warm_until=NULL WHERE device_lease_id=?""",
+                (reason, did),
+            )
+            result = {"STOP": "stopped", "RELEASE": "stopped", "CAPACITY_UNAVAILABLE": "failed"}.get(
+                reason, "lost"
+            )
+            c.execute(
+                """UPDATE task_leases SET phase='ended',task_result=?,reason_code=?,token_revoked=1,
+                stop_requested=1,ended_at=?,log_gap=(receipt_ref IS NULL OR log_gap)
+                WHERE device_lease_id=? AND phase!='ended'""",
+                (result, reason, time.time(), did),
+            )
+        try:
+            proof = self.compute[d["provider_id"]].release(did, d["backend_ref"])
+        except Exception:  # noqa: BLE001 - adapter failures leave release intent for retry
+            return False
+        if proof.clean:
+            with self.db.transaction() as c:
+                c.execute(
+                    """UPDATE device_leases SET device_released=1,phase='released',
+                    released_at=coalesce(released_at,?),actual_cost=coalesce(?,actual_cost),
+                    balance_after=coalesce(?,balance_after) WHERE device_lease_id=?""",
+                    (time.time(), proof.actual_cost, proof.balance, did),
+                )
+            self.db.event("released", dict(d), reason=reason, actual_cost=proof.actual_cost)
+        return proof.clean
+
+    def finish(self, d: Json, state: str, now: float) -> None:
+        did, gen = d["device_lease_id"], d["generation"]
+        with self.db.transaction() as c:
+            t = c.execute(
+                "SELECT * FROM task_leases WHERE device_lease_id=? AND generation=?", (did, gen)
+            ).fetchone()
+            if t["phase"] == "ended":
+                return
+            outputs = {
+                Path(a["uri"]).name: a["artifact_ref"]
+                for a in c.execute(
+                    "SELECT * FROM artifacts WHERE producer_task_lease_id=? AND kind='output'",
+                    (t["task_lease_id"],),
+                )
+            }
+            spec = json.loads(t["spec_json"])
+            result, reason = "succeeded", None
+            if not t["receipt_ref"]:
+                result, reason = "lost", "OOM" if state == "oom" else "AGENT_LOST"
+            elif t["exit_code"] != 0:
+                result, reason = "failed", "EXIT_NONZERO"
+            elif set(spec["required_outputs"]) - outputs.keys():
+                result, reason = "failed", "MISSING_OUTPUT"
+            c.execute(
+                """UPDATE task_leases SET phase='ended',task_result=?,reason_code=?,token_revoked=1,
+                      ended_at=?,log_gap=(receipt_ref IS NULL OR log_gap),outputs_json=? WHERE task_lease_id=?""",
+                (result, reason, now, json.dumps(outputs), t["task_lease_id"]),
+            )
+            if result == "succeeded" and state == "finished" and d["reusable"] and spec["keep_warm_s"]:
+                c.execute(
+                    "UPDATE device_leases SET keep_warm_until=? WHERE device_lease_id=?",
+                    (min(d["stop_by"], now + spec["keep_warm_s"]), did),
+                )
+                return
+            # A crash before the provider call must still leave cleanup discoverable.
+            c.execute(
+                """UPDATE device_leases SET release_requested=1,phase='releasing',
+                        release_reason=? WHERE device_lease_id=?""",
+                (reason or "COMPLETE", did),
+            )
+        self.release(did, reason or "COMPLETE", gen)
+
+    def reconcile(self, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        for d in sorted(
+            self.leases(), key=lambda row: not (row["release_requested"] or now >= row["stop_by"])
+        ):
+            did, gen = d["device_lease_id"], d["generation"]
+            try:
+                if (
+                    d["release_requested"]
+                    or now >= d["stop_by"]
+                    or (d["keep_warm_until"] and now >= d["keep_warm_until"])
+                ):
+                    self.release(did, d["release_reason"] or "DEADLINE", gen)
+                    continue
+                if d["keep_warm_until"]:
+                    continue
+                seen = self.compute[d["provider_id"]].inspect(did)
+                if not seen:
+                    if d["phase"] == "acquiring":
+                        if now >= d["create_by"] + d["visibility_grace_s"]:
+                            self.release(did, "CREATE_EXPIRED", gen)
+                    else:
+                        self.finish(d, "lost", now)
+                    continue
+                item = seen[0]
+                if item.generation is not None and item.generation != gen:
+                    if now >= d["create_by"] + d["visibility_grace_s"]:
+                        self.release(did, "CREATE_EXPIRED", gen)
+                    continue
+                if d["phase"] == "acquiring":
+                    self.activate(did, gen, item.backend_ref, json.loads(d["spec_requested_json"]))
+                with self.db.transaction() as c:
+                    c.execute(
+                        """UPDATE device_leases SET last_seen_at=?,actual_cost=coalesce(?,actual_cost),
+                              balance_after=coalesce(?,balance_after) WHERE device_lease_id=?""",
+                        (now, item.actual_cost, item.balance, did),
+                    )
+                if item.state != "running":
+                    self.finish(d, item.state, now)
+            except Exception as exc:  # noqa: BLE001 - isolate each provider failure
+                self.db.event("reconcile_error", d, error=str(exc))
+
+    def wait(self, run: str) -> Json:
+        while True:
+            self.reconcile()
+            status = self.status(run)
+            if status["phase"] == "ended":
+                return status
+            time.sleep(0.1)
+
+    def fetch(self, run: str, ref: str) -> bytes:
+        t = self.db.one(TASK, run)
+        a = self.db.one(
+            "SELECT * FROM artifacts WHERE artifact_ref=? AND producer_task_lease_id=?",
+            ref,
+            t["task_lease_id"],
+        )
+        data = b"".join(self.storage.get(a["uri"]))
+        if hashlib.sha256(data).hexdigest() != a["sha256"]:
+            raise OrchError("digest mismatch")
+        return data
