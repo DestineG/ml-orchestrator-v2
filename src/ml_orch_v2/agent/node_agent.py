@@ -104,7 +104,7 @@ def training_env(extra: dict[str, str]) -> dict[str, str]:
 
 def environment(root: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
     allowed = {"PATH", "SystemRoot", "WINDIR", "LANG", "LC_ALL"}
-    allowed.update(("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES"))
+    allowed.update(("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "LD_LIBRARY_PATH"))
     env = {k: os.environ[k] for k in allowed if k in os.environ}
     env.update(training_env(extra or {}))
     (root / "control").mkdir(parents=True)

@@ -340,3 +340,15 @@ def test_output_retry_does_not_cross_stop_by(tmp_path, monkeypatch):
     agent = Disconnected({"task": {}, "stop_by": now + 0.05}, tmp_path)
     agent.deliver("out/output/answer?seq=1", tmp_path / "answer")
     assert attempts == pytest.approx([0.05]) and now <= agent.stop_by
+
+
+def test_environment_preserves_ld_library_path_for_cuda(tmp_path, monkeypatch):
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/usr/lib64-nvidia")
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", "/secret/key.json")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret")
+    env = node_agent.environment(tmp_path / "sb", {"MY_TOKEN": "nope", "SAFE_FLAG": "1"})
+    assert env["LD_LIBRARY_PATH"] == "/usr/lib64-nvidia"
+    assert env["SAFE_FLAG"] == "1"
+    assert "GOOGLE_APPLICATION_CREDENTIALS" not in env
+    assert "AWS_SECRET_ACCESS_KEY" not in env
+    assert "MY_TOKEN" not in env
