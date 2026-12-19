@@ -2,6 +2,7 @@ import http.client
 import json
 import os
 import threading
+import time
 from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -12,7 +13,7 @@ from ml_orch_v2.adapters.compute_mock import MockCloudCompute
 from ml_orch_v2.adapters.storage_local import LocalFSStorage
 from ml_orch_v2.agent import node_agent
 from ml_orch_v2.master import LocalMaster
-from ml_orch_v2.protocols import GuardedStorage, TreeCache
+from ml_orch_v2.protocols import GuardedStorage, TreeCache, canonical
 from ml_orch_v2.proxy import BLOCK, Progress
 from ml_orch_v2.types import Budget, Grant, ReadOnlyViolationError, TaskSpec
 
@@ -219,3 +220,99 @@ def test_atomic_storage_pagination_pin_and_cache(tmp_path):
     assert page.cursor and len(s.list(ns, cursor=page.cursor).objects) == 2
     assert s.prune(ns, frozenset([refs[0].uri])) == 1
     assert [Path(r.uri).exists() for r in refs] == [True, False, True]
+
+
+def test_receipt_only_grace_and_telemetry(scoped):
+    m, t, h, _ = scoped
+
+    def move_deadline(age):
+        now = time.time()
+        with m.db.transaction() as c:
+            c.execute("UPDATE device_leases SET create_by=?,stop_by=?", (now - 60, now - age))
+
+    receipt = b'{"exit_code":5,"memory":{"oom_kill":2}}'
+    move_deadline(10)
+    for verb, path, data in (
+        ("GET", "health", None),
+        ("POST", "logs", b"{}"),
+        ("POST", "heartbeat", b"{}"),
+        ("PUT", "out/checkpoint/1?seq=1", b"x"),
+    ):
+        assert request(m, h, verb, path, data)[0] == 403
+    assert request(m, h, "POST", "receipt", receipt)[0] == 200
+    row = m.db.one("SELECT * FROM task_leases")
+    assert json.loads(row["telemetry_json"]) == {"oom_kill": 2}
+    move_deadline(31)
+    assert request(m, h, "POST", "receipt", receipt)[0] == 403
+    move_deadline(1)
+    m.stop(t["run"])
+    assert request(m, h, "POST", "receipt", receipt)[0] == 403
+
+
+def test_receipt_preserves_heartbeat_when_memory_missing(scoped):
+    m, _t, h, _ = scoped
+    assert request(m, h, "POST", "heartbeat", b'{"oom":1}')[0] == 200
+    assert request(m, h, "POST", "receipt", b'{"exit_code":0}')[0] == 200
+    assert request(m, h, "POST", "heartbeat", b'{"oom":0}')[0] == 200
+    assert json.loads(m.db.one("SELECT telemetry_json FROM task_leases")["telemetry_json"]) == {"oom": 1}
+
+
+def test_superseded_checkpoint_never_returns_dangling_ref(scoped):
+    m, t, h, _ = scoped
+    for seq in (8, 9, 10, 2):
+        status, body = request(m, h, "PUT", f"out/checkpoint/{seq}?seq={seq}", b"data")
+        assert status == 200
+        result = json.loads(body)
+        if seq == 2:
+            assert result == {"superseded": True}
+        else:
+            assert m.fetch(t["run"], result["ref"]) == b"data"
+    assert json.loads(next(m.root.rglob("latest.json")).read_bytes())["seq"] == 10
+
+
+@pytest.mark.parametrize("scheme", ["gdrive", "s3", "r2"])
+def test_remote_storage_paths_and_guards(scheme):
+    base = f"{scheme}://bucket"
+    assert canonical(base + "/a//b/../c/") == base + "/a/c"
+    s = GuardedStorage(LocalFSStorage(), base + "/runs", [base + "/runs/ro"])
+    assert s.writable(base + "/runs/a/../ok") == base + "/runs/ok"
+    for path in (
+        base + "/runs/ro/data",
+        base + "/runs/%2E%2e/inputs",
+        base + "/runs-old",
+        base + "2/runs",
+    ):
+        with pytest.raises(ReadOnlyViolationError):
+            s.prune(path, frozenset())
+
+
+def test_storage_id_and_remote_namespace(scoped, monkeypatch):
+    m, t, h, _ = scoped
+    monkeypatch.setattr(m.storage, "storage_id", "test-cloud")
+    m.seal(m.root / "data/x", "code")
+    with m.db.transaction() as c:
+        c.execute("UPDATE grants SET managed_output_prefix='s3://bucket/runs'")
+    put = m.storage.put
+
+    def capture(ns, *args):
+        assert ns == "s3://bucket/runs/" + t["task_lease"]
+        return put(str(m.root / "managed"), *args)
+
+    monkeypatch.setattr(m.storage, "put", capture)
+    assert request(m, h, "POST", "receipt", b'{"exit_code":0}')[0] == 200
+    assert {
+        r["kind"] for r in m.db.rows("SELECT kind FROM artifacts WHERE storage_id='test-cloud'")
+    } == {"code", "receipt"}
+
+
+def test_latest_fsynced(tmp_path, monkeypatch):
+    synced = []
+    original = os.fsync
+
+    def record(fd):
+        synced.append(os.fstat(fd).st_size)
+        original(fd)
+
+    monkeypatch.setattr(os, "fsync", record)
+    LocalFSStorage().put(str(tmp_path), "checkpoint", 1, "ckpt", [b"x"])
+    assert synced == [1, (tmp_path / "latest.json").stat().st_size]

@@ -6,18 +6,19 @@ import threading
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 
-from ..protocols import Ack, canonical, component
+from ..protocols import Ack, component, local_path
 from ..types import ListPage, ObjectMeta, PutResult, ReadOnlyViolationError
 
 CHUNK = 256 * 1024
 
 
 class LocalFSStorage:
+    storage_id = "local"
     # One proxy owns each task namespace. Never hold the lock during streaming.
     commit = threading.Lock()
 
     def get(self, uri: str) -> Iterator[bytes]:
-        with canonical(uri).open("rb") as f:
+        with local_path(uri).open("rb") as f:
             while block := f.read(CHUNK):
                 yield block
 
@@ -33,7 +34,7 @@ class LocalFSStorage:
     ) -> PutResult:
         if seq < 1:
             raise ValueError("invalid sequence")
-        root = canonical(namespace)
+        root = local_path(namespace)
         target = root / component(kind) / str(seq) / component(name)
         if target.resolve() != target:
             raise ReadOnlyViolationError(name)
@@ -67,14 +68,17 @@ class LocalFSStorage:
                 if kind == "checkpoint":
                     latest = root / "latest.json"
                     if not latest.exists() or json.loads(latest.read_bytes())["seq"] < seq:
-                        temp.write_text(json.dumps(result.ref(kind) | {"seq": seq}), encoding="utf8")
+                        with temp.open("w", encoding="utf8") as pointer:
+                            json.dump(result.ref(kind) | {"seq": seq}, pointer)
+                            pointer.flush()
+                            os.fsync(pointer.fileno())
                         temp.replace(latest)
             return result
         finally:
             temp.unlink(missing_ok=True)
 
     def list_tree(self, root_uri: str) -> list[ObjectMeta]:
-        root = canonical(root_uri)
+        root = local_path(root_uri)
         return [
             ObjectMeta(str(p), p.stat().st_size)
             for p in sorted(root.rglob("*"))
@@ -84,7 +88,7 @@ class LocalFSStorage:
     def list(
         self, namespace: str, kind: str | None = None, cursor: str | None = None, limit: int = 100
     ) -> ListPage:
-        root = canonical(namespace)
+        root = local_path(namespace)
         items = [
             m
             for m in self.list_tree(str(root / component(kind) if kind else root))
@@ -93,10 +97,10 @@ class LocalFSStorage:
         return ListPage(items[:limit], items[limit - 1].uri if 0 < limit < len(items) else None)
 
     def prune(self, namespace: str, keep_uris: frozenset[str]) -> int:
-        root = canonical(namespace)
+        root = local_path(namespace)
         with self.commit:
             latest = root / "latest.json"
-            keep = {latest, *map(canonical, keep_uris)}
+            keep = {latest, *map(local_path, keep_uris)}
             if latest.exists():
                 keep.add(Path(json.loads(latest.read_bytes())["uri"]))
             remove = [Path(m.uri) for m in self.list_tree(namespace) if Path(m.uri) not in keep]

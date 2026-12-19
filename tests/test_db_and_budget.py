@@ -8,9 +8,9 @@ import pytest
 
 from ml_orch_v2.adapters.compute_mock import MockCloudCompute
 from ml_orch_v2.master import DEV, LocalMaster, costs
-from ml_orch_v2.types import Budget, BudgetExceeded, Grant, OrchError, TaskSpec
+from ml_orch_v2.types import Budget, BudgetExceeded, Grant, HardwareNeeds, OrchError, TaskSpec
 
-TASK = TaskSpec(("test",))
+TASK = TaskSpec(("test",), needs=HardwareNeeds(("H100",)))
 
 
 @pytest.fixture
@@ -147,3 +147,36 @@ def test_event_cursor_and_revocation(cloud):
     assert cloud.db.events(after=first["event_id"])[0]["event_type"] == "released"
     with pytest.raises(OrchError):
         cloud.submit("g", TASK)
+
+
+@pytest.mark.parametrize("balance,floor", [(None, 1000), (0, None), (None, None)])
+def test_optional_balance_check(cloud, balance, floor):
+    backend = cloud.compute["mock"]
+    backend.catalog = [replace(backend.catalog[0], account_balance=balance)]
+    cloud.create_grant(Grant("optional", ("mock",), budgets={"CU": Budget(5, floor)}))
+    t = cloud.submit("optional", TASK)
+    assert cloud.db.one(DEV, t["device_lease"])["balance_before"] == balance
+
+
+@pytest.mark.parametrize("budget", [Budget(2), Budget(None, 98)])
+def test_unaffordable_offers_do_not_consume_retry_or_attempt(cloud, budget):
+    backend = cloud.compute["mock"]
+    backend.faults["L4"] = "running"
+    cloud.create_grant(Grant("cheap", ("mock",), budgets={"CU": budget}, max_retries_per_run=0))
+    spec = replace(TASK, needs=HardwareNeeds(("H100", "A100", "L4")))
+    result = cloud.submit("cheap", spec, "key")
+    assert cloud.submit("cheap", spec, "key") == result
+    assert cloud.db.one("SELECT attempt_no FROM task_leases")["attempt_no"] == 1
+    assert [d["rate_per_hour"] for d in cloud.db.rows("SELECT * FROM device_leases")] == [1]
+
+
+def test_plan_order_and_disk_headroom(cloud):
+    cloud.create_grant(Grant("speed", ("mock",), budgets={"CU": Budget()}))
+    assert cloud.plan("speed")[0].hardware == "H100"
+    assert cloud.plan("speed", prefer="cost")[0].hardware == "L4"
+    assert cloud.plan("speed", HardwareNeeds(disk_gb=51), prefer="speed")[0].warnings == (
+        "DISK_HEADROOM_BELOW_2X",
+    )
+    assert not cloud.plan("speed", HardwareNeeds(disk_gb=50))[0].warnings
+    with pytest.raises(OrchError):
+        cloud.plan("g", prefer="unknown")

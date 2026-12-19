@@ -141,7 +141,7 @@ def test_expire_warm_and_invalid_inputs(master):
     assert master.status(first["run"])["device_released"]
 
 
-def test_cli_json(tmp_path):
+def cli_at(tmp_path):
     cli = ["ml-orch-v2", "--root", str(tmp_path), "--json"]
 
     def call(*args):
@@ -150,6 +150,11 @@ def test_cli_json(tmp_path):
         assert result["v"] == 1 and result["ok"] == (p.returncode == 0)
         return result
 
+    return call
+
+
+def test_cli_json(tmp_path):
+    call = cli_at(tmp_path)
     assert call("grant", "create", "g")["ok"]
     assert call("plan", "g")["data"][0]["hardware"] == "cpu"
     spec = json.dumps({"command": [sys.executable, "-c", "print('done')"]})
@@ -157,3 +162,86 @@ def test_cli_json(tmp_path):
     assert result["task_result"] == "succeeded"
     assert call("run", "logs", result["run"])["data"]["tail"].strip() == "done"
     assert call("run", "status", "unknown")["error"]["code"] == "INVALID_REQUEST"
+
+
+def test_live_redacted_logs_and_training_env(master, monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "4")
+    monkeypatch.setenv("NVIDIA_VISIBLE_DEVICES", "5")
+    secret_env = {
+        k: "bad" for k in ["AWS_REGION", "google_TEST", "COLAB_X", "RCLONE_X", "ML_ORCH_X", "MY_API_KEY"]
+    }
+    script = f"""
+import sys,time,os
+assert os.environ["CUDA_VISIBLE_DEVICES"]=="4" and os.environ["NVIDIA_VISIBLE_DEVICES"]=="5"
+assert os.environ["BATCH_SIZE"]=="9"
+assert not set({list(secret_env)!r}) & set(os.environ)
+print("password=classified",flush=True)
+print("live",file=sys.stderr,flush=True)
+time.sleep(6)
+"""
+    t = master.submit("g", task(script, env={"BATCH_SIZE": "9", **secret_env}))
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline and "live" not in master.logs(t["run"])["tail"]:
+        time.sleep(0.05)
+    assert json.loads(master.db.one(TASK, t["run"])["spec_json"])["env"] == {"BATCH_SIZE": "9"}
+    data = master.logs(t["run"])
+    assert master.status(t["run"])["phase"] == "running"
+    assert "[REDACTED]" in data["tail"] and "classified" not in data["tail"]
+    call = cli_at(master.root)
+    assert call("run", "logs", t["run"], "--tail-bytes", "3")["data"]["tail"] == data["tail"][-3:]
+    master.stop(t["run"])
+    lost = call("run", "logs", t["run"], "--tail-bytes", "0")["data"]
+    assert lost["log_gap"] and lost["tail"] == ""
+
+
+def test_cli_dynamic_handoff_after_task_only_stop(master):
+    call = cli_at(master.root)
+    t = master.submit("g", task("import time;time.sleep(30)"))
+    did = t["device_lease"]
+    assert not call("lease", "handoff", did, "--window", "901")["ok"]
+    assert call("lease", "handoff", did, "--window", "12")["data"]["keep_warm_until"] > time.time()
+    with pytest.raises(StaleLease):
+        master.submit("g", task("pass"), reuse_device=did)
+    assert call("run", "stop", t["run"], "--keep-device")["ok"]
+    result = master.wait(t["run"])
+    assert result["task_result"] == "stopped" and not result["device_released"]
+    assert master.db.one(TASK, t["run"])["token_revoked"]
+    spec = json.dumps({"command": [sys.executable, "-c", "print('second')"], "keep_warm_s": 4})
+    second = call("run", "submit", "g", spec, "--reuse-device", did)["data"]
+    assert second["generation"] == 2 and second["task_result"] == "succeeded"
+    assert call("lease", "handoff", did, "--cancel")["ok"]
+    assert not master.leases()
+
+
+def test_cancel_handoff_during_active_task(master):
+    t = master.submit("g", task("import time; time.sleep(.3)", keep_warm_s=10))
+    did = t["device_lease"]
+    master.set_handoff(did, 5)
+    master.set_handoff(did, None)
+    result = master.wait(t["run"])
+    assert result["device_released"] and result["task_result"] == "succeeded"
+
+
+def test_exact_cli_error_codes(master):
+    call = cli_at(master.root)
+
+    def error(code, *args):
+        failure = call(*args)["error"]
+        assert failure["code"] == code and failure["hint"]
+        assert failure["retryable"] == (code == "CONCURRENCY_LIMIT")
+
+    first = master.submit("g", task("pass"), "key")
+    spec = json.dumps({"command": [sys.executable, "-c", "print(2)"]})
+    error("IDEMPOTENCY_CONFLICT", "run", "submit", "g", spec, "--key", "key")
+    master.wait(first["run"])
+    for key, budget, code in [
+        ("cap", {"max_total": 0}, "BUDGET_EXCEEDED"),
+        ("floor", {"min_balance": 101}, "BALANCE_BELOW_FLOOR"),
+    ]:
+        config = {"allowed_compute": ["mock"], "budgets": {"CU": budget}}
+        assert call("grant", "create", key, json.dumps(config))["ok"]
+        error(code, "run", "submit", key, spec)
+    master.create_grant(Grant("one", max_concurrent_devices=1))
+    run = master.submit("one", task("import time; time.sleep(10)"))
+    error("CONCURRENCY_LIMIT", "run", "submit", "one", spec)
+    master.stop(run["run"])

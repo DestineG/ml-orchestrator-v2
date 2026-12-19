@@ -107,6 +107,19 @@ class LocalProcessCompute:
         device = self.root / component(device_lease_id)
         device.mkdir(exist_ok=True)
         (device / "release").touch()
+        # Signal first, then bound the wait even if the supervisor is wedged.
+        state, gen = self.state(device)
+        child = self.children.get(device / str(gen))
+        if state == "running" and child:
+            try:
+                child.wait(timeout=0.6)
+            except subprocess.TimeoutExpired:
+                child.terminate()
+                try:
+                    child.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=1)
         clean = self.state(device)[0] != "running"
         if clean:
             (device / "released").touch()

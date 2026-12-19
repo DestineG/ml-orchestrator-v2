@@ -1,7 +1,10 @@
 import builtins
+import posixpath
+import re
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import quote, unquote, urlsplit
 from urllib.request import url2pathname
 
 from .types import (
@@ -53,8 +56,41 @@ class StorageAdapter(Protocol):
     def prune(self, namespace: str, keep_uris: frozenset[str]) -> int: ...
 
 
-def canonical(uri: str) -> Path:
-    return Path(url2pathname(uri[7:]) if uri.startswith("file://") else uri).resolve()
+def canonical(uri: str) -> Path | str:
+    if not re.match(r"^[a-zA-Z][\w+.-]+://", uri):
+        return Path(uri).resolve()
+    parts = urlsplit(uri)
+    if parts.scheme == "file":
+        host = "" if parts.netloc in ("", "localhost") else "//" + parts.netloc
+        return Path(url2pathname(host + parts.path)).resolve()
+    if parts.query or parts.fragment or "\\" in parts.netloc:
+        raise ReadOnlyViolationError(uri)
+    path = posixpath.normpath("/" + unquote(parts.path).replace("\\", "/").lstrip("/"))
+    return f"{parts.scheme}://{parts.netloc}{quote(path, safe='/@:+=,')}"
+
+
+def local_path(uri: str) -> Path:
+    path = canonical(uri)
+    if not isinstance(path, Path):
+        raise ReadOnlyViolationError(uri)
+    return path
+
+
+def within(path: Path | str, root: Path | str) -> bool:
+    if isinstance(path, Path) and isinstance(root, Path):
+        return path.is_relative_to(root)
+    return (
+        isinstance(path, str)
+        and isinstance(root, str)
+        and (path == root or path.startswith(root.removesuffix("/") + "/"))
+    )
+
+
+def join_uri(prefix: str, *parts: str) -> str:
+    root = canonical(prefix)
+    if isinstance(root, Path):
+        return str(root.joinpath(*parts))
+    return root.removesuffix("/") + "/" + "/".join(quote(component(p), safe="") for p in parts)
 
 
 def component(name: str) -> str:
@@ -73,9 +109,7 @@ class GuardedStorage:
 
     def writable(self, namespace: str) -> str:
         path = canonical(namespace)
-        if not path.is_relative_to(self.root) or any(
-            path.is_relative_to(r) or r.is_relative_to(path) for r in self.readonly
-        ):
+        if not within(path, self.root) or any(within(path, r) or within(r, path) for r in self.readonly):
             raise ReadOnlyViolationError(namespace)
         return str(path)
 
@@ -90,7 +124,7 @@ class GuardedStorage:
         on_ack: Ack | None = None,
     ) -> PutResult:
         ns = self.writable(namespace)
-        self.writable(str(Path(ns, component(kind), str(seq), component(name))))
+        self.writable(join_uri(ns, component(kind), str(seq), component(name)))
         return self.adapter.put(ns, kind, seq, name, stream, size_bytes, on_ack)
 
     def prune(self, namespace: str, keep_uris: frozenset[str]) -> int:

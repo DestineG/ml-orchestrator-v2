@@ -10,12 +10,11 @@ import time
 from collections.abc import Iterator
 from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .db import Database
-from .protocols import GuardedStorage, StorageAdapter, component
+from .protocols import GuardedStorage, StorageAdapter, component, join_uri
 from .types import Json, OrchError, StaleLease
 
 BLOCK = 256 * 1024
@@ -76,7 +75,8 @@ class Request(BaseHTTPRequestHandler):
         fence = self.headers.get("X-Lease-Fence", "").split(":")
         if len(fence) != 3:
             raise StaleLease()
-        args = (*fence, time.time())
+        receipt = self.command == "POST" and urlsplit(self.path).path == "/v1/receipt"
+        args = (*fence, time.time() - (30 if receipt else 0))
         rows = list(conn.execute(AUTH, args)) if conn else self.proxy.db.rows(AUTH, *args)
         auth = self.headers.get("Authorization", "")
         if (
@@ -149,7 +149,7 @@ class Request(BaseHTTPRequestHandler):
                 with db.transaction() as conn:
                     task = self.authorize(conn)
                     conn.execute(
-                        "UPDATE task_leases SET telemetry_json=?,last_heartbeat_at=? "
+                        "UPDATE task_leases SET telemetry_json=CASE WHEN receipt_ref IS NULL THEN ? ELSE telemetry_json END,last_heartbeat_at=? "
                         "WHERE task_lease_id=?",
                         (body.decode(), time.time(), tid),
                     )
@@ -176,7 +176,7 @@ class Request(BaseHTTPRequestHandler):
             raise ValueError()
         prefix = task["managed_output_prefix"]
         storage = GuardedStorage(self.proxy.storage, prefix, json.loads(task["readonly_roots_json"]))
-        namespace = str(Path(prefix, tid))
+        namespace = join_uri(prefix, tid)
         watch = Progress(spec["stall_timeout_s"])
 
         def blocks() -> Iterator[bytes]:
@@ -197,7 +197,7 @@ class Request(BaseHTTPRequestHandler):
             if count == size:
                 self.authorize()
 
-        def commit() -> str:
+        def commit() -> Json:
             receipt = kind == "receipt"
             result = storage.put(
                 namespace,
@@ -216,8 +216,18 @@ class Request(BaseHTTPRequestHandler):
                 conn.execute(
                     """INSERT OR IGNORE INTO artifacts(artifact_ref,storage_id,uri,kind,
                     sha256,size_bytes,producer_task_lease_id,seq,created_at)
-                    VALUES(?,'local',?,?,?,?,?,?,?)""",
-                    (ref, result.uri, kind, result.sha256, size, tid, seq, time.time()),
+                    VALUES(?,?,?,?,?,?,?,?,?)""",
+                    (
+                        ref,
+                        getattr(self.proxy.storage, "storage_id", "local"),
+                        result.uri,
+                        kind,
+                        result.sha256,
+                        size,
+                        tid,
+                        seq,
+                        time.time(),
+                    ),
                 )
                 stored = conn.execute(
                     "SELECT * FROM artifacts WHERE producer_task_lease_id=? AND kind=? AND seq=?",
@@ -227,10 +237,17 @@ class Request(BaseHTTPRequestHandler):
                     raise ValueError()
                 ref = stored["artifact_ref"]
                 if receipt:
+                    memory = value.get("memory", value.get("telemetry"))
                     conn.execute(
                         "UPDATE task_leases SET receipt_ref=?,exit_code=?,log_gap=?,"
-                        "phase='finalizing' WHERE task_lease_id=?",
-                        (ref, value["exit_code"], int(bool(value.get("log_gap"))), tid),
+                        "telemetry_json=coalesce(?,telemetry_json),phase='finalizing' WHERE task_lease_id=?",
+                        (
+                            ref,
+                            value["exit_code"],
+                            int(bool(value.get("log_gap"))),
+                            json.dumps(memory) if memory is not None else None,
+                            tid,
+                        ),
                     )
                 elif kind == "checkpoint":
                     conn.execute(
@@ -245,20 +262,22 @@ class Request(BaseHTTPRequestHandler):
                         AND kind='checkpoint' AND NOT pinned AND seq < (
                             SELECT seq FROM artifacts WHERE producer_task_lease_id=?
                             AND kind='checkpoint' ORDER BY seq DESC LIMIT 1 OFFSET 2
-                        ) RETURNING uri""",
+                        ) RETURNING seq,artifact_ref""",
                         (tid, tid),
                     ).fetchall()
             if kind == "checkpoint":
                 for row in expired:
                     with suppress(OSError, OrchError):
-                        storage.prune(str(Path(row["uri"]).parent), frozenset())
-            return str(ref)
+                        storage.prune(join_uri(namespace, kind, str(row["seq"])), frozenset())
+                if any(row["artifact_ref"] == ref for row in expired):
+                    return {"superseded": True}
+            return {"ref": ref}
 
         if kind == "receipt":
-            return self.reply(200, ref=commit())
+            return self.reply(200, **commit())
         done = threading.Event()
         errors: list[Exception] = []
-        refs: list[str] = []
+        refs: list[Json] = []
 
         def transfer() -> None:
             try:
@@ -273,4 +292,4 @@ class Request(BaseHTTPRequestHandler):
             self.authorize()
         if errors:
             raise errors[0]
-        self.reply(200, ref=refs[0])
+        self.reply(200, **refs[0])

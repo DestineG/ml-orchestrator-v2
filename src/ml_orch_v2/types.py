@@ -1,6 +1,6 @@
 """Wire values are plain JSON. Only the supervisor receives an EnsureSpec."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any, Self
 
 type Json = dict[str, Any]
@@ -8,10 +8,19 @@ type Json = dict[str, Any]
 
 class OrchError(Exception):
     code = "INVALID_REQUEST"
+    retryable = False
+    hint = "Check the request arguments and identifiers."
+
+
+class IdempotencyConflict(OrchError):
+    code = "IDEMPOTENCY_CONFLICT"
+    hint = "Use the original specification or a new request key."
 
 
 class CapacityUnavailable(OrchError):
     code = "CAPACITY_UNAVAILABLE"
+    retryable = True
+    hint = "Retry later or allow another hardware model."
 
 
 class PendingVerify(OrchError):
@@ -24,6 +33,18 @@ class ReadOnlyViolationError(OrchError):
 
 class BudgetExceeded(OrchError):
     code = "BUDGET_EXCEEDED"
+    hint = "Reduce the duration or choose a lower-cost offer."
+
+
+class BalanceBelowFloor(BudgetExceeded):
+    code = "BALANCE_BELOW_FLOOR"
+    hint = "Check the available balance and the grant's minimum balance."
+
+
+class ConcurrencyLimit(BudgetExceeded):
+    code = "CONCURRENCY_LIMIT"
+    retryable = True
+    hint = "Wait for a device to be released."
 
 
 class StaleLease(OrchError):
@@ -33,7 +54,7 @@ class StaleLease(OrchError):
 @dataclass(frozen=True)
 class Budget:
     max_total: float | None = None
-    min_balance: float = 0
+    min_balance: float | None = None
 
 
 @dataclass(frozen=True)
@@ -67,6 +88,10 @@ class TaskSpec:
     create_timeout_s: float = 30
     keep_warm_s: float = 0
     stall_timeout_s: float = 120
+    heartbeat_timeout_s: float | None = None
+    graceful_stop_s: float | None = None
+    receipt_grace_s: float = 15
+    env: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def parse(cls, data: Json) -> Self:
@@ -83,10 +108,11 @@ class Offer:
     disk_gb: float
     billing_unit: str = "NONE"
     rate_per_hour: float = 0
-    account_balance: float = 0
+    account_balance: float | None = None
     ownership: str = "attached"
     reusable: bool = True
     isolation: str = "process_group"
+    warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

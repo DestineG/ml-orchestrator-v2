@@ -1,4 +1,5 @@
 import json
+import subprocess
 import sys
 import threading
 import time
@@ -205,9 +206,139 @@ def test_mlo01_receipt_bypasses_blocked_checkpoint(tmp_path):
 def test_independent_agent_deadline_without_proxy(tmp_path):
     m = LocalMaster(tmp_path)
     m.create_grant(Grant("g"))
-    t = m.submit("g", TaskSpec((sys.executable, "-c", "import time; time.sleep(30)"), duration_s=1))
+    t = m.submit(
+        "g",
+        TaskSpec(
+            (sys.executable, "-c", "import time; time.sleep(30)"), duration_s=1, receipt_grace_s=0.5
+        ),
+    )
     proc = next(iter(m.compute["local"].children.values()))
     m.close()
     proc.wait(timeout=5)
     m.reconcile()
     assert m.status(t["run"])["device_released"]
+
+
+@pytest.mark.parametrize("master_timeout,override", [(180, None), (3, None), (5, 2)])
+def test_missing_heartbeats_override_running_backend(tmp_path, master_timeout, override):
+    backend = MockCloudCompute(tmp_path / "mock", {"H100": "running"})
+    with closing(LocalMaster(tmp_path, {"mock": backend}, heartbeat_timeout_s=master_timeout)) as m:
+        m.create_grant(Grant("g", ("mock",), budgets={"CU": Budget()}))
+        t = m.submit("g", replace(SPEC, heartbeat_timeout_s=override))
+        started = m.db.one("SELECT started_at FROM task_leases")["started_at"]
+        timeout = override or master_timeout
+        m.reconcile(started + timeout)
+        assert m.status(t["run"])["phase"] == "running"
+        with m.db.transaction() as c:
+            c.execute("UPDATE task_leases SET last_heartbeat_at=?", (started + 1,))
+        m.reconcile(started + timeout + 1)
+        assert backend.inspect()[0].state == "running"
+        assert m.status(t["run"])["phase"] == "running"
+        m.reconcile(started + timeout + 1.1)
+        end = m.status(t["run"])
+        assert (end["task_result"], end["reason"], end["device_released"]) == (
+            "lost",
+            "AGENT_LOST",
+            True,
+        )
+        assert not backend.inspect()
+
+
+def test_final_checkpoint_drains_past_two_seconds(tmp_path):
+    storage = Blocked()
+    cmd = (
+        sys.executable,
+        "-c",
+        "import os,pathlib; (pathlib.Path(os.environ['ML_CKPT_DIR'])/'ready/1').write_bytes(b'final')",
+    )
+    with closing(LocalMaster(tmp_path, storage=storage)) as m:
+        m.create_grant(Grant("g"))
+        run = m.submit("g", TaskSpec(cmd, duration_s=10))["run"]
+        try:
+            assert storage.started.wait(3)
+            time.sleep(2.3)
+            m.reconcile()
+            assert m.status(run)["phase"] == "finalizing"
+        finally:
+            storage.unblock.set()
+        result = m.wait(run)
+        assert m.fetch(run, result["checkpoint"]) == b"final"
+
+
+def test_graceful_stop_file_precedes_deadline(tmp_path):
+    script = """
+import os,time,pathlib
+f=pathlib.Path(os.environ["ML_STOP_FILE"])
+assert f.name=="STOP" and f.parent.name=="control" and f.parent!=pathlib.Path.cwd()
+while not f.exists(): time.sleep(.02)
+print(time.time())
+"""
+    with closing(LocalMaster(tmp_path)) as m:
+        m.create_grant(Grant("g"))
+        run = m.submit("g", TaskSpec((sys.executable, "-c", script), duration_s=3, graceful_stop_s=1.5))
+        deadline = m.db.one(DEV, run["device_lease"])["stop_by"]
+        result = m.wait(run["run"])
+        assert result["task_result"] == "succeeded"
+        assert 0.4 < deadline - float(m.logs(run["run"])["tail"]) <= 1.6
+
+
+def test_deadline_kill_and_receipt_retry(tmp_path, monkeypatch):
+    storage = LocalFSStorage()
+    put = storage.put
+    attempts = []
+
+    def flaky(ns, kind, *args):
+        if kind == "receipt":
+            attempts.append(time.time())
+            if len(attempts) < 3:
+                raise OSError("retry")
+        return put(ns, kind, *args)
+
+    monkeypatch.setattr(storage, "put", flaky)
+    with closing(LocalMaster(tmp_path, storage=storage)) as m:
+        m.create_grant(Grant("g"))
+        run = m.submit(
+            "g",
+            TaskSpec(
+                (sys.executable, "-c", "import time;time.sleep(30)"), duration_s=1.5, receipt_grace_s=3
+            ),
+        )
+        result = m.wait(run["run"])
+        assert len(attempts) == 3 and attempts[0] >= m.db.one(DEV, run["device_lease"])["stop_by"]
+        assert result["receipt"] and result["exit_code"] != 0 and result["device_released"]
+
+
+def test_release_terminates_wedged_local_supervisor(tmp_path):
+    from ml_orch_v2.adapters.compute_local import LocalProcessCompute
+
+    provider = LocalProcessCompute(tmp_path)
+    slot = tmp_path / "d" / "1"
+    slot.mkdir(parents=True)
+    with subprocess.Popen([sys.executable, "-c", "import time;time.sleep(20)"]) as child:
+        provider.children[slot] = child
+        try:
+            assert provider.release("d").clean
+            assert child.poll() is not None
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
+def test_heartbeat_arriving_during_reconciliation_prevents_false_loss(cloud, monkeypatch):
+    master, backend = cloud
+    backend.faults["H100"] = "running"
+    task = master.submit("g", replace(SPEC, heartbeat_timeout_s=1))
+    now = time.time() + 5
+    finish = master.finish
+
+    def beat_before_finish(d, state, when, **kwargs):
+        assert state == "lost"
+        with master.db.transaction() as c:
+            c.execute("UPDATE task_leases SET last_heartbeat_at=?", (now,))
+        finish(d, state, when, **kwargs)
+
+    monkeypatch.setattr(master, "finish", beat_before_finish)
+    master.reconcile(now)
+    assert master.status(task["run"])["phase"] == "running"
+    assert not master.db.rows("SELECT * FROM events WHERE event_type='reconcile_error'")
+    master.stop(task["run"])

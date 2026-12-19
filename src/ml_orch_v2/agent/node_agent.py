@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
@@ -79,17 +80,35 @@ class Checkpoints:
                         self.pending = item
                         self.cv.wait(0.25)
 
-    def finish(self) -> None:
+    def finish(self, deadline: float | None = None) -> None:
         with self.cv:
             self.closed = True
             self.cv.notify()
-        self.worker.join(2)
+        self.worker.join(None if deadline is None else max(0, deadline - time.time()))
 
 
-def environment(root: Path) -> dict[str, str]:
-    env = {
-        k: os.environ[k] for k in ("PATH", "SystemRoot", "WINDIR", "LANG", "LC_ALL") if k in os.environ
-    }
+def training_env(extra: dict[str, str]) -> dict[str, str]:
+    blocked = re.compile(
+        r"^(AWS|GOOGLE|GCP|AZURE|COLAB|RCLONE|ML_ORCH|SSH|CLOUD|OPENAI|GITHUB|HF|WANDB|HUGGING_?FACE)_"
+        r"|TOKEN|SECRET|PASSWORD|CREDENTIAL|API_KEY|PRIVATE_KEY|ACCESS_KEY",
+        re.IGNORECASE,
+    )
+    return {k: v for k, v in extra.items() if not blocked.search(k)}
+
+
+def environment(root: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
+    allowed = (
+        "PATH",
+        "SystemRoot",
+        "WINDIR",
+        "LANG",
+        "LC_ALL",
+        "CUDA_VISIBLE_DEVICES",
+        "NVIDIA_VISIBLE_DEVICES",
+    )
+    env = {k: os.environ[k] for k in allowed if k in os.environ}
+    env.update(training_env(extra or {}))
+    (root / "control").mkdir(parents=True)
     for key, directory in zip(
         ("CODE", "INPUT", "RESUME", "WORK", "CKPT", "OUTPUT"),
         ("code", "inputs", "resume", "work", "ckpt", "out"),
@@ -103,7 +122,7 @@ def environment(root: Path) -> dict[str, str]:
         TMPDIR=str(root / "work"),
         TEMP=str(root / "work"),
         TMP=str(root / "work"),
-        ML_STOP_FILE=str(root / "work/stop"),
+        ML_STOP_FILE=str(root / "control/STOP"),
         PYTHONDONTWRITEBYTECODE="1",
     )
     return env
@@ -152,8 +171,11 @@ class Agent:
     def __init__(self, config: Json, slot: Path):
         self.slot = slot
         self.root = slot / "sandbox"
-        self.env = environment(self.root)
         self.spec = config["task"]
+        self.env = environment(self.root, self.spec.get("env"))
+        self.grace = self.spec.get("receipt_grace_s", 15)
+        self.logs: deque[bytes] = deque(maxlen=64)
+        self.flush = threading.Event()
         self.config = config
         self.stop_by = config["stop_by"]
         self.stop = threading.Event()
@@ -207,28 +229,82 @@ class Agent:
             self.stop.wait(0.4)
 
     def guard(self) -> None:
+        started = time.time()
+        early = self.spec.get("graceful_stop_s")
+        sentinel = Path(self.env["ML_STOP_FILE"])
         while time.time() < self.stop_by and not (self.slot.parent / "release").exists():
+            window = early if early is not None else min(60, max(1, (self.stop_by - started) * 0.1))
+            if time.time() >= self.stop_by - window and not sentinel.exists():
+                with suppress(OSError):
+                    sentinel.touch()
             if self.stop.wait(0.05):
                 break
         self.stop.set()
         with suppress(OSError):
-            Path(self.env["ML_STOP_FILE"]).touch()
+            sentinel.touch()
         time.sleep(max(0, min(0.2, self.stop_by - time.time())))
         if self.kill:
             self.kill()
         # Bound even a wedged network call or input stage.
-        time.sleep(1)
+        time.sleep(self.grace)
         if self.kill:
             self.kill()
         (self.slot / "lost").touch()
         os._exit(1)
 
+    def redact(self, data: bytes | bytearray) -> str:
+        text = data.decode(errors="replace").replace(self.config["token"], "[REDACTED]")
+        return re.sub(
+            r"(?i)(token|secret|password|api_key|authorization)\s*[:=]\s*(?:Bearer )?\S+",
+            r"\1=[REDACTED]",
+            text,
+        )
+
+    def stream_logs(self) -> None:
+        partial = b""
+        while True:
+            self.flush.wait(1)
+            self.flush.clear()
+            data = bytearray()
+            while self.logs and len(data) < 16384:
+                data.extend(self.logs.popleft())
+            if self.logs:
+                self.flush.set()
+            if data:
+                with suppress(Exception):
+                    # Reapply redaction across a split credential without resending its prefix.
+                    combined = partial + data
+                    text = self.redact(combined)[len(self.redact(partial)) :]
+                    partial = combined.rsplit(b"\n", 1)[-1][-TAIL:]
+                    if text:
+                        self.request("logs", {"text": text}, 1)
+
+    def receipt(self, data: Json) -> None:
+        end, delay = time.monotonic() + self.grace, 0.1
+        while (left := end - time.monotonic()) > 0:
+            try:
+                self.request("receipt", data, min(3, left))
+                return
+            except (OSError, ValueError, http.client.HTTPException) as exc:
+                if isinstance(exc, OSError) and exc.errno == 403:
+                    return
+                time.sleep(max(0, min(delay, end - time.monotonic())))
+                delay = min(1, 2 * delay)
+
     def upload(self, kind: str, seq: int, file: Path) -> None:
         self.request(f"out/{kind}/{quote(file.name)}?seq={seq}", file, self.spec["stall_timeout_s"] + 1)
 
     def run(self) -> None:
-        threading.Thread(target=self.guard, daemon=True).start()
-        threading.Thread(target=self.heartbeat, daemon=True).start()
+        if sys.platform != "win32":
+
+            def terminate(sig: int, frame: object) -> None:
+                if self.kill:
+                    self.kill()
+                os._exit(1)
+
+            signal.signal(signal.SIGTERM, terminate)
+        for job in (self.guard, self.heartbeat, self.stream_logs):
+            threading.Thread(target=job, daemon=True).start()
         tail = bytearray()
         code, gap = -1, False
         queue = Checkpoints(lambda seq, f: self.upload("checkpoint", seq, f))
@@ -252,9 +328,12 @@ class Agent:
             def drain() -> None:
                 assert proc.stdout
                 with proc.stdout as output:
-                    while block := os.read(output.fileno(), TAIL):
+                    while block := os.read(output.fileno(), 8192):
                         tail.extend(block)
                         del tail[:-TAIL]
+                        self.logs.append(block)
+                        if len(self.logs) >= 2 or len(block) >= 8192:
+                            self.flush.set()
 
             reader = threading.Thread(target=drain, daemon=True)
             reader.start()
@@ -272,12 +351,8 @@ class Agent:
         finally:
             if self.kill:
                 self.kill()
-            text = tail[-TAIL:].decode(errors="replace").replace(self.config["token"], "[REDACTED]")
-            text = re.sub(
-                r"(?i)(token|secret|password|api_key|authorization)\s*[:=]\s*(?:Bearer )?\S+",
-                r"\1=[REDACTED]",
-                text,
-            )
+            self.flush.set()
+            text = self.redact(tail[-TAIL:])
             receipt = {"exit_code": code, "log_gap": gap, "memory": telemetry(), "tail": text}
             while (
                 len(json.dumps(receipt, ensure_ascii=False).encode()) > 128 * 1024
@@ -285,17 +360,19 @@ class Agent:
             ):
                 text = text[1024:]
                 receipt["tail"] = text
-            self.request("receipt", receipt)
+            self.receipt(receipt)
         scan()
-        if code == 0:
-            for i, name in enumerate(self.spec["required_outputs"], 1):
-                self.upload("output", i, self.root / "out" / name)
-        queue.finish()
+        try:
+            if code == 0:
+                for i, name in enumerate(self.spec["required_outputs"], 1):
+                    self.upload("output", i, self.root / "out" / name)
+        finally:
+            queue.finish(deadline=self.stop_by)
 
 
 def main() -> None:
     config = json.load(sys.stdin)
-    slot = Path.cwd()
+    slot = Path.cwd().resolve()
     try:
         Agent(config, slot).run()
     finally:

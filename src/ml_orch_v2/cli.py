@@ -31,8 +31,10 @@ def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
         case "revoke":
             return m.revoke(key)
         case "plan":
-            return [asdict(o) for o in m.plan(key, HardwareNeeds(**read(args.spec)))]
-        case "submit" | "handoff" | "resume":
+            return [asdict(o) for o in m.plan(key, HardwareNeeds(**read(args.spec)), args.prefer)]
+        case "handoff":
+            return {"device_lease": key, "keep_warm_until": m.set_handoff(key, args.window)}
+        case "submit" | "resume":
             data = read(args.spec)
             for field, kind in (("code", "code"), ("resume_from", "checkpoint")):
                 if data.get(field) and not data[field].startswith("ref:"):
@@ -44,7 +46,7 @@ def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
             if cmd == "resume":
                 run = m.resume(key, **data)
             else:
-                run = m.submit(key, TaskSpec.parse(data), args.key, args.device)
+                run = m.submit(key, TaskSpec.parse(data), args.key, args.reuse_device)
             try:
                 return m.wait(run["run"])
             except KeyboardInterrupt:
@@ -54,11 +56,10 @@ def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
             m.reconcile()
             return m.status(key)
         case "stop":
-            m.stop(key)
+            m.stop(key, keep_device=args.keep_device)
             return m.status(key)
         case "logs":
-            ref = m.status(key)["receipt"]
-            return json.loads(m.fetch(key, ref)) if ref else m.db.events(run=key)
+            return m.logs(key, args.tail_bytes)
         case "extend":
             m.extend(key, args.seconds)
             return m.status(key)
@@ -90,17 +91,27 @@ def main() -> int:
         sub = commands.add_parser(group).add_subparsers(dest="cmd", required=True) if group else commands
         for name in actions.split():
             p = sub.add_parser(name)
-            p.set_defaults(id=None, device=None)
+            p.set_defaults(id=None)
             if name not in ("events", "reconcile", "list"):
                 p.add_argument(
                     "id",
-                    help="grant ID for create/show/revoke/plan/submit/handoff, device ID for release, otherwise run ID",
+                    help="grant ID for create/show/revoke/plan/submit, device ID for release/handoff, otherwise run ID",
                 )
-            if name in ("create", "plan", "submit", "resume", "handoff"):
+            if name in ("create", "plan", "submit", "resume"):
                 p.add_argument("spec", nargs="?", default="{}", help="JSON object or @file")
-            if name in ("submit", "handoff"):
+            if name == "submit":
                 p.add_argument("--key")
-                p.add_argument("--device", required=name == "handoff")
+                p.add_argument("--reuse-device")
+            if name == "handoff":
+                group_args = p.add_mutually_exclusive_group(required=True)
+                group_args.add_argument("--window", type=float)
+                group_args.add_argument("--cancel", action="store_true")
+            if name == "stop":
+                p.add_argument("--keep-device", action="store_true")
+            if name == "logs":
+                p.add_argument("--tail-bytes", type=int, default=65536)
+            if name == "plan":
+                p.add_argument("--prefer", choices=["speed", "cost"], default="speed")
             if name == "extend":
                 p.add_argument("seconds", type=float)
             if name == "fetch":
@@ -116,7 +127,14 @@ def main() -> int:
         finally:
             master.close()
     except (OrchError, sqlite3.Error, ValueError, KeyError, TypeError, OSError) as exc:
-        result = envelope(error={"code": getattr(exc, "code", "INVALID_REQUEST"), "message": str(exc)})
+        result = envelope(
+            error={
+                "code": getattr(exc, "code", OrchError.code),
+                "message": str(exc),
+                "retryable": getattr(exc, "retryable", False),
+                "hint": getattr(exc, "hint", OrchError.hint),
+            }
+        )
     print(json.dumps(result, indent=None if args.json else 2))
     return int(not result["ok"])
 
