@@ -43,10 +43,10 @@ def costs(
     conn: sqlite3.Connection, grant_id: str | None, unit: str, provider: str | None = None
 ) -> tuple[float, float]:
     actual, upper = conn.execute(
-        """SELECT total(actual_cost), total(CASE
-        WHEN actual_cost IS NOT NULL OR (device_released AND backend_ref IS NULL) THEN 0
-        ELSE rate_per_hour/3600 * max(0,(CASE WHEN device_released THEN
-        min(coalesce(last_seen_at,released_at),stop_by) ELSE stop_by END)-created_at) END)
+        """SELECT total(actual_cost) FILTER (WHERE device_released), total(CASE
+        WHEN NOT device_released THEN worst_case_cost
+        WHEN actual_cost IS NOT NULL OR backend_ref IS NULL THEN 0
+        ELSE rate_per_hour/3600 * max(0,min(coalesce(last_seen_at,released_at),stop_by)-created_at) END)
         FROM device_leases WHERE billing_unit=? AND (? IS NULL OR grant_id=?)
         AND (? IS NULL OR provider_id=?)""",
         (unit, grant_id, grant_id, provider, provider),
@@ -136,6 +136,18 @@ class LocalMaster:
     def revoke(self, grant_id: str) -> None:
         with self.db.transaction() as c:
             c.execute("UPDATE grants SET status='revoked' WHERE grant_id=?", (grant_id,))
+            c.execute(
+                """UPDATE device_leases SET release_requested=1, phase='releasing',
+                keep_warm_until=NULL,release_reason=coalesce(release_reason,'GRANT_REVOKED')
+                WHERE grant_id=? AND NOT device_released""",
+                (grant_id,),
+            )
+            c.execute(
+                """UPDATE task_leases SET stop_requested=1,token_revoked=1,phase='ended',
+                task_result='lost',reason_code='GRANT_REVOKED',ended_at=?,log_gap=(receipt_ref IS NULL OR log_gap)
+                WHERE grant_id=? AND phase!='ended'""",
+                (time.time(), grant_id),
+            )
         for d in self.leases(grant_id):
             self.release(d["device_lease_id"], "GRANT_REVOKED")
 
@@ -276,6 +288,16 @@ class LocalMaster:
         spec = replace(spec, env=training_env(spec.env))
         raw = json.dumps(asdict(spec), sort_keys=True, allow_nan=False)
         digest = hashlib.sha256(json.dumps([raw, reuse_device, parent]).encode()).hexdigest()
+
+        # Replay needs neither mutable inputs nor a currently available provider.
+        def replay(prior: Json | sqlite3.Row) -> Json:
+            if prior["request_hash"] != digest:
+                raise IdempotencyConflict("idempotency key conflict")
+            return self.status(prior["run_id"])
+
+        lookup = "SELECT run_id,request_hash FROM task_leases WHERE grant_id=? AND request_key=? AND attempt_no=1"
+        if request_key is not None and (matches := self.db.rows(lookup, grant_id, request_key)):
+            return replay(matches[0])
         grant = self.db.one(GRANT, grant_id)
         files = self.files(grant, spec)
         offers = self.plan(grant_id, spec.needs)
@@ -294,14 +316,13 @@ class LocalMaster:
                 deadline = min(stop, now + create_window)
                 g = c.execute(GRANT, (grant_id,)).fetchone()
                 if attempt == 1:
-                    prior = c.execute(
-                        "SELECT * FROM task_leases WHERE grant_id=? AND request_key=? AND attempt_no=1",
-                        (grant_id, request_key),
-                    ).fetchone()
+                    prior = c.execute(lookup, (grant_id, request_key)).fetchone()
                     if prior:
-                        if prior["request_hash"] != digest:
-                            raise IdempotencyConflict("idempotency key conflict")
-                        return self.status(prior["run_id"])
+                        return replay(prior)
+                elif c.execute(
+                    "SELECT 1 FROM task_leases WHERE run_id=? AND stop_requested", (run,)
+                ).fetchone():
+                    return self.status(run)
                 if g["status"] != "active" or (g["expires_at"] is not None and now >= g["expires_at"]):
                     raise OrchError("inactive grant")
                 if reuse_device:
@@ -555,10 +576,19 @@ class LocalMaster:
         return until
 
     def stop(self, run: str, keep_device: bool = False) -> bool:
-        t = self.db.one(TASK, run)
-        if keep_device:
-            with self.db.transaction() as c:
-                t = c.execute(TASK, (run,)).fetchone()
+        with self.db.transaction() as c:
+            t = c.execute(TASK, (run,)).fetchone()
+            if not t:
+                raise OrchError("Unknown run")
+            # Persist cancellation even in the gap between a capacity failure and fallback.
+            c.execute(
+                """UPDATE task_leases SET stop_requested=1,
+                task_result=CASE WHEN reason_code='CAPACITY_UNAVAILABLE' THEN 'stopped' ELSE task_result END,
+                reason_code=CASE WHEN reason_code='CAPACITY_UNAVAILABLE' THEN 'STOP' ELSE reason_code END
+                WHERE task_lease_id=? AND (phase!='ended' OR reason_code='CAPACITY_UNAVAILABLE')""",
+                (t["task_lease_id"],),
+            )
+            if keep_device:
                 d = c.execute(DEV, (t["device_lease_id"],)).fetchone()
                 if t["generation"] != d["generation"]:
                     raise StaleLease()
@@ -572,11 +602,19 @@ class LocalMaster:
                     )
                 ):
                     # Keep the token alive for the final receipt until cleanup is confirmed.
-                    c.execute(
-                        "UPDATE task_leases SET stop_requested=1 WHERE task_lease_id=? AND phase!='ended'",
-                        (t["task_lease_id"],),
-                    )
                     return False
+            c.execute(
+                """UPDATE task_leases SET phase='ended',task_result='stopped',reason_code='STOP',
+                token_revoked=1,ended_at=?,log_gap=(receipt_ref IS NULL OR log_gap)
+                WHERE task_lease_id=? AND phase!='ended'""",
+                (time.time(), t["task_lease_id"]),
+            )
+            c.execute(
+                """UPDATE device_leases SET release_requested=1,phase='releasing',
+                release_reason=coalesce(release_reason,'STOP'),keep_warm_until=NULL
+                WHERE device_lease_id=? AND generation=? AND NOT device_released""",
+                (t["device_lease_id"], t["generation"]),
+            )
         return self.release(t["device_lease_id"], "STOP", t["generation"])
 
     def release(
@@ -615,9 +653,9 @@ class LocalMaster:
             )
             c.execute(
                 """UPDATE task_leases SET phase='ended',task_result=?,reason_code=?,token_revoked=1,
-                stop_requested=1,ended_at=?,log_gap=(receipt_ref IS NULL OR log_gap)
+                stop_requested=(stop_requested OR ?!='CAPACITY_UNAVAILABLE'),ended_at=?,log_gap=(receipt_ref IS NULL OR log_gap)
                 WHERE device_lease_id=? AND phase!='ended'""",
-                (result, reason, time.time(), did),
+                (result, reason, reason, time.time(), did),
             )
         try:
             proof = self.compute[d["provider_id"]].release(did, late_ref or d["backend_ref"])
@@ -684,7 +722,11 @@ class LocalMaster:
                 )
             }
             result, reason = "succeeded", None
-            if state in ("lost", "oom") or not t["receipt_ref"]:
+            memory = json.loads(t["telemetry_json"] or "{}")
+            kills = memory.get("oom_kill") if isinstance(memory, dict) else None
+            if t["exit_code"] in (-9, 137) and type(kills) is int and kills > 0:
+                result, reason = "failed", "OOM"
+            elif state in ("lost", "oom") or not t["receipt_ref"]:
                 result, reason = "lost", "OOM" if state == "oom" else "AGENT_LOST"
             elif t["stop_requested"]:
                 result, reason = "stopped", "STOP"
@@ -747,7 +789,21 @@ class LocalMaster:
                     ):
                         self.release(did, "DEADLINE", gen)
                         continue
-                seen = self.compute[d["provider_id"]].inspect(did)
+                try:
+                    seen = self.compute[d["provider_id"]].inspect(did)
+                except Exception:
+                    task = self.db.one(
+                        "SELECT * FROM task_leases WHERE device_lease_id=? AND generation=?", did, gen
+                    )
+                    if task["phase"] in ("running", "finalizing"):
+                        timeout = (
+                            json.loads(task["spec_json"]).get("heartbeat_timeout_s")
+                            or self.heartbeat_timeout_s
+                        )
+                        last = task["last_heartbeat_at"] or task["started_at"] or task["created_at"]
+                        if now - last > timeout:
+                            self.finish(d, "lost", now, heartbeat_cutoff=now - timeout)
+                    raise
                 if not seen:
                     if d["phase"] == "acquiring":
                         if now >= d["create_by"] + d["visibility_grace_s"]:
@@ -764,9 +820,9 @@ class LocalMaster:
                     self.activate(did, gen, item.backend_ref, json.loads(d["spec_requested_json"]))
                 with self.db.transaction() as c:
                     c.execute(
-                        """UPDATE device_leases SET last_seen_at=max(coalesce(last_seen_at,0),?),actual_cost=coalesce(?,actual_cost),
+                        """UPDATE device_leases SET last_seen_at=max(coalesce(last_seen_at,0),?),
                               balance_after=coalesce(?,balance_after) WHERE device_lease_id=? AND generation=? AND NOT release_requested""",
-                        (0 if item.state == "lost" else now, item.actual_cost, item.balance, did, gen),
+                        (0 if item.state == "lost" else now, item.balance, did, gen),
                     )
                     if item.state == "queued":
                         c.execute(

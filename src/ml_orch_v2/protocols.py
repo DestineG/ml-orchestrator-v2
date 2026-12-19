@@ -3,6 +3,7 @@ import posixpath
 import re
 import threading
 from collections.abc import Callable, Iterable, Iterator
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import quote, unquote, urlsplit
@@ -30,10 +31,19 @@ class UploadGuard:
     def __init__(self, ack: Ack, check: Callable[[], None]):
         self.ack, self.check = ack, check
         self.cancel = threading.Event()
+        self.install: Callable[[], None] | None = None
+        self.discard: Callable[[], None] | None = None
+        self.publish: Callable[[], None] | None = None
+        self.committed = threading.Event()
+        self.published = threading.Event()
 
     def __call__(self, count: int) -> None:
         self.ack(count)
         self.check()
+
+
+# Scoped to the proxy transfer thread. Storage wrappers may decorate on_ack.
+staging: ContextVar[UploadGuard | None] = ContextVar("staging", default=None)
 
 
 class ComputeAdapter(Protocol):

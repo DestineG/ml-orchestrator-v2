@@ -11,7 +11,20 @@ from ..types import (
     Offer,
     ReleaseResult,
 )
-from .remote import Runner, TunnelLease, checked, claim, lease, mark, run, slots, state, tunnel
+from .remote import (
+    Runner,
+    TunnelLease,
+    checked,
+    claim,
+    lease,
+    mark,
+    run,
+    slot_lock,
+    slots,
+    state,
+    tunnel,
+    write_marker,
+)
 
 SSH = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
 
@@ -52,22 +65,20 @@ class SSHAdapter(TunnelLease):
         did = device_lease_id
         slot, new = claim(self.root, did, spec, create_by, stop_by)
         if new:
-            try:
-                with (self.root / "owner").open("x") as f:
-                    f.write(did)
-            except FileExistsError as exc:
-                if (self.root / "owner").read_text() != did:
-                    (slot / "pending").unlink()
-                    raise CapacityUnavailable("GPU slot occupied") from exc
-            if reuse_device and (
-                reuse_device != did or state(slot.parent / str(int(slot.name) - 1)) != "finished"
-            ):
-                raise CapacityUnavailable("slot not clean")
-            if (slot.parent / "release").exists():
-                self.release(did)
-                raise CapacityUnavailable("released")
-            tunnel(self.runner, SSH, self.host, slot, spec, stop_by, self.gpus)
-            mark(slot, did)
+            with slot_lock(self.root):
+                owner = self.root / "owner"
+                if owner.exists() and owner.read_text().split(":")[0] != did:
+                    (slot / "pending").unlink(missing_ok=True)
+                    raise CapacityUnavailable("GPU slot occupied")
+                if reuse_device and (
+                    reuse_device != did or state(slot.parent / str(int(slot.name) - 1)) != "finished"
+                ):
+                    raise CapacityUnavailable("slot not clean")
+                if (slot.parent / "release").exists():
+                    raise CapacityUnavailable("released")
+                write_marker(owner, spec.fence)
+                tunnel(self.runner, SSH, self.host, slot, spec, stop_by, self.gpus)
+                mark(slot, did)
         return EnsureResult(did, self.offer)
 
     def inspect(self, device_lease_id: str | None = None) -> list[InspectResult]:
@@ -80,10 +91,12 @@ class SSHAdapter(TunnelLease):
     def release(self, device_lease_id: str, backend_ref: str | None = None) -> ReleaseResult:
         d = lease(self.root, device_lease_id)
         d.mkdir(exist_ok=True, parents=True)
-        (d / "release").touch()
         owner = self.root / "owner"
-        if not owner.exists() or owner.read_text() != device_lease_id:
-            return ReleaseResult(True)
+        with slot_lock(self.root):
+            (d / "release").touch()
+            epoch = owner.read_text() if owner.exists() else ""
+            if epoch.split(":")[0] != device_lease_id:
+                return ReleaseResult(True)
         # Validate the group leader's cwd before signalling. Keep a tombstone
         # outside the generation workspaces to fence a late tunnel startup.
         cleanup = f"""import os,signal,time,shutil
@@ -111,6 +124,8 @@ for slot in root.iterdir():
     shutil.rmtree(slot)
 """
         checked(self.runner([*SSH, "--", self.host, "python3", "-I", "-"], input=cleanup, timeout=30))
-        (d / "released").touch()
-        owner.unlink(missing_ok=True)
+        with slot_lock(self.root):
+            (d / "released").touch()
+            if owner.exists() and owner.read_text() == epoch:
+                owner.unlink()
         return ReleaseResult(True)

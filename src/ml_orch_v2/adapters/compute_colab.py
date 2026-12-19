@@ -17,7 +17,20 @@ from ..types import (
     ReleaseResult,
 )
 from .compute_ssh import SSH
-from .remote import Runner, TunnelLease, checked, claim, lease, mark, pending, run, slots, state, tunnel
+from .remote import (
+    Runner,
+    TunnelLease,
+    checked,
+    claim,
+    lease,
+    mark,
+    pending,
+    run,
+    slot_lock,
+    slots,
+    state,
+    tunnel,
+)
 
 # Planning estimates, replace with account-specific (RAM GiB, disk GiB, CU/h).
 SHAPES = {
@@ -103,7 +116,14 @@ class ColabAdapter(TunnelLease):
             raise CapacityUnavailable("disposable session")
         did = device_lease_id
         name = "orch-" + did
-        slot, new = claim(self.root, did, spec, create_by, stop_by)
+        slot, new = claim(
+            self.root,
+            did,
+            spec,
+            create_by,
+            stop_by,
+            visibility_until=min(stop_by, time.time() + self.timeout),
+        )
         if new:
             model = spec.offer.hardware
             cmd = [
@@ -120,7 +140,6 @@ class ColabAdapter(TunnelLease):
             if timeout <= 0:
                 (slot / "pending").unlink(missing_ok=True)
                 raise CapacityUnavailable("deadline expired")
-            (slot / "pending").write_text(str(time.time() + timeout + 120))
             try:
                 result = self.runner(cmd, timeout=timeout)
             except (OSError, subprocess.TimeoutExpired) as exc:
@@ -133,8 +152,10 @@ class ColabAdapter(TunnelLease):
                     (slot / "pending").unlink(missing_ok=True)
                     raise CapacityUnavailable("503")
                 raise PendingVerify(name)
-            mark(slot, name)
-            if (slot.parent / "release").exists() or time.time() >= stop_by:
+            with slot_lock(slot.parent):
+                mark(slot, name)
+                late = (slot.parent / "release").exists() or time.time() >= stop_by
+            if late:
                 self.release(did, name)
                 raise PendingVerify(name)
             ssh = [
@@ -162,8 +183,11 @@ class ColabAdapter(TunnelLease):
             if did in sessions and not (slot / "active").exists():
                 if not (slot / "uncertain").exists() and pending(slot):
                     continue
-                mark(slot, "orch-" + did)
-                (slot / "lost").touch()
+                with slot_lock(slot.parent):
+                    if (slot / "active").exists() or (slot.parent / "release").exists():
+                        continue
+                    mark(slot, "orch-" + did)
+                    (slot / "lost").touch()
                 status = "lost"
             if did not in sessions and status == "running":
                 if not (slot / "active").exists():
@@ -182,7 +206,11 @@ class ColabAdapter(TunnelLease):
     def release(self, device_lease_id: str, backend_ref: str | None = None) -> ReleaseResult:
         did = device_lease_id
         d = lease(self.root, did)
-        d.mkdir(exist_ok=True, parents=True)
+        with slot_lock(d):
+            return self._release(d)
+
+    def _release(self, d: Path) -> ReleaseResult:
+        did = d.name
         (d / "release").touch()
         sessions = self.sessions()
         known = slots(self.root, did)

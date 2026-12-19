@@ -26,6 +26,8 @@ def validate(nodes: Json) -> None:
         deps = node.get("deps", [])
         if not isinstance(deps, list) or set(deps) - nodes.keys() or not node.get("command"):
             raise OrchError(f"invalid node {name}")
+        if "checkpoint" in node.get("required_outputs", ()):
+            raise OrchError("checkpoint is reserved for the workflow checkpoint reference")
         graph[name] = deps
         for value in [*node.get("inputs", []), node.get("code"), node.get("resume_from")]:
             if value and value.startswith("@"):
@@ -146,6 +148,10 @@ class WorkflowEngine:
             if not changed.rowcount:
                 raise OrchError("node already dispatched")
             c.execute(
+                "DELETE FROM workflow_dispatches WHERE workflow_id=? AND node_id=?",
+                (workflow_id, node_id),
+            )
+            c.execute(
                 "UPDATE workflows SET status='active',updated_at=? WHERE workflow_id=?",
                 (now, workflow_id),
             )
@@ -163,11 +169,14 @@ class WorkflowEngine:
             dep, key = ref[1:].split("/", 1)
             return str(wf["nodes"][dep]["outputs"][key])
 
-        for field in ("code", "resume_from"):
-            if template.get(field):
-                template[field] = resolve(template[field])
-        template["inputs"] = [resolve(r) for r in template["inputs"]]
-        spec = TaskSpec.parse(self.master.prepare(template, wf["grant_id"]))
+        saved = "SELECT request_key,resolved_spec_json FROM workflow_dispatches WHERE workflow_id=? AND node_id=?"
+        if not self.db.rows(saved, workflow_id, name):
+            for field in ("code", "resume_from"):
+                if template.get(field):
+                    template[field] = resolve(template[field])
+            template["inputs"] = [resolve(r) for r in template["inputs"]]
+            template = self.master.prepare(template, wf["grant_id"])
+            TaskSpec.parse(template)
         with self.db.transaction() as c:
             if c.execute(WF, (workflow_id,)).fetchone()["updated_at"] != wf["updated_at"]:
                 return
@@ -179,7 +188,15 @@ class WorkflowEngine:
             ).fetchone()
             if not claim:
                 return
-        key = json.dumps([workflow_id, name, claim[0], node["run"]])
+            # Concurrent tickers can seal different bytes. The first claim freezes
+            # the references and the request key together, before any allocation.
+            key = json.dumps([workflow_id, name, claim[0], node["run"]])
+            c.execute(
+                """INSERT OR IGNORE INTO workflow_dispatches VALUES(?,?,?,?)""",
+                (workflow_id, name, key, json.dumps(template)),
+            )
+            key, raw = c.execute(saved, (workflow_id, name)).fetchone()
+        spec = TaskSpec.parse(json.loads(raw))
         try:
             run = self.master.submit(wf["grant_id"], spec, request_key=key, parent=node["run"])
         except (OrchError, OSError, HTTPException, KeyError):

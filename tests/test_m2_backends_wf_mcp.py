@@ -81,7 +81,7 @@ class Commands:
             out = "\n".join(f"{jid}|{name}|{phase}" for jid, (name, phase) in self.jobs.items())
         elif argv[0] == "scancel":
             if not self.linger:
-                del self.jobs[argv[1]]
+                del self.jobs[argv[-1]]
         else:
             raise AssertionError(argv)
         return subprocess.CompletedProcess(argv, 0, out, "")
@@ -144,7 +144,7 @@ def test_compute_contract(tmp_path, kind, monkeypatch):
         assert "killpg" in cleanup and "rmtree" in cleanup and "shutdown" not in cleanup
         compile(cleanup, "cleanup", "exec")
     elif kind == "slurm":
-        assert commands.calls_for("scancel")[0][0] == ["scancel", "901"]
+        assert commands.calls_for("scancel")[0][0] == ["scancel", "--clusters=cluster", "901"]
     assert commands.sessions == {"other"}
 
 
@@ -463,6 +463,7 @@ def test_mcp_rejects_bad_arguments(engine):
         "method": "tools/call",
         "params": {"name": "run_submit", "arguments": {"grant_id": "g", "spec": "not JSON"}},
     }
+    assert "result" in handle(engine.master, {"jsonrpc": "2.0", "id": 1, "method": "initialize"})
     assert handle(engine.master, req)["error"]["code"] == -32602
     assert not engine.master.leases()
 

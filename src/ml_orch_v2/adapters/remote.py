@@ -1,10 +1,13 @@
 """Shared command boundary. No shell, no task tokens on the command line or in lease metadata."""
 
+import errno
 import json
 import re
 import subprocess
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 from pathlib import Path
 from queue import Empty, Queue
@@ -12,6 +15,7 @@ from tempfile import NamedTemporaryFile
 from typing import Protocol
 from urllib.parse import urlsplit
 
+from ..agent.node_agent import lock_agent
 from ..types import CapacityUnavailable, EnsureSpec, PendingVerify
 from .compute_local import AGENT
 
@@ -52,28 +56,59 @@ def lease(root: Path, did: str) -> Path:
     return root / did
 
 
-def claim(root: Path, did: str, spec: EnsureSpec, create_by: float, stop_by: float) -> tuple[Path, bool]:
+@contextmanager
+def slot_lock(directory: Path) -> Iterator[None]:
+    """All local masters sharing the registry use the same OS lock inode."""
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / ".lock").open("a+b") as lock:
+        lock.seek(0)
+        while True:
+            try:
+                lock_agent(lock.fileno())
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    raise
+                time.sleep(0.01)
+        yield
+
+
+def write_marker(path: Path, value: str) -> None:
+    with NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as temp:
+        temp.write(value)
+    Path(temp.name).replace(path)
+
+
+def claim(
+    root: Path,
+    did: str,
+    spec: EnsureSpec,
+    create_by: float,
+    stop_by: float,
+    *,
+    visibility_until: float | None = None,
+) -> tuple[Path, bool]:
     device = lease(root, did)
     owner, generation, _ = spec.fence.split(":")
     gen = int(generation)
     if owner != did or gen < 1:
         raise ValueError("invalid lease fence")
     slot = device / str(gen)
-    if (device / "released").exists() or (device / "release").exists() or time.time() >= stop_by:
-        raise CapacityUnavailable("closed lease")
-    if slot.exists():
-        if not (slot / "active").exists() or (slot / "task").read_text() != spec.fence:
-            raise PendingVerify(did)
-        return slot, False
-    if time.time() >= create_by:
-        raise CapacityUnavailable("create_by expired")
-    try:
-        slot.mkdir(parents=True)
-    except FileExistsError as exc:
-        raise PendingVerify(did) from exc
-    (slot / "task").write_text(spec.fence)
-    (slot / "pending").write_text(str(create_by + 120))
-    return slot, True
+    with slot_lock(device):
+        if (device / "released").exists() or (device / "release").exists() or time.time() >= stop_by:
+            raise CapacityUnavailable("closed lease")
+        if slot.exists():
+            if not (slot / "active").exists() or (slot / "task").read_text() != spec.fence:
+                raise PendingVerify(did)
+            return slot, False
+        if time.time() >= create_by:
+            raise CapacityUnavailable("create_by expired")
+        slot.mkdir()
+        # The task fence uniquely identifies the creator. The pending marker must
+        # be visible to release before any provider operation can start.
+        write_marker(slot / "task", spec.fence)
+        write_marker(slot / "pending", str((visibility_until or create_by) + 120))
+        return slot, True
 
 
 def slots(root: Path, did: str | None) -> list[Path]:
@@ -96,7 +131,9 @@ def pending(slot: Path) -> bool:
 
 
 def mark(slot: Path, ref: str) -> None:
-    (slot / "active").write_text(ref)
+    # Caller holds the device lock. A late provider handle voids an absence proof.
+    (slot.parent / "released").unlink(missing_ok=True)
+    write_marker(slot / "active", ref)
     (slot / "pending").unlink(missing_ok=True)
 
 
@@ -141,9 +178,7 @@ class TunnelLease:
 
     def set_deadline(self, did: str, generation: int, stop_by: float) -> None:
         slot = lease(self.root, did) / str(generation)
-        with NamedTemporaryFile(dir=slot, mode="w", delete=False) as temp:
-            temp.write(str(stop_by))
-        Path(temp.name).replace(slot / "stop_by")
+        write_marker(slot / "stop_by", str(stop_by))
 
 
 def run_forward(

@@ -372,13 +372,14 @@ def test_mcp_subprocess_export_root_and_no_overwrite(tmp_path):
     )
     p = subprocess.run(
         ["ml-orch-v2-mcp", "--root", str(state)],
-        input="\n" + payload + "\n\n",
+        input='{"jsonrpc":"2.0","id":"init","method":"initialize"}\n' + payload + "\n\n",
         capture_output=True,
         text=True,
         check=True,
         timeout=10,
     )
     rows = [json.loads(line) for line in p.stdout.splitlines()]
+    assert rows.pop(0)["result"]["capabilities"]["tools"] == {}
     assert [r["id"] for r in rows] == list(range(len(calls)))
     assert [r["result"]["isError"] for r in rows] == [False, *([True] * len(blocked)), False, False]
     assert existing.read_bytes() == b"intact" and (exports / "ok.ckpt").read_bytes() == b"state"

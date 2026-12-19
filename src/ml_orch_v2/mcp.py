@@ -5,12 +5,18 @@ import json
 import os
 import sqlite3
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+from weakref import WeakSet
 
 from .cli import execute, failure
 from .master import LocalMaster
 from .types import Json, OrchError, ReadOnlyViolationError, envelope
+
+# Each stdio session owns one master. Direct dispatch uses the same lifetime.
+_initialized: WeakSet[LocalMaster] = WeakSet()
 
 # The first identifier maps to the CLI's positional id. A ? marks an optional field.
 TOOLS = {
@@ -151,13 +157,18 @@ def handle(master: LocalMaster, request: Json) -> Json | None:
     ):
         return error(-32600, "Invalid request")
     if "id" not in request:
+        # notifications/initialized and other notifications require no reply.
         return None
+    if type(request["id"]) not in (int, str):
+        reply["id"] = None
+        return error(-32600, "Invalid request id")
     params = request.get("params", {})
     if not isinstance(params, dict):
         return error(-32602, "Invalid params")
     result: Json
     match request["method"]:
         case "initialize":
+            _initialized.add(master)
             versions = ("2025-06-18", "2025-03-26", "2024-11-05")
             version = params.get("protocolVersion")
             result = {
@@ -175,6 +186,8 @@ def handle(master: LocalMaster, request: Json) -> Json | None:
                 ]
             }
         case "tools/call":
+            if master not in _initialized:
+                return error(-32002, "Initialize the session first")
             try:
                 result = call(master, params["name"], params.get("arguments") or {})
             except (KeyError, TypeError, ValueError) as exc:
@@ -189,20 +202,45 @@ def handle(master: LocalMaster, request: Json) -> Json | None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, default=Path(".ml-orch-v2"))
-    with closing(LocalMaster(parser.parse_args().root)) as master:
+    output = threading.Lock()
+
+    def emit(response: Json | None) -> None:
+        if response is not None:
+            with output:
+                print(json.dumps(response), flush=True)
+
+    def dispatch(request: Json) -> None:
+        emit(handle(master, request))
+
+    with (
+        closing(LocalMaster(parser.parse_args().root)) as master,
+        ThreadPoolExecutor(1) as ordinary,
+        ThreadPoolExecutor(1) as control,
+    ):
         for line in sys.stdin.buffer:
             if not line.strip():
                 continue
             try:
-                response = handle(master, json.loads(line))
+                request = json.loads(line)
             except (ValueError, RecursionError):
-                response = {
-                    "jsonrpc": "2.0",
-                    "id": None,
-                    "error": {"code": -32700, "message": "Parse error"},
-                }
-            if response is not None:
-                print(json.dumps(response), flush=True)
+                ordinary.submit(
+                    emit,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32700, "message": "Parse error"},
+                    },
+                )
+                continue
+            method = request.get("method") if isinstance(request, dict) else None
+            params = request.get("params") if method == "tools/call" else None
+            # Preserve pipeline order except for liveness and cancellation during a long wait.
+            if master not in _initialized or method == "ping":
+                dispatch(request)
+            elif isinstance(params, dict) and params.get("name") in ("run_stop", "lease_release"):
+                control.submit(dispatch, request)
+            else:
+                ordinary.submit(dispatch, request)
 
 
 if __name__ == "__main__":

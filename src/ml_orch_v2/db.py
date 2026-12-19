@@ -152,6 +152,15 @@ CREATE TABLE IF NOT EXISTS workflow_nodes (
     PRIMARY KEY (workflow_id, node_id)
 );
 
+CREATE TABLE IF NOT EXISTS workflow_dispatches (
+    workflow_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    request_key TEXT NOT NULL,
+    resolved_spec_json TEXT NOT NULL,
+    PRIMARY KEY (workflow_id,node_id),
+    FOREIGN KEY (workflow_id,node_id) REFERENCES workflow_nodes(workflow_id,node_id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS active_uploads (
     upload_id TEXT PRIMARY KEY,
     task_lease_id TEXT NOT NULL REFERENCES task_leases(task_lease_id) ON DELETE CASCADE,

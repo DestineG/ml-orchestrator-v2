@@ -925,7 +925,7 @@ def test_slurm_single_generation_job_fence_and_reap(tmp_path, monkeypatch):
     assert not adapter.release("d1", "901").clean
     cmds.linger = False
     assert adapter.release("d1", "901").clean
-    assert [c[0] for c in cmds.calls_for("scancel")] == [["scancel", "901"]] * 2
+    assert [c[0] for c in cmds.calls_for("scancel")] == [["scancel", "--clusters=cluster", "901"]] * 2
     assert set(cmds.jobs) == {"999"}
 
 

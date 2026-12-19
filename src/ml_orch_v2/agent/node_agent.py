@@ -22,19 +22,23 @@ type Json = dict[str, Any]
 Streams = TypedDict("Streams", {"stdin": int, "stdout": int, "stderr": int})
 BLOCK = 256 * 1024
 TAIL = 64 * 1024
+ERRORS = (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError)
 
 
-def telemetry(root: Path = Path("/sys/fs/cgroup")) -> dict[str, int]:
+def telemetry(root: Path = Path("/sys/fs/cgroup"), proc: Path = Path("/proc/self/cgroup")) -> Json:
     stats = {}
+    with suppress(OSError, ValueError):
+        if membership := re.search(r"(?m)^0::/(.*)$", proc.read_text()):
+            group = (root / membership[1]).resolve()
+            if group.is_relative_to(root.resolve()) and group.is_dir():
+                root = group
     with suppress(OSError, ValueError):
         stats["current"] = int((root / "memory.current").read_text())
     fields = {"stat": {"anon", "shmem", "file", "file_dirty"}, "events": {"oom", "oom_kill"}}
     for file, keys in fields.items():
         with suppress(OSError, ValueError):
-            for line in (root / ("memory." + file)).read_text().splitlines():
-                key, value = line.split()
-                if key in keys:
-                    stats[key] = int(value)
+            lines = (root / ("memory." + file)).read_text().splitlines()
+            stats.update((k, int(v)) for k, v in map(str.split, lines) if k in keys)
     return stats
 
 
@@ -72,14 +76,13 @@ class Checkpoints:
                 item, self.pending = self.pending, None
             try:
                 self.send(*item)
-            except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError) as exc:
+            except ERRORS as exc:
                 print("checkpoint warning:", exc, file=sys.stderr, flush=True)
                 with self.cv:
                     if isinstance(exc, OSError) and exc.errno in (400, 403):
                         continue
-                    if not self.pending and (
-                        self.deadline is None or time.time() + 0.25 < self.deadline
-                    ):
+                    retry = self.deadline is None or time.time() + 0.25 < self.deadline
+                    if not self.pending and retry:
                         self.pending = item
                         self.cv.wait(0.25)
 
@@ -115,9 +118,7 @@ def environment(root: Path, extra: dict[str, str] | None = None) -> dict[str, st
     return env | {"ML_STOP_FILE": str(root / "control/STOP"), "PYTHONDONTWRITEBYTECODE": "1"}
 
 
-def launch(
-    command: list[str], root: Path, env: dict[str, str]
-) -> tuple[Popen[bytes], Callable[[], None]]:
+def launch(command: list[str], root: Path, env: Json) -> tuple[Popen[bytes], Callable[[], None]]:
     io: Streams = {"stdin": DEVNULL, "stdout": PIPE, "stderr": STDOUT}
     cwd = root / "work"
     if sys.platform == "win32":
@@ -225,32 +226,28 @@ class Agent:
                     evict(dest.fileno(), dest.tell())
                 data.chmod(0o444)
                 return {"sha256": digest.hexdigest()}
-            value: Json = json.loads(response.read())
-            return value
+            return dict(json.loads(response.read()))
 
     def heartbeat(self) -> None:
-        while time.time() < self.stop_by:
-            with suppress(Exception):
-                reply = self.request("heartbeat", telemetry())
-                if reply["generation"] != int(self.config["fence"].split(":")[1]) or reply["stop"]:
-                    self.stop.set()
-                self.stop_by = reply["stop_by"]
-            time.sleep(0.4)
+        reply = self.request("heartbeat", telemetry())
+        if reply["generation"] != int(self.config["fence"].split(":")[1]) or reply["stop"]:
+            self.stop.set()
+        self.stop_by = reply["stop_by"]
 
     def guard(self) -> None:
         early = self.spec.get("graceful_stop_s")
         window = early if early is not None else min(60, max(1, (self.stop_by - time.time()) * 0.1))
         sentinel = Path(self.env["ML_STOP_FILE"])
-        while time.time() < self.stop_by and not (self.slot.parent / "release").exists():
-            if time.time() >= self.stop_by - window and not sentinel.exists():
+        release = self.slot.parent / "release"
+        while True:
+            end = self.stop.wait(0.05) or release.exists() or time.time() >= self.stop_by
+            if end or (time.time() >= self.stop_by - window and not sentinel.exists()):
                 with suppress(OSError):
                     sentinel.touch()
-            if self.stop.wait(0.05):
+            if end:
                 break
         self.stop.set()
-        with suppress(OSError):
-            sentinel.touch()
-        if not (self.slot.parent / "release").exists():
+        if not release.exists():
             time.sleep(min(window, max(0, self.stop_by - time.time())))
         if self.kill:
             self.kill()
@@ -261,19 +258,16 @@ class Agent:
     def stream_logs(self) -> None:
         token, partial = self.config["token"], b""
         while True:
-            self.flush.wait(1)
+            if not self.logs:
+                self.flush.wait(1)
             self.flush.clear()
             data = b"".join(self.logs.popleft() for _ in range(min(2, len(self.logs))))
-            if self.logs:
-                self.flush.set()
             if data:
+                combined = partial + data
+                text = redact(combined, token)[len(redact(partial, token)) :]
+                partial = combined.rsplit(b"\n", 1)[-1][-TAIL:]
                 with suppress(Exception):
-                    # Reapply redaction across a split credential without resending its prefix.
-                    combined = partial + data
-                    text = redact(combined, token)[len(redact(partial, token)) :]
-                    partial = combined.rsplit(b"\n", 1)[-1][-TAIL:]
-                    if text:
-                        self.request("logs", {"text": text}, 1)
+                    self.request("logs", {"text": text}, 1)
 
     def receipt(self, data: Json) -> None:
         end, delay = time.monotonic() + self.grace, 0.1
@@ -290,9 +284,19 @@ class Agent:
     def upload(self, kind: str, seq: int, file: Path) -> None:
         route = f"out/{kind}/{quote(file.name)}?seq={seq}"
         self.request(route, file, max(30, self.spec["stall_timeout_s"]))
+        if kind == "checkpoint" and file.parent.resolve() == file.parent:
+            for ready in file.parent.iterdir():
+                if ready.name.isdecimal() and int(ready.name) <= seq and ready.is_file():
+                    with suppress(OSError):
+                        ready.unlink()
 
     def run(self) -> None:
-        for job in (self.guard, self.heartbeat, self.stream_logs):
+        def monitor() -> None:
+            while not self.stop.wait(0.4):
+                with suppress(Exception):
+                    self.heartbeat()
+
+        for job in (self.guard, monitor, self.stream_logs):
             threading.Thread(target=job, daemon=True).start()
         tail, lock = bytearray(), threading.Lock()
         code, gap = -1, False
@@ -310,7 +314,8 @@ class Agent:
                     raise ValueError("input digest mismatch")
             for folder in ("code", "inputs", "resume"):
                 (self.root / folder).chmod(0o555)
-            if self.stop.is_set():
+            self.heartbeat()
+            if self.stop.is_set() or time.time() >= self.stop_by:
                 return
             proc, self.kill = launch(self.spec["command"], self.root, self.env)
 
@@ -335,7 +340,7 @@ class Agent:
             self.kill = None
             reader.join(3)
             gap = reader.is_alive()
-        except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError) as exc:
+        except ERRORS as exc:
             with lock:
                 tail.extend(str(exc).encode())
             gap = True
@@ -369,7 +374,7 @@ def lock_agent(fd: int) -> None:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-def main() -> None:
+if __name__ == "__main__":
     slot = Path.cwd().resolve()
     # The OS drops this lock even on a hard kill. Publish only once locked.
     fd = os.open(slot / "alive", os.O_RDWR | os.O_CREAT)
@@ -391,7 +396,3 @@ def main() -> None:
                 (root / folder).chmod(0o755)
         shutil.rmtree(root, onexc=retry)
         (slot / "clean").touch()
-
-
-if __name__ == "__main__":
-    main()

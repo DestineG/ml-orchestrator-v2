@@ -19,7 +19,18 @@ from ..types import (
     PendingVerify,
     ReleaseResult,
 )
-from .remote import Runner, bootstrap, checked, claim, lease, mark, pending, run, slots
+from .remote import (
+    Runner,
+    bootstrap,
+    checked,
+    claim,
+    lease,
+    mark,
+    pending,
+    run,
+    slot_lock,
+    write_marker,
+)
 
 
 class SlurmAdapter:
@@ -108,6 +119,7 @@ kill -0 "$SSH_PID" || exit 1
             try:
                 result = self.runner(cmd, input=script, timeout=max(1, create_by - time.time()))
             except (OSError, subprocess.TimeoutExpired) as exc:
+                (slot / "uncertain").touch()
                 raise PendingVerify(did) from exc
             if result.returncode:
                 if re.search(
@@ -115,69 +127,141 @@ kill -0 "$SSH_PID" || exit 1
                     result.stderr + " " + result.stdout,
                     re.IGNORECASE,
                 ):
-                    (slot / "pending").unlink()
+                    with slot_lock(slot.parent):
+                        (slot / "rejected").touch()
+                        (slot / "pending").unlink(missing_ok=True)
                     raise CapacityUnavailable(result.stderr)
+                (slot / "uncertain").touch()
                 raise PendingVerify(did)
-            job = result.stdout.strip().split(";")[0]
-            if not job.isdecimal():
+            job, _, cluster = result.stdout.strip().partition(";")
+            if not job.isdecimal() or (cluster and not re.fullmatch(r"[\w.-]+", cluster)):
+                (slot / "uncertain").touch()
                 raise PendingVerify(did)
-            mark(slot, job)
-            if (slot.parent / "release").exists() or time.time() >= stop_by:
+            with slot_lock(slot.parent):
+                write_marker(slot / "cluster", cluster)
+                (slot / "absent").unlink(missing_ok=True)
+                mark(slot, job)
+                late = (slot.parent / "release").exists() or time.time() >= stop_by
+            if late:
                 self.release(did, job)
                 raise PendingVerify(did)
         return EnsureResult((slot / "active").read_text(), self.offer)
 
-    def queue(self) -> dict[str, tuple[str, str]]:
-        text = checked(self.runner(["squeue", "--me", "--noheader", "--format=%i|%j|%T"], timeout=30))
+    def queue(self, cluster: str = "") -> dict[tuple[str, str], tuple[str, str]]:
+        scope = ["--clusters=" + cluster] if cluster else []
+        text = checked(
+            self.runner(["squeue", *scope, "--me", "--noheader", "--format=%i|%j|%T"], timeout=30)
+        )
         jobs = {}
         for line in text.splitlines():
             match = re.fullmatch(r"(\d+)\|orch-([\w-]+)\|([A-Z_]+)", line.strip())
             if match:
-                jobs[match[2]] = (match[1], match[3])
+                jobs[cluster, match[1]] = (match[2], match[3])
         return jobs
 
+    @staticmethod
+    def _identity(slot: Path) -> tuple[str, str]:
+        cluster = slot / "cluster"
+        active = slot / "active"
+        return (
+            cluster.read_text() if cluster.exists() else "",
+            active.read_text() if active.exists() else "",
+        )
+
+    @staticmethod
+    def _absent(slot: Path) -> bool:
+        """Require observations separated by a visibility interval across reconciles."""
+        marker = slot / "absent"
+        if not marker.exists():
+            marker.touch()
+            return False
+        return time.time() - marker.stat().st_mtime >= 3
+
     def inspect(self, device_lease_id: str | None = None) -> list[InspectResult]:
-        jobs = self.queue()
         rows = []
-        known = slots(self.root, device_lease_id)
-        if device_lease_id is None:
-            tracked = {s.parent.name for s in known}
-            for name, (jid, _) in jobs.items():
-                if name not in tracked:
-                    rows.append(InspectResult(name, jid, "running", generation=1))
-        for slot in known:
-            did = slot.parent.name
-            if did in jobs:
-                job, status = jobs[did]
-                (slot / "seen").touch()
-                if not (slot / "active").exists():
-                    mark(slot, job)
-                phase = "queued" if status in {"PENDING", "CONFIGURING"} else "running"
-            elif (slot / "active").exists():
-                job = (slot / "active").read_text()
-                phase = (
-                    "finished"
-                    if (slot / "seen").exists() or time.time() - (slot / "active").stat().st_mtime >= 3
-                    else "queued"
-                )
-            else:
+        devices = (
+            [lease(self.root, device_lease_id)]
+            if device_lease_id
+            else (list(self.root.iterdir()) if self.root.exists() else [])
+        )
+        inventories: dict[str, dict[tuple[str, str], tuple[str, str]]] = {}
+        for device in devices:
+            slot = device / "1"
+            if not slot.is_dir():
                 continue
-            rows.append(InspectResult(did, job, phase, generation=1))
+            did = device.name
+            with slot_lock(device):
+                if (slot / "rejected").exists():
+                    continue
+                cluster, job = self._identity(slot)
+                if cluster not in inventories:
+                    inventories[cluster] = self.queue(cluster)
+                jobs = inventories[cluster]
+                if not job:
+                    if pending(slot) and not (slot / "uncertain").exists():
+                        continue
+                    matches = [jid for (_, jid), (name, _) in jobs.items() if name == did]
+                    if len(matches) != 1:
+                        continue
+                    job = matches[0]
+                    mark(slot, job)
+                row = jobs.get((cluster, job))
+                if row:
+                    if row[0] != did:
+                        continue
+                    (slot / "absent").unlink(missing_ok=True)
+                    phase = "queued" if row[1] in {"PENDING", "CONFIGURING"} else "running"
+                elif (device / "released").exists():
+                    continue
+                else:
+                    phase = "finished" if self._absent(slot) else "queued"
+                rows.append(InspectResult(did, job, phase, generation=1))
         return rows
 
     def release(self, device_lease_id: str, backend_ref: str | None = None) -> ReleaseResult:
         did = device_lease_id
-        d = lease(self.root, did)
-        d.mkdir(parents=True, exist_ok=True)
-        (d / "release").touch()
-        job = self.queue().get(did)
-        if job:
-            for slot in slots(self.root, did):
-                mark(slot, job[0])
-            self.runner(["scancel", job[0]], timeout=30)
-            if did in self.queue():
+        device = lease(self.root, did)
+        slot = device / "1"
+        with slot_lock(device):
+            (device / "release").touch()
+            # A definitive sbatch rejection proves no allocation was made.
+            if (slot / "rejected").exists() and not backend_ref:
+                (device / "released").touch()
+                return ReleaseResult(True)
+            cluster, known = self._identity(slot)
+            if backend_ref and known and backend_ref != known:
                 return ReleaseResult(False)
-        if any(pending(s) for s in slots(self.root, did)):
-            return ReleaseResult(False)
-        (d / "released").touch()
-        return ReleaseResult(True)
+            job = known or backend_ref
+            jobs = self.queue(cluster)
+            if not job:
+                if pending(slot) and not (slot / "uncertain").exists():
+                    return ReleaseResult(False)
+                matches = [jid for (_, jid), (name, _) in jobs.items() if name == did]
+                if len(matches) > 1:
+                    return ReleaseResult(False)
+                if not matches:
+                    slot.mkdir(exist_ok=True)
+                    if pending(slot) or (not (device / "released").exists() and not self._absent(slot)):
+                        return ReleaseResult(False)
+                    (device / "released").touch()
+                    return ReleaseResult(True)
+                job = matches[0]
+            if not job.isdecimal():
+                return ReleaseResult(False)
+            if not known:
+                slot.mkdir(exist_ok=True)
+                mark(slot, job)
+            row = jobs.get((cluster, job))
+            if row:
+                if row[0] != did:
+                    return ReleaseResult(False)
+                (device / "released").unlink(missing_ok=True)
+                (slot / "absent").unlink(missing_ok=True)
+                scope = ["--clusters=" + cluster] if cluster else []
+                cancelled = self.runner(["scancel", *scope, job], timeout=30)
+                if cancelled.returncode or (cluster, job) in self.queue(cluster):
+                    return ReleaseResult(False)
+            elif not (device / "released").exists() and not self._absent(slot):
+                return ReleaseResult(False)
+            (device / "released").touch()
+            return ReleaseResult(True)

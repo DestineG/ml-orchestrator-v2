@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from typing import Protocol
 from urllib.parse import unquote, urlsplit
 
-from ..protocols import Ack, UploadGuard, canonical, component, join_uri, overlaps, within
+from ..protocols import Ack, UploadGuard, canonical, component, join_uri, overlaps, staging, within
 from ..types import ListPage, ObjectMeta, PutResult, ReadOnlyViolationError
 from .storage_local import CHUNK, LocalFSStorage
 
@@ -33,6 +33,11 @@ class DriveTransport(Protocol):
 # Nested reads and renames during publication share the request's cancellation,
 # while independent downloads and temporary-object cleanup remain unaffected.
 publishing: ContextVar[threading.Event | None] = ContextVar("publishing", default=None)
+
+
+def cancel_signal() -> threading.Event | None:
+    stage = staging.get()
+    return stage.cancel if stage else publishing.get()
 
 
 @contextmanager
@@ -72,7 +77,7 @@ class RcloneTransport:
         return u.netloc + ":" + unquote(u.path).lstrip("/")
 
     def call(self, *args: str) -> bytes:
-        cancel = publishing.get() if args[0] == "moveto" else None
+        cancel = cancel_signal() if args[0] == "moveto" else None
         if cancel and cancel.is_set():
             raise TimeoutError("cancelled")
         with (
@@ -98,7 +103,7 @@ class RcloneTransport:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
             ) as p,
-            interruptible(p, publishing.get()),
+            interruptible(p, cancel_signal()),
         ):
             assert p.stdout
             with p.stdout:
@@ -234,7 +239,7 @@ class GDriveAdapter:
                 size += len(block)
                 yield block
 
-        guard = on_ack if isinstance(on_ack, UploadGuard) else None
+        guard = staging.get() or (on_ack if isinstance(on_ack, UploadGuard) else None)
 
         def write(uri: str, data: Iterable[bytes], progress: Ack | None) -> None:
             if guard:
@@ -245,7 +250,7 @@ class GDriveAdapter:
                 self.transport.write(uri, data, progress)
 
         context = publishing.set(guard.cancel if guard else None)
-        moved = False
+        moved = staged = False
         try:
             write(tmp, chunks(), on_ack)
             if size_bytes is not None and size != size_bytes:
@@ -253,9 +258,20 @@ class GDriveAdapter:
             result = PutResult(dst, size, digest.hexdigest())
             # Do not queue receipts behind checkpoint publication.
             if kind == "checkpoint":
-                with self._publish:
-                    moved = self.install(tmp, result, guard)
-                    if int(self.latest(ns).get("seq", 0)) < seq:
+
+                def install() -> None:
+                    nonlocal moved
+                    with self._publish:
+                        moved = self.install(tmp, result, guard)
+
+                def discard() -> None:
+                    if not moved:
+                        self.transport.delete(tmp)
+
+                def publish() -> None:
+                    with self._publish:
+                        if int(self.latest(ns).get("seq", 0)) >= seq:
+                            return
                         payload = json.dumps(result.ref(kind) | {"seq": seq}).encode()
                         pointer = tmp + "-latest.json"
                         try:
@@ -267,12 +283,19 @@ class GDriveAdapter:
                             with suppress(OSError):
                                 self.transport.delete(pointer)
                             raise
+
+                if stage := staging.get():
+                    stage.install, stage.publish, stage.discard = install, publish, discard
+                    staged = True
+                else:
+                    install()
+                    publish()
             else:
                 moved = self.install(tmp, result, guard)
             return result
         finally:
             publishing.reset(context)
-            if not moved:
+            if not staged and not moved:
                 with suppress(OSError):
                     self.transport.delete(tmp)
 

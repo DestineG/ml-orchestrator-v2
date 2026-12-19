@@ -16,8 +16,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from .agent.node_agent import redact
 from .db import Database
-from .protocols import GuardedStorage, StorageAdapter, UploadGuard, component, join_uri
-from .types import Json, OrchError, StaleLease
+from .protocols import GuardedStorage, StorageAdapter, UploadGuard, component, join_uri, staging
+from .types import Json, OrchError, PutResult, StaleLease
 
 BLOCK = 256 * 1024
 AUTH = """SELECT t.*,d.stop_by,g.managed_output_prefix,g.readonly_roots_json
@@ -55,6 +55,8 @@ class TransferServer(ThreadingHTTPServer):
 class ScopedTransferProxy:
     def __init__(self, db: Database, storage: StorageAdapter):
         self.db, self.storage = db, storage
+        # Serialize commits for a task without blocking streams, receipts or stops.
+        self.checkpoints = [threading.Lock() for _ in range(64)]
 
         class Handler(Request):
             proxy = self
@@ -273,11 +275,22 @@ class Request(BaseHTTPRequestHandler):
             )
             if not receipt:
                 watch.remaining()
+            if kind != "checkpoint":
+                return record(result)
+            locks = self.proxy.checkpoints
+            with locks[hash(tid) % len(locks)]:
+                guard.check()
+                if guard.install:
+                    guard.install()
+                return record(result)
+
+        def record(result: PutResult) -> Json:
+            receipt = kind == "receipt"
             ref = "ref:" + secrets.token_hex(12)
             with db.transaction() as conn:
-                self.authorize(conn)
+                current = self.authorize(conn)
                 seen(conn)
-                conn.execute(
+                inserted = conn.execute(
                     """INSERT OR IGNORE INTO artifacts(artifact_ref,storage_id,uri,kind,
                     sha256,size_bytes,producer_task_lease_id,seq,created_at)
                     VALUES(?,?,?,?,?,?,?,?,?)""",
@@ -314,13 +327,34 @@ class Request(BaseHTTPRequestHandler):
                         ),
                     )
                 elif kind == "checkpoint":
-                    conn.execute(
+                    advanced = conn.execute(
                         """UPDATE task_leases SET latest_ckpt_ref=? WHERE task_lease_id=?
                         AND COALESCE((SELECT seq FROM artifacts WHERE artifact_ref=latest_ckpt_ref),0)<?""",
                         (ref, tid, seq),
                     )
-                    # Retain the last three sequences and all pinned inputs. Claim
-                    # victims under the writer lock but prune only after commit.
+            if kind == "checkpoint":
+                guard.committed.set()
+                # SQL decides the winner before a storage reader can observe the pointer.
+                # Never hold the SQLite writer lock over a remote rename.
+                if guard.publish and (advanced.rowcount or current["latest_ckpt_ref"] == ref):
+                    try:
+                        guard.check()
+                        guard.publish()
+                        guard.published.set()
+                    except Exception:
+                        # Restore the old pointer only if no newer commit won in the meantime.
+                        if inserted.rowcount and advanced.rowcount:
+                            with db.transaction() as conn:
+                                conn.execute(
+                                    """UPDATE task_leases SET latest_ckpt_ref=? WHERE task_lease_id=? AND latest_ckpt_ref=?""",
+                                    (current["latest_ckpt_ref"], tid, ref),
+                                )
+                                conn.execute(
+                                    "DELETE FROM artifacts WHERE artifact_ref=? AND NOT pinned", (ref,)
+                                )
+                        raise
+                with db.transaction() as conn:
+                    # Retain the last three sequences and all pinned inputs.
                     expired = conn.execute(
                         """DELETE FROM artifacts WHERE producer_task_lease_id=?
                         AND kind='checkpoint' AND NOT pinned AND seq < (
@@ -329,7 +363,6 @@ class Request(BaseHTTPRequestHandler):
                         ) RETURNING seq,artifact_ref""",
                         (tid, tid),
                     ).fetchall()
-            if kind == "checkpoint":
                 for row in expired:
                     with suppress(OSError, OrchError):
                         storage.prune(join_uri(namespace, kind, str(row["seq"])), frozenset())
@@ -351,17 +384,34 @@ class Request(BaseHTTPRequestHandler):
         refs: list[Json] = []
 
         def transfer() -> None:
+            token = staging.set(guard if kind == "checkpoint" else None)
             try:
                 refs.append(commit())
             except Exception as exc:  # noqa: BLE001 - relay worker errors to request handler
                 errors.append(exc)
             finally:
+                staging.reset(token)
                 done.set()
+                if guard.discard:
+                    with suppress(OSError):
+                        guard.discard()
 
         threading.Thread(target=transfer, daemon=True).start()
         try:
             while not done.wait(min(0.2, watch.remaining())):
-                self.authorize()
+                try:
+                    self.authorize()
+                except StaleLease:
+                    if guard.published.is_set():
+                        continue
+                    guard.cancel.set()
+                    if not guard.committed.is_set():
+                        raise
+                    if not done.wait(min(2, watch.remaining())):
+                        raise TimeoutError("Publication outcome unknown") from None
+                    if not guard.published.is_set():
+                        raise
+                    break
             if errors:
                 raise errors[0]
         finally:
