@@ -960,3 +960,104 @@ def test_workflow_cycle_rejection_then_hotfix_only_failed_node(tmp_path, resume)
         assert m.db.one(TASK, child)["parent_run_id"] == original and "patched" in m.logs(child)["tail"]
         assert len(m.db.rows("SELECT * FROM task_leases")) == 3
         integrity(m)
+
+
+def test_remote_missing_output_preserves_later_files_and_clean_agent_exit(tmp_path):
+    from ml_orch_v2.adapters.compute_local import AGENT
+
+    slot = tmp_path / "remote"
+    slot.mkdir()
+    agents = []
+
+    def run_ssh(argv, *, input, timeout):
+        if "-R" not in argv:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        # Run the standalone supervisor with the real tunnel assignment and loopback proxy.
+        proc = subprocess.run(
+            [PY, "-I", AGENT],
+            check=False,
+            cwd=slot,
+            input=json.dumps(assignment_from_stdin(input)),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        agents.append(proc)
+        return proc
+
+    backend = SSHAdapter("host", (0,), "cpu", 16, 100, root=tmp_path / "slots", runner=run_ssh)
+    script = """import os
+from pathlib import Path
+out = Path(os.environ['ML_OUTPUT_DIR'])
+(out/'directory').mkdir()
+(out/'answer').write_bytes(b'42')
+"""
+    spec = TaskSpec.parse(job(script, required_outputs=["missing", "directory", "answer"]))
+    with closing(LocalMaster(tmp_path, {"ssh": backend})) as master:
+        master.create_grant(Grant("g", ("ssh",)))
+        result = master.wait(master.submit("g", spec)["run"])
+        assert (result["task_result"], result["reason"]) == ("failed", "MISSING_OUTPUT")
+        assert agents[0].returncode == 0, agents[0].stderr
+        assert json.loads(master.fetch(result["run"], result["receipt"]))["exit_code"] == 0
+        assert set(result["outputs"]) == {"answer"}
+        assert master.fetch(result["run"], result["outputs"]["answer"]) == b"42"
+
+
+@pytest.mark.parametrize("failures", [2, 100])
+def test_output_transient_retry_limit_and_continuation(tmp_path, failures):
+    attempts = []
+
+    class Unavailable(LocalFSStorage):
+        def put(self, namespace, kind, seq, name, *args):
+            if kind == "output" and name == "first":
+                attempts.append(seq)
+                if len(attempts) <= failures:
+                    raise OSError("temporary storage outage")
+            return super().put(namespace, kind, seq, name, *args)
+
+    script = """import os
+from pathlib import Path
+for name in ('first','last'):
+    (Path(os.environ['ML_OUTPUT_DIR'])/name).write_text(name)
+"""
+    with closing(LocalMaster(tmp_path, storage=Unavailable())) as master:
+        master.create_grant(Grant("g"))
+        spec = TaskSpec.parse(job(script, required_outputs=["first", "last"]))
+        result = master.wait(master.submit("g", spec)["run"])
+        assert attempts == [1, 1, 1]
+        assert master.fetch(result["run"], result["outputs"]["last"]) == b"last"
+        if failures == 2:
+            assert result["task_result"] == "succeeded"
+            assert master.fetch(result["run"], result["outputs"]["first"]) == b"first"
+        else:
+            assert result["reason"] == "MISSING_OUTPUT"
+
+
+def test_release_guard_uses_only_receipt_grace(tmp_path):
+    slot = tmp_path / "generation"
+    slot.mkdir()
+    (tmp_path / "release").touch()
+    script = """import sys,time
+from pathlib import Path
+from ml_orch_v2.agent.node_agent import Agent
+Agent({'task':{'receipt_grace_s':0.15},'stop_by':time.time()+600},Path(sys.argv[1])).guard()
+"""
+    proc = subprocess.run([PY, "-c", script, str(slot)], check=False, timeout=4)
+    assert proc.returncode == 1 and (slot / "lost").is_file()
+    assert (slot / "sandbox/control/STOP").is_file()
+
+
+def test_cli_attribute_error_is_json(tmp_path):
+    (tmp_path / "targets.toml").write_text(
+        '[ssh]\nhost=123\ngpus=[0]\nhardware="cpu"\nram_gb=8\ndisk_gb=20\n'
+    )
+    proc = subprocess.run(
+        ["ml-orch-v2", "--root", str(tmp_path), "--json", "events"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert proc.returncode == 1 and "Traceback" not in proc.stderr
+    result = json.loads(proc.stdout)
+    assert not result["ok"] and result["error"]["code"]

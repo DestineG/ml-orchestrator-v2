@@ -184,3 +184,44 @@ def test_plan_order_and_disk_headroom(cloud):
     assert not cloud.plan("speed", HardwareNeeds(disk_gb=50))[0].warnings
     with pytest.raises(OrchError):
         cloud.plan("g", prefer="unknown")
+
+
+@pytest.mark.parametrize("denied", [False, True])
+def test_posix_state_permissions_are_best_effort(tmp_path, monkeypatch, denied):
+    import os
+    from types import SimpleNamespace
+
+    from ml_orch_v2 import db
+
+    root = tmp_path / "state"
+    root.mkdir()
+    path = root / "state.db"
+    path.touch()
+    native = os.name != "nt"
+    supports_modes = False
+    if native:
+        # Some POSIX mounts (including WSL DrvFS) ignore mode bits.
+        root.chmod(0o755)
+        path.chmod(0o644)
+        supports_modes = root.stat().st_mode & 0o777 == 0o755 and path.stat().st_mode & 0o777 == 0o644
+    else:
+        # Exercise the POSIX branch on Windows without changing the platform for pathlib.
+        monkeypatch.setattr(db, "os", SimpleNamespace(name="posix"))
+
+    calls = []
+    chmod = type(path).chmod
+
+    def record(target, mode):
+        calls.append((target, mode))
+        if denied:
+            raise PermissionError()
+        if native:
+            chmod(target, mode)
+
+    monkeypatch.setattr(type(path), "chmod", record)
+    database = db.Database(path)
+    assert calls == [(root, 0o700), (path, 0o600)]
+    assert database.one("PRAGMA integrity_check")["integrity_check"] == "ok"
+    if supports_modes and not denied:
+        assert root.stat().st_mode & 0o777 == 0o700
+        assert path.stat().st_mode & 0o777 == 0o600

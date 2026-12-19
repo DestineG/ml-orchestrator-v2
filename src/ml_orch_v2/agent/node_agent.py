@@ -145,8 +145,7 @@ def launch(command: list[str], root: Path, env: Json) -> tuple[Popen[bytes], Cal
     else:
         # A dedicated group leader gets EOF even when the supervisor dies by SIGKILL.
         watch = "import os,signal; os.read(0,1); os.killpg(0,signal.SIGKILL)"
-        cmd = [sys.executable, "-IS", "-c", watch]
-        leader = Popen(cmd, stdin=PIPE, process_group=0)
+        leader = Popen([sys.executable, "-IS", "-c", watch], stdin=PIPE, process_group=0)
 
         def kill() -> None:
             assert leader.stdin
@@ -189,6 +188,7 @@ class Agent:
         self.config, self.spec, self.stop_by = config, config["task"], config["stop_by"]
         self.env = environment(self.root, self.spec.get("env"))
         self.grace = self.spec.get("receipt_grace_s", 15)
+        self.upload_timeout = max(30, self.spec.get("stall_timeout_s", 120))
         self.logs: deque[bytes] = deque(maxlen=64)
         self.flush, self.stop = threading.Event(), threading.Event()
         self.kill: Callable[[], None] | None = None
@@ -209,7 +209,7 @@ class Agent:
                     conn.request("PUT", "/v1/" + route, src, headers)
                 # Only the proxy sees storage ACKs. It enforces inactivity after send.
                 if conn.sock:
-                    conn.sock.settimeout(max(1, self.stop_by - time.time()))
+                    conn.sock.settimeout(max(0.001, self.stop_by - time.time()))
             else:
                 body = json.dumps(data, ensure_ascii=False).encode()
                 conn.request("POST", "/v1/" + route, body, headers)
@@ -251,15 +251,14 @@ class Agent:
             time.sleep(min(window, max(0, self.stop_by - time.time())))
         if self.kill:
             self.kill()
-        time.sleep(max(0, self.stop_by - time.time()) + self.grace)
+        time.sleep(self.grace + (0 if release.exists() else max(0, self.stop_by - time.time())))
         (self.slot / "lost").touch()
         os._exit(1)
 
     def stream_logs(self) -> None:
         token, partial = self.config["token"], b""
         while True:
-            if not self.logs:
-                self.flush.wait(1)
+            self.flush.wait(0 if self.logs else 1)
             self.flush.clear()
             data = b"".join(self.logs.popleft() for _ in range(min(2, len(self.logs))))
             if data:
@@ -269,22 +268,26 @@ class Agent:
                 with suppress(Exception):
                     self.request("logs", {"text": text}, 1)
 
-    def receipt(self, data: Json) -> None:
-        end, delay = time.monotonic() + self.grace, 0.1
-        while (left := end - time.monotonic()) > 0:
+    def deliver(self, route: str, data: Json | Path) -> None:
+        output = isinstance(data, Path)
+        end = time.monotonic() + (self.stop_by - time.time() if output else self.grace)
+        retries, delay = 2, 0.1
+        while (left := end - time.monotonic()) > 0 and not (output and self.stop.is_set()):
             try:
-                self.request("receipt", data, min(3, left))
+                self.request(route, data, min(left, self.upload_timeout if output else 3))
                 return
             except (OSError, ValueError, http.client.HTTPException) as exc:
-                if isinstance(exc, OSError) and exc.errno == 403:
+                if getattr(exc, "errno", None) in (400, 403):
                     return
+                if output and (not retries or isinstance(exc, (ValueError, FileNotFoundError))):
+                    return
+                retries -= 1
                 time.sleep(max(0, min(delay, end - time.monotonic())))
                 delay = min(1, 2 * delay)
 
-    def upload(self, kind: str, seq: int, file: Path) -> None:
-        route = f"out/{kind}/{quote(file.name)}?seq={seq}"
-        self.request(route, file, max(30, self.spec["stall_timeout_s"]))
-        if kind == "checkpoint" and file.parent.resolve() == file.parent:
+    def checkpoint(self, seq: int, file: Path) -> None:
+        self.request(f"out/checkpoint/{quote(file.name)}?seq={seq}", file, self.upload_timeout)
+        if file.parent.resolve() == file.parent:
             for ready in file.parent.iterdir():
                 if ready.name.isdecimal() and int(ready.name) <= seq and ready.is_file():
                     with suppress(OSError):
@@ -300,7 +303,7 @@ class Agent:
             threading.Thread(target=job, daemon=True).start()
         tail, lock = bytearray(), threading.Lock()
         code, gap = -1, False
-        queue = Checkpoints(lambda seq, f: self.upload("checkpoint", seq, f))
+        queue = Checkpoints(self.checkpoint)
 
         def scan() -> None:
             for file in (self.root / "ckpt/ready").iterdir():
@@ -353,14 +356,12 @@ class Agent:
             receipt = {"exit_code": code, "log_gap": gap, "memory": telemetry(), "tail": text}
             while len(text.encode()) > TAIL or len(json.dumps(receipt).encode()) > 2 * TAIL:
                 receipt["tail"] = text = text[1024:]
-            self.receipt(receipt)
+            self.deliver("receipt", receipt)
         scan()
-        try:
-            if code == 0 and not self.stop.is_set():
-                for i, name in enumerate(self.spec["required_outputs"], 1):
-                    self.upload("output", i, self.root / "out" / name)
-        finally:
-            queue.finish(deadline=self.stop_by)
+        if code == 0 and not self.stop.is_set():
+            for i, name in enumerate(self.spec["required_outputs"], 1):
+                self.deliver(f"out/output/{quote(name)}?seq={i}", self.root / "out" / name)
+        queue.finish(deadline=self.stop_by)
 
 
 def lock_agent(fd: int) -> None:

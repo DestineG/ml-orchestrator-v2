@@ -226,7 +226,16 @@ def main() -> int:
                     return 0
             finally:
                 master.close()
-    except (OrchError, sqlite3.Error, ValueError, KeyError, TypeError, OverflowError, OSError) as exc:
+    except (
+        OrchError,
+        sqlite3.Error,
+        ValueError,
+        KeyError,
+        AttributeError,
+        TypeError,
+        OverflowError,
+        OSError,
+    ) as exc:
         result = failure(exc)
     print(json.dumps(result, indent=None if args.json else 2))
     return int(not result["ok"])

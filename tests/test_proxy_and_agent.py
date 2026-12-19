@@ -316,3 +316,27 @@ def test_latest_fsynced(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "fsync", record)
     LocalFSStorage().put(str(tmp_path), "checkpoint", 1, "ckpt", [b"x"])
     assert synced == [1, (tmp_path / "latest.json").stat().st_size]
+
+
+def test_output_retry_does_not_cross_stop_by(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    attempts = []
+    now = 100.0
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(
+        node_agent, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: now, sleep=sleep)
+    )
+
+    class Disconnected(node_agent.Agent):
+        def request(self, route, data, timeout):
+            attempts.append(timeout)
+            raise ConnectionResetError()
+
+    agent = Disconnected({"task": {}, "stop_by": now + 0.05}, tmp_path)
+    agent.deliver("out/output/answer?seq=1", tmp_path / "answer")
+    assert attempts == pytest.approx([0.05]) and now <= agent.stop_by

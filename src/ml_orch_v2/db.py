@@ -1,6 +1,7 @@
 """One short-lived connection per operation, shared WAL across agents."""
 
 import json
+import os
 import sqlite3
 import time
 from collections.abc import Iterator
@@ -191,8 +192,14 @@ CREATE INDEX IF NOT EXISTS idx_ev_device ON events(device_lease_id, event_id);
 class Database:
     def __init__(self, path: Path):
         self.path = path
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.name != "nt":
+            with suppress(OSError):
+                path.parent.chmod(0o700)
         with closing(self.connect()) as conn:
+            if os.name != "nt":
+                with suppress(OSError):
+                    path.chmod(0o600)
             conn.executescript("BEGIN IMMEDIATE;" + SCHEMA + "COMMIT;")
 
     def connect(self) -> sqlite3.Connection:
