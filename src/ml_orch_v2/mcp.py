@@ -101,7 +101,7 @@ def call(master: LocalMaster, name: str, arguments: Json) -> Json:
     args = argparse.Namespace(cmd=cmd, id=values.get(primary), **values)
     try:
         result = envelope(execute(master, args))
-    except (OrchError, sqlite3.Error, ValueError, KeyError, TypeError, OSError) as exc:
+    except (OrchError, sqlite3.Error, ValueError, KeyError, TypeError, OverflowError, OSError) as exc:
         result = failure(exc)
     return {
         "content": [{"type": "text", "text": json.dumps(result)}],
@@ -151,6 +151,8 @@ def handle(master: LocalMaster, request: Json) -> Json | None:
                 result = call(master, params["name"], params.get("arguments", {}))
             except (KeyError, TypeError, ValueError) as exc:
                 return error(-32602, str(exc))
+            except Exception:  # noqa: BLE001 - isolate a failed tool from the rest of the session
+                return error(-32603, "Internal error")
         case _:
             return error(-32601, "Method not found")
     return reply | {"result": result}
@@ -163,7 +165,7 @@ def main() -> None:
         for line in sys.stdin.buffer:
             try:
                 response = handle(master, json.loads(line))
-            except (ValueError, UnicodeError):
+            except (ValueError, RecursionError):
                 response = {
                     "jsonrpc": "2.0",
                     "id": None,

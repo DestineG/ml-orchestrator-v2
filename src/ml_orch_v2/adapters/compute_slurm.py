@@ -52,7 +52,7 @@ class SlurmAdapter:
         stop_by: float,
         reuse_device: str | None = None,
     ) -> EnsureResult:
-        if reuse_device:
+        if reuse_device or not spec.fence.startswith(f"{device_lease_id}:1:"):
             raise CapacityUnavailable("one job per device")
         did = device_lease_id
         slot, new = claim(self.root, did, spec, create_by, stop_by)

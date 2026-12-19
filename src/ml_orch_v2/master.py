@@ -10,7 +10,7 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 from .adapters.registry import settings, storage_backend, targets
-from .agent.node_agent import training_env
+from .agent.node_agent import redact, training_env
 from .db import Database
 from .protocols import ComputeAdapter, GuardedStorage, StorageAdapter, canonical, component, within
 from .proxy import ScopedTransferProxy
@@ -132,6 +132,8 @@ class LocalMaster:
         g = self.db.one(GRANT, grant_id)
         roots = [canonical(r) for r in json.loads(g["readonly_roots_json"])]
 
+        TaskSpec.validate_fields(data)
+
         def resolve(value: str, kind: str) -> str:
             if value.startswith("ref:"):
                 return value
@@ -141,7 +143,7 @@ class LocalMaster:
 
         spec = data.copy()
         for key, kind in (("code", "code"), ("resume_from", "checkpoint")):
-            if spec.get(key):
+            if spec.get(key) is not None:
                 spec[key] = resolve(spec[key], kind)
         if "inputs" in spec:
             spec["inputs"] = [resolve(r, "dataset") for r in spec["inputs"]]
@@ -545,13 +547,15 @@ class LocalMaster:
             return False
         if proof.clean:
             with self.db.transaction() as c:
-                c.execute(
+                changed = c.execute(
                     """UPDATE device_leases SET device_released=1,phase='released',
                     released_at=coalesce(released_at,?),actual_cost=coalesce(?,actual_cost),
-                    balance_after=coalesce(?,balance_after) WHERE device_lease_id=?""",
+                    balance_after=coalesce(?,balance_after) WHERE device_lease_id=? AND NOT device_released
+                    RETURNING release_reason""",
                     (time.time(), proof.actual_cost, proof.balance, did),
-                )
-            self.db.event("released", dict(d), reason=reason, actual_cost=proof.actual_cost)
+                ).fetchone()
+            if changed:
+                self.db.event("released", dict(d), reason=changed[0], actual_cost=proof.actual_cost)
         return proof.clean
 
     def finish(self, d: Json, state: str, now: float, *, heartbeat_cutoff: float | None = None) -> None:
@@ -693,7 +697,7 @@ class LocalMaster:
                 else:
                     self.finish(d, item.state, now)
             except Exception as exc:  # noqa: BLE001 - isolate each provider failure
-                self.db.event("reconcile_error", d, error=str(exc))
+                self.db.event("reconcile_error", d, error=redact(str(exc)))
 
     def wait(self, run: str) -> Json:
         while True:

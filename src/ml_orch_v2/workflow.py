@@ -45,6 +45,7 @@ class WorkflowEngine:
         for name, template in nodes.items():
             if not isinstance(template, dict):
                 raise OrchError("expected node template")
+            TaskSpec.validate_fields(template)
             spec = template.copy()
             if "env" in spec:
                 spec["env"] = training_env(spec["env"])

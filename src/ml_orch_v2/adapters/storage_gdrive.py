@@ -11,7 +11,7 @@ from contextlib import suppress
 from typing import Protocol
 from urllib.parse import unquote, urlsplit
 
-from ..protocols import Ack, canonical, component, join_uri, within
+from ..protocols import Ack, canonical, component, join_uri, overlaps, within
 from ..types import ListPage, ObjectMeta, PutResult, ReadOnlyViolationError
 from .storage_local import CHUNK, LocalFSStorage
 
@@ -37,7 +37,9 @@ class RcloneTransport:
         return u.netloc + ":" + unquote(u.path).lstrip("/")
 
     def call(self, *args: str) -> bytes:
-        p = subprocess.run(["rclone", *args], capture_output=True, timeout=120, check=False)
+        p = subprocess.run(
+            ["rclone", "--drive-skip-shortcuts", *args], capture_output=True, timeout=120, check=False
+        )
         if p.returncode in (3, 4):
             raise FileNotFoundError(args[-1])
         if p.returncode:
@@ -46,7 +48,9 @@ class RcloneTransport:
 
     def read(self, uri: str) -> Iterator[bytes]:
         with subprocess.Popen(
-            ["rclone", "cat", self.path(uri)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+            ["rclone", "--drive-skip-shortcuts", "cat", self.path(uri)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
         ) as p:
             assert p.stdout
             with p.stdout:
@@ -61,6 +65,7 @@ class RcloneTransport:
         # Read transfer counters concurrently so neither pipe can block the other.
         cmd = [
             "rclone",
+            "--drive-skip-shortcuts",
             "rcat",
             self.path(uri),
             "--use-json-log",
@@ -128,7 +133,7 @@ class GDriveAdapter:
         if (
             not isinstance(path, str)
             or not path.startswith("gdrive://")
-            or any(within(path, r) or within(r, path) for r in self.readonly)
+            or any(overlaps(path, r) for r in self.readonly)
         ):
             raise ReadOnlyViolationError(ns)
         return path

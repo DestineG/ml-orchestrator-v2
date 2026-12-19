@@ -11,6 +11,7 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
+from ..agent.node_agent import lock_agent
 from ..protocols import component
 from ..types import (
     CapacityUnavailable,
@@ -64,7 +65,7 @@ class LocalProcessCompute:
         try:
             with (slot / "warnings.log").open("wb") as warnings:
                 child = subprocess.Popen(
-                    [sys.executable, "-I", "-B", str(AGENT)],
+                    [getattr(sys, "_base_executable", sys.executable), "-I", "-B", str(AGENT)],
                     cwd=slot,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.DEVNULL,
@@ -94,6 +95,15 @@ class LocalProcessCompute:
             self.children.pop(slot, None)
             if not (slot / "clean").exists():
                 (slot / "lost").touch()
+        elif (slot / "alive").exists() and (slot / "alive").stat().st_size:
+            # Another master launched this generation. Never signal an unverified PID.
+            with (slot / "alive").open("r+b") as marker:
+                try:
+                    lock_agent(marker.fileno())
+                except OSError:
+                    return "running", int(slot.name)
+                if not (slot / "clean").exists():
+                    (slot / "lost").touch()
         if (slot / "lost").exists():
             return "lost", int(slot.name)
         return ("finished" if (slot / "clean").exists() else "running"), int(slot.name)

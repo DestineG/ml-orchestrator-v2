@@ -43,7 +43,10 @@ def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
     match cmd:
         case "create":
             config = read(args.spec)
-            config["budgets"] = {u: Budget(**b) for u, b in config.get("budgets", {}).items()}
+            budgets = config.get("budgets", {})
+            if not isinstance(budgets, dict):
+                raise OrchError("budgets must be an object")
+            config["budgets"] = {u: Budget(**b) for u, b in budgets.items()}
             m.create_grant(Grant(key, **config))
             return m.db.one(GRANT, key)
         case "show":
@@ -56,7 +59,11 @@ def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
             return {"device_lease": key, "keep_warm_until": m.set_handoff(key, args.window)}
         case "submit" | "resume":
             grant_id = m.db.one(TASK, key)["grant_id"] if cmd == "resume" else key
-            data = m.prepare(read(args.spec), grant_id)
+            raw = read(args.spec)
+            for field in ("resume_from", "code"):
+                if (value := getattr(args, field, None)) is not None:
+                    raw[field] = value
+            data = m.prepare(raw, grant_id)
             if cmd == "resume":
                 run = m.resume(key, **data)
             else:
@@ -142,6 +149,9 @@ def main() -> int:
                 )
             if name in ("create", "plan", "submit", "resume"):
                 p.add_argument("spec", nargs="?", default="{}", help="JSON object or @file")
+            if name == "resume":
+                p.add_argument("--from", dest="resume_from", help="checkpoint reference or path")
+                p.add_argument("--code", help="replacement code reference or path")
             if name == "submit":
                 p.add_argument("--key")
                 p.add_argument("--reuse-device")
@@ -169,7 +179,7 @@ def main() -> int:
             result = envelope(execute(master, args))
         finally:
             master.close()
-    except (OrchError, sqlite3.Error, ValueError, KeyError, TypeError, OSError) as exc:
+    except (OrchError, sqlite3.Error, ValueError, KeyError, TypeError, OverflowError, OSError) as exc:
         result = failure(exc)
     print(json.dumps(result, indent=None if args.json else 2))
     return int(not result["ok"])

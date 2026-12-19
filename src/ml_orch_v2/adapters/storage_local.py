@@ -12,6 +12,13 @@ from ..types import ListPage, ObjectMeta, PutResult, ReadOnlyViolationError
 CHUNK = 256 * 1024
 
 
+def checkpoint_pointer(root: Path) -> Path:
+    path = root / "latest.json"
+    if path.resolve() != path:
+        raise ReadOnlyViolationError(str(path))
+    return path
+
+
 class LocalFSStorage:
     storage_id = "local"
     # One proxy owns each task namespace. Never hold the lock during streaming.
@@ -59,20 +66,19 @@ class LocalFSStorage:
                 if on_ack and size_bytes is not None:
                     # Acknowledge the final block only once it is durable.
                     on_ack(total)
+                latest = checkpoint_pointer(root) if kind == "checkpoint" else None
                 if target.exists():
                     with target.open("rb") as existing:
                         if hashlib.file_digest(existing, "sha256").digest() != digest.digest():
                             raise ValueError("immutable object")
                 else:
                     temp.replace(target)
-                if kind == "checkpoint":
-                    latest = root / "latest.json"
-                    if not latest.exists() or json.loads(latest.read_bytes())["seq"] < seq:
-                        with temp.open("w", encoding="utf8") as pointer:
-                            json.dump(result.ref(kind) | {"seq": seq}, pointer)
-                            pointer.flush()
-                            os.fsync(pointer.fileno())
-                        temp.replace(latest)
+                if latest and (not latest.exists() or json.loads(latest.read_bytes())["seq"] < seq):
+                    with temp.open("w", encoding="utf8") as pointer:
+                        json.dump(result.ref(kind) | {"seq": seq}, pointer)
+                        pointer.flush()
+                        os.fsync(pointer.fileno())
+                    temp.replace(latest)
             return result
         finally:
             temp.unlink(missing_ok=True)
@@ -99,7 +105,7 @@ class LocalFSStorage:
     def prune(self, namespace: str, keep_uris: frozenset[str]) -> int:
         root = local_path(namespace)
         with self.commit:
-            latest = root / "latest.json"
+            latest = checkpoint_pointer(root)
             keep = {latest, *map(local_path, keep_uris)}
             if latest.exists():
                 keep.add(Path(json.loads(latest.read_bytes())["uri"]))

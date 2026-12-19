@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from .agent.node_agent import redact
 from .db import Database
 from .protocols import GuardedStorage, StorageAdapter, component, join_uri
 from .types import Json, OrchError, StaleLease
@@ -46,6 +47,10 @@ class Progress:
             self.high, self.last = count, time.monotonic()
 
 
+class TransferServer(ThreadingHTTPServer):
+    request_queue_size = 64
+
+
 class ScopedTransferProxy:
     def __init__(self, db: Database, storage: StorageAdapter):
         self.db, self.storage = db, storage
@@ -53,7 +58,7 @@ class ScopedTransferProxy:
         class Handler(Request):
             proxy = self
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = TransferServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
         self.thread = threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True)
         self.thread.start()
@@ -95,8 +100,9 @@ class Request(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(body)
+        with suppress(ConnectionError):
+            self.end_headers()
+            self.wfile.write(body)
 
     def handle_request(self) -> None:
         self.close_connection = True
@@ -159,11 +165,21 @@ class Request(BaseHTTPRequestHandler):
                     stop_by=task["stop_by"],
                     generation=task["generation"],
                 )
+            token = self.headers["Authorization"][7:]
             if path == "/v1/logs":
-                db.event("logs", task, entry=value)
+                text = value["text"]
+                if not isinstance(text, str):
+                    raise ValueError()
+                db.event("logs", task, entry={"text": redact(text, token)})
                 return self.reply(200)
             if path != "/v1/receipt" or not isinstance(value.get("exit_code"), int):
                 raise ValueError()
+            if "tail" in value:
+                if not isinstance(value["tail"], str):
+                    raise ValueError()
+                value["tail"] = redact(value["tail"], token)
+                body = json.dumps(value, ensure_ascii=False).encode()
+                size = len(body)
             kind, name, seq = "receipt", "terminal.json", 1
         elif self.command == "PUT" and path.startswith("/v1/out/"):
             kind, name = path[8:].split("/")

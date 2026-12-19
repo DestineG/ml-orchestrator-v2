@@ -93,8 +93,23 @@ class TaskSpec:
     receipt_grace_s: float = 15
     env: dict[str, str] = field(default_factory=dict)
 
+    @staticmethod
+    def validate_fields(data: Json) -> None:
+        for field_name in ("command", "inputs", "required_outputs", "input_roots", "deps"):
+            args = data.get(field_name, ())
+            if not isinstance(args, (list, tuple)) or not all(isinstance(a, str) for a in args):
+                raise OrchError(f"{field_name} must be an array of strings")
+        env = data.get("env", {})
+        if not isinstance(env, dict) or not all(isinstance(v, str) for v in env.values()):
+            raise OrchError("env must map names to strings")
+        for key in ("code", "resume_from"):
+            value = data.get(key)
+            if value is not None and (not isinstance(value, str) or not value):
+                raise OrchError(f"{key} must be a path or artifact reference")
+
     @classmethod
     def parse(cls, data: Json) -> Self:
+        cls.validate_fields(data)
         values = data.copy()
         values["needs"] = HardwareNeeds(**data.get("needs", {}))
         return cls(**values)

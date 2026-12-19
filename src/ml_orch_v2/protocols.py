@@ -86,6 +86,13 @@ def within(path: Path | str, root: Path | str) -> bool:
     )
 
 
+def overlaps(path: Path | str, root: Path | str) -> bool:
+    # Deny aliases conservatively without expanding positive grants to other paths.
+    if isinstance(path, str) and isinstance(root, str):
+        path, root = unquote(path).casefold(), unquote(root).casefold()
+    return within(path, root) or within(root, path)
+
+
 def join_uri(prefix: str, *parts: str) -> str:
     root = canonical(prefix)
     if isinstance(root, Path):
@@ -109,7 +116,7 @@ class GuardedStorage:
 
     def writable(self, namespace: str) -> str:
         path = canonical(namespace)
-        if not within(path, self.root) or any(within(path, r) or within(r, path) for r in self.readonly):
+        if not within(path, self.root) or any(overlaps(path, r) for r in self.readonly):
             raise ReadOnlyViolationError(namespace)
         return str(path)
 
