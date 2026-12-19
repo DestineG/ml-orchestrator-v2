@@ -154,6 +154,10 @@ def test_optional_balance_check(cloud, balance, floor):
     backend = cloud.compute["mock"]
     backend.catalog = [replace(backend.catalog[0], account_balance=balance)]
     cloud.create_grant(Grant("optional", ("mock",), budgets={"CU": Budget(5, floor)}))
+    if floor is not None and balance is None:
+        with pytest.raises(BudgetExceeded):
+            cloud.submit("optional", TASK)
+        return
     t = cloud.submit("optional", TASK)
     assert cloud.db.one(DEV, t["device_lease"])["balance_before"] == balance
 

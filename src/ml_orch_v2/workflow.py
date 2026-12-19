@@ -2,14 +2,16 @@
 
 import errno
 import json
+import ssl
 import time
 from collections.abc import Callable
 from graphlib import TopologicalSorter
+from http.client import HTTPException
 
 from .agent.node_agent import training_env
 from .master import GRANT, LocalMaster
 from .protocols import TreeCache, canonical, component, within
-from .types import ConcurrencyLimit, Json, OrchError, ReadOnlyViolationError, TaskSpec
+from .types import BudgetExceeded, CapacityUnavailable, Json, OrchError, ReadOnlyViolationError, TaskSpec
 
 WF = "SELECT * FROM workflows WHERE workflow_id=?"
 NODES = "SELECT * FROM workflow_nodes WHERE workflow_id=? ORDER BY node_id"
@@ -30,6 +32,10 @@ def validate(nodes: Json) -> None:
                 source, sep, artifact = value[1:].partition("/")
                 if source not in deps or not sep or not artifact:
                     raise OrchError(f"undeclared dependency {value}")
+                if artifact != "checkpoint" and artifact not in nodes[source].get(
+                    "required_outputs", ()
+                ):
+                    raise OrchError(f"undeclared output {value}")
     tuple(TopologicalSorter(graph).static_order())
 
 
@@ -176,18 +182,28 @@ class WorkflowEngine:
         key = json.dumps([workflow_id, name, claim[0], node["run"]])
         try:
             run = self.master.submit(wf["grant_id"], spec, request_key=key, parent=node["run"])
-        except (OrchError, OSError):
+        except (OrchError, OSError, HTTPException, KeyError):
             with self.db.transaction() as c:
-                c.execute(
-                    """UPDATE workflow_nodes SET status='pending' WHERE workflow_id=? AND node_id=?
-                    AND active_task_lease_id IS NULL AND updated_at=?""",
-                    (workflow_id, name, claim[0]),
-                )
-            raise
+                row = c.execute(
+                    """SELECT run_id,task_lease_id FROM task_leases
+                    WHERE grant_id=? AND request_key=? ORDER BY attempt_no DESC LIMIT 1""",
+                    (wf["grant_id"], key),
+                ).fetchone()
+                if row is None:
+                    c.execute(
+                        """UPDATE workflow_nodes SET status='pending' WHERE workflow_id=? AND node_id=?
+                        AND active_task_lease_id IS NULL AND updated_at=? AND status='running'""",
+                        (workflow_id, name, claim[0]),
+                    )
+            if row is None:
+                raise
+            # A concurrent submit (or this one before a disconnect) committed the lease.
+            run = {"run": row["run_id"], "task_lease": row["task_lease_id"]}
         with self.db.transaction() as c:
             c.execute(
-                """UPDATE workflow_nodes SET active_run_id=?,active_task_lease_id=?
-                WHERE workflow_id=? AND node_id=? AND updated_at=? AND status='running'""",
+                """UPDATE workflow_nodes SET status='running',active_run_id=?,active_task_lease_id=?
+                WHERE workflow_id=? AND node_id=? AND updated_at=? AND status IN ('pending','running')
+                AND active_task_lease_id IS NULL""",
                 (run["run"], run["task_lease"], workflow_id, name, claim[0]),
             )
 
@@ -216,11 +232,16 @@ class WorkflowEngine:
                     ),
                 )
         with self.db.transaction() as c:
-            states = {n["status"] for n in c.execute(NODES, (workflow_id,))}
+            rows = c.execute(NODES, (workflow_id,)).fetchall()
+            states = {n["status"] for n in rows}
+            complete = {n["node_id"] for n in rows if n["status"] == "succeeded"}
+            ready = any(
+                n["status"] == "pending" and set(json.loads(n["deps_json"])) <= complete for n in rows
+            )
             status = "active"
             if states == {"succeeded"}:
                 status = "succeeded"
-            elif "failed" in states and "running" not in states:
+            elif "failed" in states and "running" not in states and not ready:
                 status = "failed"
             c.execute(
                 "UPDATE workflows SET status=?,updated_at=? WHERE workflow_id=? AND status!=?",
@@ -237,8 +258,15 @@ class WorkflowEngine:
                 ):
                     try:
                         self.dispatch(wf, name, node)
-                    except ConcurrencyLimit:
-                        break
+                    except (BudgetExceeded, CapacityUnavailable, KeyError) as exc:
+                        self.db.event(
+                            "dispatch_deferred",
+                            wf,
+                            workflow=workflow_id,
+                            node=name,
+                            reason=type(exc).__name__,
+                        )
+                        continue
         result = self.show(workflow_id)
         while wait and any(n["status"] == "running" for n in result["nodes"].values()):
             time.sleep(0.1)
@@ -254,11 +282,21 @@ class WorkflowEngine:
         while True:
             try:
                 wf = self.tick(workflow_id)
-            except OSError as exc:
+            except (OSError, HTTPException) as exc:
+                drops = (
+                    errno.ECONNREFUSED,
+                    errno.ECONNRESET,
+                    errno.ECONNABORTED,
+                    errno.ETIMEDOUT,
+                    10053,
+                    10054,
+                    10060,
+                    10061,
+                )
                 if (
-                    not isinstance(exc, (ConnectionError, TimeoutError))
-                    and exc.errno not in (errno.ECONNREFUSED, errno.ECONNRESET, 10061, 10054)
-                    and getattr(exc, "winerror", None) != 10061
+                    not isinstance(exc, (ConnectionError, TimeoutError, ssl.SSLError, HTTPException))
+                    and exc.errno not in drops
+                    and getattr(exc, "winerror", None) not in drops
                 ):
                     raise
                 sleep(delay)

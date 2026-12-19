@@ -23,6 +23,8 @@ from .remote import Runner, bootstrap, checked, claim, lease, mark, pending, run
 
 
 class SlurmAdapter:
+    supports_extension = False
+
     def __init__(
         self,
         hardware: str,
@@ -76,30 +78,31 @@ class SlurmAdapter:
             setup = ""
             if self.submit_host:
                 port = urlsplit(spec.proxy_url).port
-                setup = (
-                    shlex.join(
-                        [
-                            "ssh",
-                            "-fNT",
-                            "-o",
-                            "BatchMode=yes",
-                            "-o",
-                            "ExitOnForwardFailure=yes",
-                            "-o",
-                            "ConnectTimeout=10",
-                            "-L",
-                            f"127.0.0.1:{port}:127.0.0.1:{port}",
-                            "--",
-                            self.submit_host,
-                        ]
-                    )
-                    + " || exit 1\n"
-                )
+                if not port:
+                    raise ValueError("missing submit host port")
+                setup = f"""export ML_FORWARD_PORT=$(python3 -Ic 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+ssh -NT -o BatchMode=yes -o ExitOnForwardFailure=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -L "127.0.0.1:$ML_FORWARD_PORT:127.0.0.1:{port}" -- {shlex.quote(self.submit_host)} &
+SSH_PID=$!
+trap 'kill "$SSH_PID" 2>/dev/null || true' EXIT
+python3 -I - <<'WAIT_FOR_SSH' || exit 1
+import os,socket,time
+for attempt in range(120):
+    try:
+        with socket.create_connection(("127.0.0.1",int(os.environ["ML_FORWARD_PORT"])),timeout=.2):
+            break
+    except OSError:
+        time.sleep(.1)
+else:
+    raise SystemExit(1)
+WAIT_FOR_SSH
+kill -0 "$SSH_PID" || exit 1
+"""
             script = (
                 "#!/bin/sh\n"
                 + setup
-                + "exec python3 -I - <<'ML_ORCH_AGENT'\n"
-                + bootstrap(slot, spec, stop_by)
+                + ("" if setup else "exec ")
+                + "python3 -I - <<'ML_ORCH_AGENT'\n"
+                + bootstrap(slot, spec, stop_by, forward=bool(setup))
                 + "\nML_ORCH_AGENT\n"
             )
             try:
@@ -107,7 +110,11 @@ class SlurmAdapter:
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise PendingVerify(did) from exc
             if result.returncode:
-                if "Invalid" in result.stderr:
+                if re.search(
+                    "Invalid|QOSMaxJobsPerUserLimit|Requested node configuration is not available",
+                    result.stderr + " " + result.stdout,
+                    re.IGNORECASE,
+                ):
                     (slot / "pending").unlink()
                     raise CapacityUnavailable(result.stderr)
                 raise PendingVerify(did)
@@ -132,7 +139,13 @@ class SlurmAdapter:
     def inspect(self, device_lease_id: str | None = None) -> list[InspectResult]:
         jobs = self.queue()
         rows = []
-        for slot in slots(self.root, device_lease_id):
+        known = slots(self.root, device_lease_id)
+        if device_lease_id is None:
+            tracked = {s.parent.name for s in known}
+            for name, (jid, _) in jobs.items():
+                if name not in tracked:
+                    rows.append(InspectResult(name, jid, "running", generation=1))
+        for slot in known:
             did = slot.parent.name
             if did in jobs:
                 job, status = jobs[did]
@@ -157,8 +170,6 @@ class SlurmAdapter:
         d = lease(self.root, did)
         d.mkdir(parents=True, exist_ok=True)
         (d / "release").touch()
-        if (d / "released").exists():
-            return ReleaseResult(True)
         job = self.queue().get(did)
         if job:
             for slot in slots(self.root, did):

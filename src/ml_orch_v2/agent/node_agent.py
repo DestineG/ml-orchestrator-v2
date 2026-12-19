@@ -14,10 +14,12 @@ from collections import deque
 from collections.abc import Callable
 from contextlib import closing, suppress
 from pathlib import Path
-from typing import Any
+from subprocess import DEVNULL, PIPE, STDOUT, Popen
+from typing import Any, TypedDict
 from urllib.parse import quote, urlsplit
 
 type Json = dict[str, Any]
+Streams = TypedDict("Streams", {"stdin": int, "stdout": int, "stderr": int})
 BLOCK = 256 * 1024
 TAIL = 64 * 1024
 
@@ -50,7 +52,7 @@ class Checkpoints:
         self.pending: tuple[int, Path] | None = None
         self.high = 0
         self.cv = threading.Condition()
-        self.closed = False
+        self.deadline: float | None = None
         self.worker = threading.Thread(target=self.consume, daemon=True)
         self.worker.start()
 
@@ -62,10 +64,9 @@ class Checkpoints:
                 self.cv.notify()
 
     def consume(self) -> None:
-        final_retry = True
         while True:
             with self.cv:
-                self.cv.wait_for(lambda: self.closed or self.pending is not None)
+                self.cv.wait_for(lambda: self.deadline is not None or self.pending is not None)
                 if not self.pending:
                     return
                 item, self.pending = self.pending, None
@@ -74,14 +75,17 @@ class Checkpoints:
             except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError) as exc:
                 print("checkpoint warning:", exc, file=sys.stderr, flush=True)
                 with self.cv:
-                    if not self.pending and (not self.closed or final_retry):
-                        final_retry = not self.closed
+                    if isinstance(exc, OSError) and exc.errno in (400, 403):
+                        continue
+                    if not self.pending and (
+                        self.deadline is None or time.time() + 0.25 < self.deadline
+                    ):
                         self.pending = item
                         self.cv.wait(0.25)
 
     def finish(self, deadline: float | None = None) -> None:
         with self.cv:
-            self.closed = True
+            self.deadline = deadline or time.time()
             self.cv.notify()
         self.worker.join(None if deadline is None else max(0, deadline - time.time()))
 
@@ -113,23 +117,14 @@ def environment(root: Path, extra: dict[str, str] | None = None) -> dict[str, st
 
 def launch(
     command: list[str], root: Path, env: dict[str, str]
-) -> tuple[subprocess.Popen[bytes], Callable[[], None]]:
-    def start(group: int | None = None) -> subprocess.Popen[bytes]:
-        return subprocess.Popen(
-            command,
-            cwd=root / "work",
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            process_group=group,
-            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
-        )
-
+) -> tuple[Popen[bytes], Callable[[], None]]:
+    io: Streams = {"stdin": DEVNULL, "stdout": PIPE, "stderr": STDOUT}
+    cwd = root / "work"
     if sys.platform == "win32":
         import ctypes
 
-        proc = start()
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP
+        proc = Popen(command, cwd=cwd, env=env, creationflags=flags, **io)
         kernel = ctypes.WinDLL("kernel32")
         kernel.CreateJobObjectW.restype = ctypes.c_void_p
         job = ctypes.c_void_p(kernel.CreateJobObjectW(None, None))
@@ -142,13 +137,15 @@ def launch(
             proc.kill()
             raise OSError("job assignment failed")
 
+        (root.parent / "child_pgid").write_text(str(proc.pid))
+
         def kill() -> None:
             kernel.TerminateJobObject(job, 1)
     else:
         # A dedicated group leader gets EOF even when the supervisor dies by SIGKILL.
         watch = "import os,signal; os.read(0,1); os.killpg(0,signal.SIGKILL)"
         cmd = [sys.executable, "-IS", "-c", watch]
-        leader = subprocess.Popen(cmd, stdin=subprocess.PIPE, process_group=0)
+        leader = Popen(cmd, stdin=PIPE, process_group=0)
 
         def kill() -> None:
             assert leader.stdin
@@ -156,7 +153,16 @@ def launch(
             leader.wait()
 
         try:
-            proc = start(leader.pid)
+            if sys.platform == "linux":
+                # Set the death signal before exec, never preexec_fn in a threaded supervisor.
+                setup = (
+                    "import ctypes,os,sys; p=int(sys.argv[1]); "
+                    "ctypes.CDLL(None).prctl(1,9,0,0,0)==0 and os.getppid()==p "
+                    "and os.execvpe(sys.argv[2],sys.argv[2:],os.environ); sys.exit(1)"
+                )
+                command = [sys.executable, "-IS", "-c", setup, str(os.getpid()), *command]
+            proc = Popen(command, cwd=cwd, env=env, process_group=leader.pid, **io)
+            (root.parent / "child_pgid").write_text(str(leader.pid))
         except (OSError, ValueError):
             kill()
             raise
@@ -166,35 +172,32 @@ def launch(
 
 def redact(data: bytes | bytearray | str, token: str = "") -> str:
     text = data if isinstance(data, str) else data.decode(errors="replace")
+    if token:
+        text = text.replace(token, "[REDACTED]")
     return re.sub(
         r"""(?i)(token|secret|password|api[-_]?key|access_key|authorization)["']?\s*[:=]\s*"""
         r"""(?:(?:bearer|basic)\s+)?(?:"[^"\n]*"?|'[^'\n]*'?|[^\s,;]+)""",
         r"\1=[REDACTED]",
-        text.replace(token, "[REDACTED]") if token else text,
+        re.sub(r"(?i)\bbearer\s+\S+", "Bearer [REDACTED]", text),
     )
 
 
 class Agent:
     def __init__(self, config: Json, slot: Path):
-        self.slot = slot
-        self.root = slot / "sandbox"
-        self.spec = config["task"]
+        self.slot, self.root = slot, slot / "sandbox"
+        self.config, self.spec, self.stop_by = config, config["task"], config["stop_by"]
         self.env = environment(self.root, self.spec.get("env"))
         self.grace = self.spec.get("receipt_grace_s", 15)
         self.logs: deque[bytes] = deque(maxlen=64)
-        self.flush = threading.Event()
-        self.config = config
-        self.stop_by = config["stop_by"]
-        self.stop = threading.Event()
+        self.flush, self.stop = threading.Event(), threading.Event()
         self.kill: Callable[[], None] | None = None
 
     def request(self, route: str, data: Json | Path, timeout: float = 3) -> Json:
-        url = urlsplit(self.config["proxy_url"])
-        headers = {
-            "Authorization": "Bearer " + self.config["token"],
-            "X-Lease-Fence": self.config["fence"],
-        }
-        with closing(http.client.HTTPConnection(url.netloc, timeout=timeout)) as conn:
+        cfg = self.config
+        url = urlsplit(cfg["proxy_url"])
+        headers = {"Authorization": "Bearer " + cfg["token"], "X-Lease-Fence": cfg["fence"]}
+        client = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
+        with closing(client(url.netloc, timeout=timeout)) as conn:
             if isinstance(data, Path) and route.startswith("in/"):
                 conn.request("GET", "/v1/" + route, headers=headers)
             elif isinstance(data, Path):
@@ -226,20 +229,19 @@ class Agent:
             return value
 
     def heartbeat(self) -> None:
-        while not self.stop.is_set():
+        while time.time() < self.stop_by:
             with suppress(Exception):
                 reply = self.request("heartbeat", telemetry())
                 if reply["generation"] != int(self.config["fence"].split(":")[1]) or reply["stop"]:
                     self.stop.set()
                 self.stop_by = reply["stop_by"]
-            self.stop.wait(0.4)
+            time.sleep(0.4)
 
     def guard(self) -> None:
-        started = time.time()
         early = self.spec.get("graceful_stop_s")
+        window = early if early is not None else min(60, max(1, (self.stop_by - time.time()) * 0.1))
         sentinel = Path(self.env["ML_STOP_FILE"])
         while time.time() < self.stop_by and not (self.slot.parent / "release").exists():
-            window = early if early is not None else min(60, max(1, (self.stop_by - started) * 0.1))
             if time.time() >= self.stop_by - window and not sentinel.exists():
                 with suppress(OSError):
                     sentinel.touch()
@@ -248,13 +250,11 @@ class Agent:
         self.stop.set()
         with suppress(OSError):
             sentinel.touch()
-        time.sleep(max(0, min(0.2, self.stop_by - time.time())))
+        if not (self.slot.parent / "release").exists():
+            time.sleep(min(window, max(0, self.stop_by - time.time())))
         if self.kill:
             self.kill()
-        # Bound even a wedged network call or input stage.
-        time.sleep(self.grace)
-        if self.kill:
-            self.kill()
+        time.sleep(max(0, self.stop_by - time.time()) + self.grace)
         (self.slot / "lost").touch()
         os._exit(1)
 
@@ -263,9 +263,7 @@ class Agent:
         while True:
             self.flush.wait(1)
             self.flush.clear()
-            data = bytearray()
-            while self.logs and len(data) < 16384:
-                data.extend(self.logs.popleft())
+            data = b"".join(self.logs.popleft() for _ in range(min(2, len(self.logs))))
             if self.logs:
                 self.flush.set()
             if data:
@@ -290,12 +288,13 @@ class Agent:
                 delay = min(1, 2 * delay)
 
     def upload(self, kind: str, seq: int, file: Path) -> None:
-        self.request(f"out/{kind}/{quote(file.name)}?seq={seq}", file, self.spec["stall_timeout_s"] + 1)
+        route = f"out/{kind}/{quote(file.name)}?seq={seq}"
+        self.request(route, file, max(30, self.spec["stall_timeout_s"]))
 
     def run(self) -> None:
         for job in (self.guard, self.heartbeat, self.stream_logs):
             threading.Thread(target=job, daemon=True).start()
-        tail = bytearray()
+        tail, lock = bytearray(), threading.Lock()
         code, gap = -1, False
         queue = Checkpoints(lambda seq, f: self.upload("checkpoint", seq, f))
 
@@ -319,8 +318,9 @@ class Agent:
                 assert proc.stdout
                 with proc.stdout as output:
                     while block := os.read(output.fileno(), 8192):
-                        tail.extend(block)
-                        del tail[:-TAIL]
+                        with lock:
+                            tail.extend(block)
+                            del tail[:-TAIL]
                         self.logs.append(block)
                         if len(self.logs) >= 2 or len(block) >= 8192:
                             self.flush.set()
@@ -336,24 +336,22 @@ class Agent:
             reader.join(3)
             gap = reader.is_alive()
         except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError) as exc:
-            tail.extend(str(exc).encode())
+            with lock:
+                tail.extend(str(exc).encode())
             gap = True
         finally:
             if self.kill:
                 self.kill()
             self.flush.set()
-            text = redact(tail[-TAIL:], self.config["token"])
+            with lock:
+                text = redact(tail[-TAIL:], self.config["token"])
             receipt = {"exit_code": code, "log_gap": gap, "memory": telemetry(), "tail": text}
-            while (
-                len(json.dumps(receipt, ensure_ascii=False).encode()) > 2 * TAIL
-                or len(text.encode()) > TAIL
-            ):
-                text = text[1024:]
-                receipt["tail"] = text
+            while len(text.encode()) > TAIL or len(json.dumps(receipt).encode()) > 2 * TAIL:
+                receipt["tail"] = text = text[1024:]
             self.receipt(receipt)
         scan()
         try:
-            if code == 0:
+            if code == 0 and not self.stop.is_set():
                 for i, name in enumerate(self.spec["required_outputs"], 1):
                     self.upload("output", i, self.root / "out" / name)
         finally:
@@ -372,24 +370,27 @@ def lock_agent(fd: int) -> None:
 
 
 def main() -> None:
-    config = json.load(sys.stdin)
     slot = Path.cwd().resolve()
     # The OS drops this lock even on a hard kill. Publish only once locked.
     fd = os.open(slot / "alive", os.O_RDWR | os.O_CREAT)
     lock_agent(fd)
-    os.write(fd, b"1")
+    os.write(fd, f"@{os.getpid()}".encode())
     try:
-        Agent(config, slot).run()
+        Agent(json.load(sys.stdin), slot).run()
     finally:
         root = slot / "sandbox"
+
+        def retry(fn: Callable[..., Any], path: str, exc: BaseException) -> None:
+            if not isinstance(exc, PermissionError) or Path(path).is_symlink():
+                raise exc
+            os.chmod(path, 0o700)
+            fn(path)
+
         for folder in ("code", "inputs", "resume"):
             with suppress(OSError):
                 (root / folder).chmod(0o755)
-                for file in (root / folder).iterdir():
-                    file.chmod(0o644)
-        shutil.rmtree(root, ignore_errors=True)
-        if not root.exists():
-            (slot / "clean").touch()
+        shutil.rmtree(root, onexc=retry)
+        (slot / "clean").touch()
 
 
 if __name__ == "__main__":

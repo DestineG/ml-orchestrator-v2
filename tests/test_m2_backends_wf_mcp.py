@@ -120,7 +120,7 @@ def test_compute_contract(tmp_path, kind, monkeypatch):
         if kind in {"ssh", "colab"}:
             assert commands.tunnel.wait(2)
             [(argv, script, _)] = commands.calls_for("ssh")
-            assert "127.0.0.1:8765:127.0.0.1:8765" in argv
+            assert "127.0.0.1:0:127.0.0.1:8765" in argv
             assert "private-token" not in str(argv) and "private-token" in script
             compile(script, "remote", "exec")
             if kind == "ssh":
@@ -215,7 +215,7 @@ class Drive:
             raise FileNotFoundError(key)
         yield self.objects[key]
 
-    def write(self, key, blocks, ack):
+    def write(self, key, blocks, ack, cancel=None):
         buf = bytearray()
         for block in blocks:
             buf.extend(block)
@@ -493,7 +493,8 @@ readonly_roots=["gdrive://test/inputs"]
         adapter.runner = commands
         adapter.ensure("d1", assignment(adapter.offer), time.time() + 30, time.time() + 600)
         script = commands.calls_for("sbatch")[0][1]
-        assert "ssh -fNT" in script and "-L 127.0.0.1:8765:127.0.0.1:8765 -- login" in script
+        assert "ssh -NT" in script and "127.0.0.1:$ML_FORWARD_PORT:127.0.0.1:8765" in script
+        assert 'kill "$SSH_PID"' in script and "-- login" in script
         assert adapter.release("d1").clean
 
 

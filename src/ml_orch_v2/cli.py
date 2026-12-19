@@ -2,7 +2,11 @@
 
 import argparse
 import json
+import os
 import sqlite3
+import subprocess
+import sys
+import threading
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -111,9 +115,30 @@ def failure(exc: Exception) -> Json:
     )
 
 
+def background() -> Json:
+    """Return the dispatch envelope while its own CLI process keeps the proxy alive."""
+    worker = subprocess.Popen(
+        [sys.executable, "-m", "ml_orch_v2.cli", "--drain", "--json", *sys.argv[1:]],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        start_new_session=os.name != "nt",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    threading.Thread(target=worker.wait, daemon=True).start()
+    assert worker.stdout
+    with worker.stdout:
+        response = worker.stdout.readline()
+    if not response:
+        raise OrchError("background dispatch exited before reporting status")
+    result: Json = json.loads(response)
+    return result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="ml-orch-v2", description=__doc__)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--drain", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--root", type=Path, default=Path(".ml-orch-v2"))
     commands = parser.add_subparsers(required=True, dest="cmd")
     for group, actions in {
@@ -127,6 +152,10 @@ def main() -> int:
         for name in actions.split():
             p = sub.add_parser(name)
             p.set_defaults(id=None, wait=True)
+            if name in ("submit", "resume", "tick"):
+                p.add_argument(
+                    "--no-wait", action="store_false", dest="wait", help="return after dispatch"
+                )
             if group == "wf":
                 p.set_defaults(cmd="wf_" + name)
                 p.add_argument("id", help="grant ID for plan, otherwise workflow ID")
@@ -174,11 +203,29 @@ def main() -> int:
                 p.add_argument("--after", type=int, default=0)
     args = parser.parse_args()
     try:
-        master = LocalMaster(args.root)
-        try:
-            result = envelope(execute(master, args))
-        finally:
-            master.close()
+        if not args.wait and not args.drain:
+            result = background()
+        else:
+            master = LocalMaster(args.root)
+            try:
+                data = execute(master, args)
+                result = envelope(data)
+                if args.drain and not args.wait:
+                    print(json.dumps(result), flush=True)
+                    runs = (
+                        [
+                            n["run"]
+                            for n in data["nodes"].values()
+                            if n["status"] == "running" and n["run"]
+                        ]
+                        if args.cmd == "wf_tick"
+                        else [data["run"]]
+                    )
+                    for run in runs:
+                        master.wait(run)
+                    return 0
+            finally:
+                master.close()
     except (OrchError, sqlite3.Error, ValueError, KeyError, TypeError, OverflowError, OSError) as exc:
         result = failure(exc)
     print(json.dumps(result, indent=None if args.json else 2))

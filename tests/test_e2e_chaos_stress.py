@@ -243,7 +243,7 @@ def test_mcp_pipe_lifecycle_and_error_recovery(rpc, tmp_path):
     )
     assert call("run_logs", run=t["run"])["tail"].strip() == "pipe"
     assert call("run_submit", False, grant_id="g", spec=job(), key="first") == "IDEMPOTENCY_CONFLICT"
-    target = tmp_path / "fetched"
+    target = tmp_path / "exports" / "fetched"
     assert call("run_fetch", run=t["run"], ref=t["checkpoint"], destination=str(target)) == 5
     assert target.read_bytes() == b"state"
     did = t["device_lease"]
@@ -850,7 +850,7 @@ def test_colab_failure_then_l4_quoted_literal(tmp_path):
         adapter.ensure("d2", replace(spec, fence="d2:1:t2"), now + 5, now + 30)
         assert cmds.tunnel.wait(3)
         create = [c for c in cmds.calls if c[0][:2] == ["colab", "new"]]
-        assert len(create) == 2 and all(c[2] >= 240 and "--high-mem" not in c[0] for c in create)
+        assert len(create) == 2 and all(0 < c[2] <= 30 and "--high-mem" not in c[0] for c in create)
         assert all(payload not in str(argv) and spec.token not in str(argv) for argv, _, _ in cmds.calls)
         script = cmds.calls_for("ssh")[0][1]
         assert assignment_from_stdin(script)["task"]["command"] == ["trainer", payload]
@@ -884,7 +884,7 @@ def test_ssh_competing_slots_and_reacquire(tmp_path):
         (did,) = owners
         assert cmds.tunnel.wait(3)
         ((argv, source, _),) = cmds.calls_for("ssh")
-        assert argv[argv.index("-R") + 1] == "127.0.0.1:8765:127.0.0.1:8765"
+        assert argv[argv.index("-R") + 1] == "127.0.0.1:0:127.0.0.1:8765"
         assert "ExitOnForwardFailure=yes" in argv and argv[argv.index("--") + 1] == "user@host"
         assert assignment_from_stdin(source)["task"]["env"]["CUDA_VISIBLE_DEVICES"] == "1,3"
         assert adapter.release(did).clean and adapter.release(did).clean

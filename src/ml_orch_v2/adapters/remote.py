@@ -5,8 +5,10 @@ import re
 import subprocess
 import threading
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
+from queue import Empty, Queue
+from tempfile import NamedTemporaryFile
 from typing import Protocol
 from urllib.parse import urlsplit
 
@@ -16,12 +18,12 @@ from .compute_local import AGENT
 
 class Runner(Protocol):
     def __call__(
-        self, argv: list[str], *, input: str | None = None, timeout: float
+        self, argv: list[str], *, input: str | None = None, timeout: float | None
     ) -> subprocess.CompletedProcess[str]: ...
 
 
 def run(
-    argv: list[str], *, input: str | None = None, timeout: float
+    argv: list[str], *, input: str | None = None, timeout: float | None
 ) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
@@ -98,7 +100,9 @@ def mark(slot: Path, ref: str) -> None:
     (slot / "pending").unlink(missing_ok=True)
 
 
-def bootstrap(slot: Path, spec: EnsureSpec, stop_by: float, gpus: tuple[int, ...] = ()) -> str:
+def bootstrap(
+    slot: Path, spec: EnsureSpec, stop_by: float, gpus: tuple[int, ...] = (), *, forward: bool = False
+) -> str:
     config = asdict(spec)
     config["stop_by"] = stop_by
     for name in ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES"):
@@ -106,7 +110,12 @@ def bootstrap(slot: Path, spec: EnsureSpec, stop_by: float, gpus: tuple[int, ...
         if gpus:
             config["task"]["env"][name] = ",".join(map(str, gpus))
     # Agent takes stdin as JSON. Transfer both source and config over the protected channel.
-    return f"""import os,sys,io,time,fcntl
+    redirect = ""
+    if forward:
+        redirect = """cfg=json.load(sys.stdin)
+cfg['proxy_url']="http://127.0.0.1:"+os.environ['ML_FORWARD_PORT']
+sys.stdin=io.StringIO(json.dumps(cfg))"""
+    return f"""import os,sys,io,time,fcntl,json
 from pathlib import Path
 os.umask(0o077)
 root=Path.home()/'.ml-orch-v2'/{slot.parent.name!r}
@@ -121,9 +130,68 @@ if os.getpgrp()!=os.getpid(): os.setpgid(0,0)
 Path('pid').write_text(str(os.getpid()))
 if (root/'release').exists() or time.time()>={stop_by!r}: sys.exit(1)
 sys.stdin=io.StringIO({json.dumps(config)!r})
+{redirect}
 {AGENT.read_text(encoding="utf8")}
 if not Path('clean').exists(): sys.exit(1)
 """
+
+
+class TunnelLease:
+    root: Path
+
+    def set_deadline(self, did: str, generation: int, stop_by: float) -> None:
+        slot = lease(self.root, did) / str(generation)
+        with NamedTemporaryFile(dir=slot, mode="w", delete=False) as temp:
+            temp.write(str(stop_by))
+        Path(temp.name).replace(slot / "stop_by")
+
+
+def run_forward(
+    command: list[str], slot: Path, spec: EnsureSpec, stop_by: float, gpus: tuple[int, ...]
+) -> None:
+    """OpenSSH reports the port assigned by sshd on stderr before remote Python reads stdin."""
+    ports: Queue[int] = Queue()
+    with subprocess.Popen(
+        command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+    ) as child:
+        assert child.stdin and child.stderr
+
+        def drain() -> None:
+            assert child.stderr
+            for line in child.stderr:
+                match = re.search(rb"Allocated port (\d+) for remote forward", line)
+                if match:
+                    ports.put(int(match[1]))
+            ports.put(0)
+
+        reader = threading.Thread(target=drain, daemon=True)
+        reader.start()
+        try:
+            try:
+                port = ports.get(timeout=max(0.01, min(30, stop_by - time.time())))
+            except Empty as exc:
+                raise TimeoutError("remote port allocation") from exc
+            if not 0 < port <= 65535 or (slot.parent / "release").exists():
+                raise OSError("reverse forwarding failed")
+            url = urlsplit(spec.proxy_url)._replace(netloc=f"127.0.0.1:{port}")
+            with child.stdin:
+                child.stdin.write(
+                    bootstrap(slot, replace(spec, proxy_url=url.geturl()), stop_by, gpus).encode()
+                )
+            while child.poll() is None:
+                deadline = slot / "stop_by"
+                if deadline.exists():
+                    stop_by = float(deadline.read_text())
+                if time.time() >= stop_by + 30:
+                    raise TimeoutError("tunnel deadline")
+                time.sleep(0.2)
+            if child.returncode:
+                raise OSError("SSH session failed")
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+            reader.join()
 
 
 def tunnel(
@@ -142,20 +210,26 @@ def tunnel(
         *ssh,
         "-o",
         "ExitOnForwardFailure=yes",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
         "-R",
-        f"127.0.0.1:{port}:127.0.0.1:{port}",
+        f"127.0.0.1:0:127.0.0.1:{port}",
         "--",
         host,
         "python3",
         "-I",
         "-",
     ]
-    script = bootstrap(slot, spec, stop_by, gpus)
 
     def supervise() -> None:
         state = "lost"
         try:
-            checked(runner(command, input=script, timeout=max(1, stop_by - time.time() + 30)))
+            if runner is run:
+                run_forward(command, slot, spec, stop_by, gpus)
+            else:
+                checked(runner(command, input=bootstrap(slot, spec, stop_by, gpus), timeout=None))
             state = "finished"
         except (OSError, subprocess.SubprocessError):
             pass

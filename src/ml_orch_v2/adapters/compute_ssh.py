@@ -11,12 +11,12 @@ from ..types import (
     Offer,
     ReleaseResult,
 )
-from .remote import Runner, checked, claim, lease, mark, run, slots, state, tunnel
+from .remote import Runner, TunnelLease, checked, claim, lease, mark, run, slots, state, tunnel
 
 SSH = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
 
 
-class SSHAdapter:
+class SSHAdapter(TunnelLease):
     def __init__(
         self,
         host: str,
@@ -93,17 +93,21 @@ root.mkdir(parents=True,exist_ok=True)
 (root/'release').touch()
 for slot in root.iterdir():
     if not slot.name.isdecimal(): continue
-    if (slot/'pid').exists():
-        pid=int((slot/'pid').read_text())
-        def alive():
-            return pid>1 and Path(f'/proc/{{pid}}/cwd').resolve()==slot.resolve()
-        if alive():
-            os.killpg(pid,signal.SIGTERM)
-            time.sleep(.3)
-        if alive():
-            os.killpg(pid,signal.SIGKILL)
-            time.sleep(.2)
-        if alive(): raise RuntimeError('still running')
+    for marker in ('child_pgid','pid'):
+        try:
+            pid=int((slot/marker).read_text())
+            def alive():
+                return pid>1 and Path(f'/proc/{{pid}}/cwd').resolve(strict=True)==slot.resolve() and os.getpgid(pid)==pid
+            signals=(signal.SIGKILL,) if marker=='child_pgid' else (signal.SIGTERM,signal.SIGKILL)
+            for sig in signals:
+                if not alive(): break
+                os.killpg(pid,sig)
+                time.sleep(.25)
+            if alive(): raise RuntimeError('still running')
+        except (ProcessLookupError,FileNotFoundError):
+            continue
+        except PermissionError:
+            raise SystemExit('unable to confirm process group cleanup')
     shutil.rmtree(slot)
 """
         checked(self.runner([*SSH, "--", self.host, "python3", "-I", "-"], input=cleanup, timeout=30))

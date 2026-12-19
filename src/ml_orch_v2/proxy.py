@@ -10,12 +10,13 @@ import time
 from collections.abc import Iterator
 from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import chain
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .agent.node_agent import redact
 from .db import Database
-from .protocols import GuardedStorage, StorageAdapter, component, join_uri
+from .protocols import GuardedStorage, StorageAdapter, UploadGuard, component, join_uri
 from .types import Json, OrchError, StaleLease
 
 BLOCK = 256 * 1024
@@ -73,6 +74,16 @@ class Request(BaseHTTPRequestHandler):
     proxy: ScopedTransferProxy
     protocol_version = "HTTP/1.1"
 
+    streaming = False
+
+    def handle(self) -> None:
+        with suppress(ConnectionError):
+            super().handle()
+
+    def setup(self) -> None:
+        self.request.settimeout(10)
+        super().setup()
+
     def log_message(self, format: str, *args: Any) -> None:
         pass
 
@@ -95,6 +106,9 @@ class Request(BaseHTTPRequestHandler):
         return dict(rows[0])
 
     def reply(self, status: int, **result: Any) -> None:
+        if self.streaming:
+            # The advertised body is now incomplete. Close without appending a second response.
+            return
         body = json.dumps(result).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -133,13 +147,27 @@ class Request(BaseHTTPRequestHandler):
             if ref not in [spec["code"], spec["resume_from"], *spec["inputs"]]:
                 raise StaleLease()
             item = db.one("SELECT * FROM artifacts WHERE artifact_ref=?", ref)
+            source = iter(self.proxy.storage.get(item["uri"]))
+            first = next(source, b"")
+            if not first and item["size_bytes"]:
+                raise OSError("empty input")
+            self.authorize()
+            self.streaming = True
             self.send_response(200)
             self.send_header("Content-Length", str(item["size_bytes"]))
             self.end_headers()
-            for block in self.proxy.storage.get(item["uri"]):
+            for block in chain((first,), source):
                 self.authorize()
                 self.wfile.write(block)
             return
+
+        def seen(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """UPDATE device_leases SET last_seen_at=max(coalesce(last_seen_at,0),?)
+                WHERE device_lease_id=? AND generation=? AND NOT release_requested""",
+                (time.time(), task["device_lease_id"], task["generation"]),
+            )
+
         size = int(self.headers["Content-Length"])
         if size < 0:
             raise ValueError()
@@ -154,6 +182,7 @@ class Request(BaseHTTPRequestHandler):
             if path == "/v1/heartbeat":
                 with db.transaction() as conn:
                     task = self.authorize(conn)
+                    seen(conn)
                     conn.execute(
                         "UPDATE task_leases SET telemetry_json=CASE WHEN receipt_ref IS NULL THEN ? ELSE telemetry_json END,last_heartbeat_at=? "
                         "WHERE task_lease_id=?",
@@ -170,6 +199,9 @@ class Request(BaseHTTPRequestHandler):
                 text = value["text"]
                 if not isinstance(text, str):
                     raise ValueError()
+                with db.transaction() as conn:
+                    self.authorize(conn)
+                    seen(conn)
                 db.event("logs", task, entry={"text": redact(text, token)})
                 return self.reply(200)
             if path != "/v1/receipt" or not isinstance(value.get("exit_code"), int):
@@ -208,10 +240,25 @@ class Request(BaseHTTPRequestHandler):
             watch.remaining()
             self.authorize()
 
+        def check() -> None:
+            if guard.cancel.is_set():
+                raise TimeoutError("cancelled")
+            watch.remaining()
+            self.authorize()
+
+        upload_id = secrets.token_hex(12)
+
         def acknowledge(count: int) -> None:
             watch.on_ack(count)
-            if count == size:
-                self.authorize()
+            with db.transaction() as conn:
+                self.authorize(conn)
+                seen(conn)
+                conn.execute(
+                    "UPDATE active_uploads SET expires_at=? WHERE upload_id=?",
+                    (time.time() + watch.remaining(), upload_id),
+                )
+
+        guard = UploadGuard(acknowledge, check)
 
         def commit() -> Json:
             receipt = kind == "receipt"
@@ -222,13 +269,14 @@ class Request(BaseHTTPRequestHandler):
                 component(name),
                 [body] if receipt else blocks(),
                 size,
-                None if receipt else acknowledge,
+                None if receipt else guard,
             )
             if not receipt:
                 watch.remaining()
             ref = "ref:" + secrets.token_hex(12)
             with db.transaction() as conn:
                 self.authorize(conn)
+                seen(conn)
                 conn.execute(
                     """INSERT OR IGNORE INTO artifacts(artifact_ref,storage_id,uri,kind,
                     sha256,size_bytes,producer_task_lease_id,seq,created_at)
@@ -291,6 +339,13 @@ class Request(BaseHTTPRequestHandler):
 
         if kind == "receipt":
             return self.reply(200, **commit())
+        with db.transaction() as conn:
+            self.authorize(conn)
+            seen(conn)
+            conn.execute(
+                "INSERT INTO active_uploads VALUES(?,?,?)",
+                (upload_id, tid, time.time() + watch.remaining()),
+            )
         done = threading.Event()
         errors: list[Exception] = []
         refs: list[Json] = []
@@ -304,8 +359,13 @@ class Request(BaseHTTPRequestHandler):
                 done.set()
 
         threading.Thread(target=transfer, daemon=True).start()
-        while not done.wait(min(0.25, watch.remaining())):
-            self.authorize()
-        if errors:
-            raise errors[0]
+        try:
+            while not done.wait(min(0.2, watch.remaining())):
+                self.authorize()
+            if errors:
+                raise errors[0]
+        finally:
+            guard.cancel.set()
+            with db.transaction() as conn:
+                conn.execute("DELETE FROM active_uploads WHERE upload_id=?", (upload_id,))
         self.reply(200, **refs[0])

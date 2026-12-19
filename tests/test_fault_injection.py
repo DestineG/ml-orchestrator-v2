@@ -59,7 +59,12 @@ def test_mlo02_09_release_first_no_audit_or_ack_dependency(cloud, monkeypatch):
         return ReleaseResult(True)
 
     monkeypatch.setattr(backend, "release", release)
-    monkeypatch.setattr(backend, "inspect", lambda *_: pytest.fail("stop must precede inspect"))
+
+    def inspect_after_release(did=None):
+        assert did is None and calls == [1, 1], "stop must precede inventory"
+        return []
+
+    monkeypatch.setattr(backend, "inspect", inspect_after_release)
     with m.db.transaction() as c:
         c.execute("DROP TABLE events")
     assert not m.stop(t["run"])

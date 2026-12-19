@@ -3,6 +3,7 @@
 import re
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from ..types import (
@@ -16,7 +17,7 @@ from ..types import (
     ReleaseResult,
 )
 from .compute_ssh import SSH
-from .remote import Runner, checked, claim, lease, mark, pending, run, slots, state, tunnel
+from .remote import Runner, TunnelLease, checked, claim, lease, mark, pending, run, slots, state, tunnel
 
 # Planning estimates, replace with account-specific (RAM GiB, disk GiB, CU/h).
 SHAPES = {
@@ -41,7 +42,9 @@ def clean(text: str) -> str:
     )
 
 
-class ColabAdapter:
+class ColabAdapter(TunnelLease):
+    is_active: Callable[[str], bool] | None = None
+
     def __init__(
         self,
         *,
@@ -68,15 +71,25 @@ class ColabAdapter:
         return float(match[1].replace(",", "")) if match else None
 
     def offers(self, needs: HardwareNeeds) -> list[Offer]:
-        balance = self.usage()
+        balance = self.snapshot()
         return [
             Offer("colab", model, ram, disk, "CU", rate, balance, "ephemeral", False)
             for model, (ram, disk, rate) in self.shapes.items()
         ]
 
+    def snapshot(self) -> float | None:
+        try:
+            return self.usage()
+        except (ValueError, OSError, subprocess.SubprocessError):
+            return None
+
     def sessions(self) -> set[str]:
         output = clean(checked(self.runner(["colab", "sessions"], timeout=30)))
-        return set(re.findall(r"(?<![\w-])orch-([A-Za-z0-9_-]+)", output))
+        names = set(re.findall(r"(?<![\w-])orch-([A-Za-z0-9_-]+)", output))
+        for did, endpoint in re.findall(r"\[orch-([\w-]+)\]\s+(\S+)", output):
+            for slot in slots(self.root, did):
+                (slot / "endpoint").write_text(endpoint)
+        return names | {"?" + s for s in re.findall(r"\[\?\][ \t]+(\S+)", output)}
 
     def ensure(
         self,
@@ -103,9 +116,13 @@ class ColabAdapter:
             ]
             if self.high_mem and model.lower() not in FIXED:
                 cmd.append("--high-mem")
-            (slot / "pending").write_text(str(max(create_by, time.time() + self.timeout) + 120))
+            timeout = min(self.timeout, stop_by - time.time())
+            if timeout <= 0:
+                (slot / "pending").unlink(missing_ok=True)
+                raise CapacityUnavailable("deadline expired")
+            (slot / "pending").write_text(str(time.time() + timeout + 120))
             try:
-                result = self.runner(cmd, timeout=self.timeout)
+                result = self.runner(cmd, timeout=timeout)
             except (OSError, subprocess.TimeoutExpired) as exc:
                 (slot / "uncertain").touch()
                 raise PendingVerify(name) from exc
@@ -132,8 +149,14 @@ class ColabAdapter:
 
     def inspect(self, device_lease_id: str | None = None) -> list[InspectResult]:
         sessions = self.sessions()
+        balance = self.snapshot()
         rows = []
-        for slot in slots(self.root, device_lease_id):
+        known = slots(self.root, device_lease_id)
+        if device_lease_id is None:
+            for did in sessions - {s.parent.name for s in known}:
+                if not did.startswith("?"):
+                    rows.append(InspectResult(did, "orch-" + did, "running", balance=balance))
+        for slot in known:
             did = slot.parent.name
             status = state(slot)
             if did in sessions and not (slot / "active").exists():
@@ -151,7 +174,9 @@ class ColabAdapter:
                     gone.touch()
                 if time.time() - gone.stat().st_mtime > 10:
                     status = "lost"
-            rows.append(InspectResult(did, "orch-" + did, status, generation=int(slot.name)))
+            rows.append(
+                InspectResult(did, "orch-" + did, status, balance=balance, generation=int(slot.name))
+            )
         return rows
 
     def release(self, device_lease_id: str, backend_ref: str | None = None) -> ReleaseResult:
@@ -159,18 +184,34 @@ class ColabAdapter:
         d = lease(self.root, did)
         d.mkdir(exist_ok=True, parents=True)
         (d / "release").touch()
-        if (d / "released").exists():
-            return ReleaseResult(True)
+        sessions = self.sessions()
         known = slots(self.root, did)
-        active = any((s / "active").exists() for s in known)
-        if active or did in self.sessions():
+        if did in sessions or any((s / "active").exists() for s in known):
             self.runner(["colab", "stop", "-s", "orch-" + did], timeout=60)
-            if did in self.sessions():
-                return ReleaseResult(False)
+            sessions = self.sessions()
+            if did in sessions:
+                return ReleaseResult(False, balance=self.snapshot())
             for slot in known:
-                if (slot / "uncertain").exists():
-                    (slot / "pending").unlink(missing_ok=True)
+                (slot / "pending").unlink(missing_ok=True)
+        if any((s / "uncertain").exists() for s in known):
+            anonymous = {s[1:] for s in sessions if s.startswith("?")}
+            for sibling in slots(self.root, None):
+                endpoint = sibling / "endpoint"
+                if (
+                    sibling.parent != d
+                    and (sibling / "active").exists()
+                    and endpoint.exists()
+                    and not (sibling.parent / "release").exists()
+                    and (self.is_active is None or self.is_active(sibling.parent.name))
+                ):
+                    anonymous.discard(endpoint.read_text())
+            if anonymous:
+                return ReleaseResult(
+                    False,
+                    balance=self.snapshot(),
+                    warning="Unattributed Colab endpoint(s): " + ", ".join(sorted(anonymous)),
+                )
         if any(pending(s) for s in known):
-            return ReleaseResult(False)
+            return ReleaseResult(False, balance=self.snapshot())
         (d / "released").touch()
-        return ReleaseResult(True)
+        return ReleaseResult(True, balance=self.snapshot())

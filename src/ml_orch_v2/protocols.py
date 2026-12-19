@@ -1,6 +1,7 @@
 import builtins
 import posixpath
 import re
+import threading
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from typing import Protocol
@@ -21,6 +22,18 @@ from .types import (
 )
 
 type Ack = Callable[[int], None]
+
+
+class UploadGuard:
+    """One transfer's progress callback, publication fence and cancellation signal."""
+
+    def __init__(self, ack: Ack, check: Callable[[], None]):
+        self.ack, self.check = ack, check
+        self.cancel = threading.Event()
+
+    def __call__(self, count: int) -> None:
+        self.ack(count)
+        self.check()
 
 
 class ComputeAdapter(Protocol):
@@ -60,13 +73,14 @@ def canonical(uri: str) -> Path | str:
     if not re.match(r"^[a-zA-Z][\w+.-]+://", uri):
         return Path(uri).resolve()
     parts = urlsplit(uri)
+    authority = parts.netloc.lower()
     if parts.scheme == "file":
-        host = "" if parts.netloc in ("", "localhost") else "//" + parts.netloc
+        host = "" if authority in ("", "localhost") else "//" + authority
         return Path(url2pathname(host + parts.path)).resolve()
     if parts.query or parts.fragment or "\\" in parts.netloc:
         raise ReadOnlyViolationError(uri)
     path = posixpath.normpath("/" + unquote(parts.path).replace("\\", "/").lstrip("/"))
-    return f"{parts.scheme}://{parts.netloc}{quote(path, safe='/@:+=,')}"
+    return f"{parts.scheme}://{authority}{quote(path, safe='/@:+=,')}"
 
 
 def local_path(uri: str) -> Path:

@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from contextlib import closing
@@ -9,7 +10,7 @@ from pathlib import Path
 
 from .cli import execute, failure
 from .master import LocalMaster
-from .types import Json, OrchError, envelope
+from .types import Json, OrchError, ReadOnlyViolationError, envelope
 
 # The first identifier maps to the CLI's positional id. A ? marks an optional field.
 TOOLS = {
@@ -96,12 +97,39 @@ def call(master: LocalMaster, name: str, arguments: Json) -> Json:
     values = DEFAULTS | arguments
     primary = next(iter(TOOLS[name].split()), "")
     cmd = name if name.startswith("wf_") else name.split("_")[-1]
-    if "destination" in values:
-        values["destination"] = Path(values["destination"])
-    args = argparse.Namespace(cmd=cmd, id=values.get(primary), **values)
     try:
-        result = envelope(execute(master, args))
-    except (OrchError, sqlite3.Error, ValueError, KeyError, TypeError, OverflowError, OSError) as exc:
+        if name == "run_fetch":
+            root = master.root / "exports"
+            root.mkdir(exist_ok=True)
+            dest = Path(values["destination"])
+            path = dest if dest.is_absolute() else root / dest
+            # Only new files directly under the export directory. Exclusive create
+            # also refuses hard links, dangling symlinks and existing files.
+            if (
+                root.resolve() != root
+                or path.parent != root
+                or path.resolve().parent != root
+                or ":" in path.name
+                or path.is_symlink()
+                or (os.path.isreserved(path) if hasattr(os.path, "isreserved") else path.is_reserved())
+            ):
+                raise ReadOnlyViolationError("choose a new filename in exports")
+            data = master.fetch(values["run"], values["ref"])
+            with path.open("xb") as output:
+                result = envelope(output.write(data))
+        else:
+            args = argparse.Namespace(cmd=cmd, id=values.get(primary), **values)
+            result = envelope(execute(master, args))
+    except (
+        OrchError,
+        sqlite3.Error,
+        ValueError,
+        KeyError,
+        AttributeError,
+        TypeError,
+        OverflowError,
+        OSError,
+    ) as exc:
         result = failure(exc)
     return {
         "content": [{"type": "text", "text": json.dumps(result)}],
@@ -148,7 +176,7 @@ def handle(master: LocalMaster, request: Json) -> Json | None:
             }
         case "tools/call":
             try:
-                result = call(master, params["name"], params.get("arguments", {}))
+                result = call(master, params["name"], params.get("arguments") or {})
             except (KeyError, TypeError, ValueError) as exc:
                 return error(-32602, str(exc))
             except Exception:  # noqa: BLE001 - isolate a failed tool from the rest of the session
@@ -163,6 +191,8 @@ def main() -> None:
     parser.add_argument("--root", type=Path, default=Path(".ml-orch-v2"))
     with closing(LocalMaster(parser.parse_args().root)) as master:
         for line in sys.stdin.buffer:
+            if not line.strip():
+                continue
             try:
                 response = handle(master, json.loads(line))
             except (ValueError, RecursionError):

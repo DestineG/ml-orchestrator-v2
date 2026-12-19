@@ -152,6 +152,13 @@ CREATE TABLE IF NOT EXISTS workflow_nodes (
     PRIMARY KEY (workflow_id, node_id)
 );
 
+CREATE TABLE IF NOT EXISTS active_uploads (
+    upload_id TEXT PRIMARY KEY,
+    task_lease_id TEXT NOT NULL REFERENCES task_leases(task_lease_id) ON DELETE CASCADE,
+    expires_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_active_uploads_task ON active_uploads(task_lease_id,expires_at);
+
 CREATE TABLE IF NOT EXISTS events (
     event_id        INTEGER PRIMARY KEY AUTOINCREMENT,
     ts              REAL NOT NULL,

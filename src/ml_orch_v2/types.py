@@ -161,6 +161,7 @@ class ReleaseResult:
     clean: bool
     actual_cost: float | None = None
     balance: float | None = None
+    warning: str | None = None
 
 
 @dataclass(frozen=True)

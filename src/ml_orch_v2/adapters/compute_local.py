@@ -4,10 +4,12 @@ import ctypes
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
 import time
+from contextlib import suppress
 from dataclasses import asdict
 from pathlib import Path
 
@@ -32,6 +34,44 @@ def ram_gb() -> float:
         ctypes.windll.kernel32.GlobalMemoryStatusEx(status)
         return status[1] / 2**30
     return float(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2**30)
+
+
+def windows_identity(pid: int, expected: int | None = None) -> int:
+    """Verify creation time and terminate via the same kernel handle, never a recycled PID."""
+    if sys.platform != "win32":
+        raise OSError("Windows only")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    handle = ctypes.c_void_p(kernel.OpenProcess(0x1000 | (1 if expected else 0), False, pid))
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        times = [ctypes.c_uint64() for _ in range(4)]
+        if not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        birth = times[0].value
+        if expected is not None and birth == expected and not kernel.TerminateProcess(handle, 1):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return birth
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def terminate_peer(slot: Path) -> None:
+    pid = int((slot / "pid").read_text())
+    with (slot / "alive").open("rb") as marker:
+        marker.seek(1)  # Windows byte zero is locked for the supervisor's lifetime.
+        if pid <= 1 or marker.read() != str(pid).encode():
+            return
+    if sys.platform == "win32":
+        windows_identity(pid, int((slot / "birth").read_text()))
+    elif sys.platform == "linux":
+        fd = os.pidfd_open(pid)
+        try:
+            if (Path("/proc") / str(pid) / "cwd").resolve() == slot:
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+        finally:
+            os.close(fd)
 
 
 class LocalProcessCompute:
@@ -74,6 +114,9 @@ class LocalProcessCompute:
             self.children[slot] = child
             # A sibling master may observe cleanup first. Always reap our own process.
             threading.Thread(target=child.wait, daemon=True).start()
+            (slot / "pid").write_text(str(child.pid))
+            if sys.platform == "win32":
+                (slot / "birth").write_text(str(windows_identity(child.pid)))
             assert child.stdin
             with child.stdin as stream:
                 stream.write(json.dumps(asdict(spec) | {"stop_by": stop_by}).encode())
@@ -135,6 +178,15 @@ class LocalProcessCompute:
                 except subprocess.TimeoutExpired:
                     child.kill()
                     child.wait(timeout=1)
+        elif state == "running":
+            # A sibling may own the process. Give its independent guard a chance first.
+            for attempt in range(40):
+                if self.state(device)[0] != "running":
+                    break
+                if attempt == 15:
+                    with suppress(OSError, ValueError):
+                        terminate_peer(device / str(gen))
+                time.sleep(0.04)
         clean = self.state(device)[0] != "running"
         if clean:
             (device / "released").touch()

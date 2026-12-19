@@ -199,7 +199,8 @@ def test_cli_dynamic_handoff_after_task_only_stop(master):
     t = master.submit("g", task("import time;time.sleep(30)"))
     did = t["device_lease"]
     assert not call("lease", "handoff", did, "--window", "901")["ok"]
-    assert call("lease", "handoff", did, "--window", "12")["data"]["keep_warm_until"] > time.time()
+    assert call("lease", "handoff", did, "--window", "12")["data"]["keep_warm_until"] is None
+    assert json.loads(master.db.one(TASK, t["run"])["spec_json"])["keep_warm_s"] == 12
     with pytest.raises(StaleLease):
         master.submit("g", task("pass"), reuse_device=did)
     assert call("run", "stop", t["run"], "--keep-device")["ok"]
