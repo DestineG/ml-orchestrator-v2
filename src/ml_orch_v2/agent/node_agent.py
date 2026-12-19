@@ -274,7 +274,7 @@ class Agent:
         retries, delay = 2, 0.1
         while (left := end - time.monotonic()) > 0 and not (output and self.stop.is_set()):
             try:
-                self.request(route, data, min(left, self.upload_timeout if output else 3))
+                self.request(route, data, min(left, self.upload_timeout if output else self.grace))
                 return
             except (OSError, ValueError, http.client.HTTPException) as exc:
                 if getattr(exc, "errno", None) in (400, 403):
