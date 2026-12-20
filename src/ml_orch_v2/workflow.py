@@ -291,7 +291,8 @@ class WorkflowEngine:
             if n["status"] != "running" or not n["active_task_lease_id"]:
                 continue
             run = self.master.status(n["active_run_id"])
-            if run["phase"] != "ended" or run.get("recovery_pending"):
+            # The lease can end before the release and evidence verdict are durable.
+            if run["phase"] != "ended" or run["recovery_pending"]:
                 continue
             outputs = run["outputs"].copy()
             if run["checkpoint"]:

@@ -21,7 +21,15 @@ from .adapters.registry import StorageRegistry, settings, storages, targets
 from .agent.node_agent import redact, training_env
 from .db import Database
 from .diagnostics import Diagnostics, scoped, span, trace_id
-from .observations import classify, prune_checkpoints, recover_deadlines, recovery_pending, sync
+from .observations import (
+    arm_recovery,
+    classify,
+    probe_delay,
+    prune_checkpoints,
+    recover_deadlines,
+    recovery_pending,
+    sync,
+)
 from .protocols import (
     ComputeAdapter,
     GuardedStorage,
@@ -109,6 +117,8 @@ def retry_root(c: sqlite3.Connection, grant: sqlite3.Row | Json, parent: str) ->
     row = c.execute(TASK, (parent,)).fetchone()
     if not row or row["grant_id"] != grant["grant_id"]:
         raise OrchError("invalid parent run")
+    if recovery_pending(row):
+        raise OrchError("deadline recovery pending")
     root = str(row["root_run_id"] or parent)
     count = c.execute(
         """SELECT count(*) FROM task_leases
@@ -981,7 +991,9 @@ class LocalMaster:
             "phase": t["phase"],
             "task_result": t["task_result"],
             "reason": t["reason_code"],
-            "recovery_pending": d["release_reason"] == "DEADLINE" and recovery_pending(t),
+            "recovery_pending": d["release_reason"] == "DEADLINE"
+            and recovery_pending(t)
+            and self.db.one(GRANT, t["grant_id"])["status"] != "revoked",
             "device_released": bool(d["device_released"]),
             "checkpoint": t["latest_ckpt_ref"],
             "receipt": t["receipt_ref"],
@@ -1222,6 +1234,8 @@ class LocalMaster:
                     RETURNING release_reason""",
                     (proof.never_created, time.time(), proof.actual_cost, proof.balance, did),
                 ).fetchone()
+                if changed and changed["release_reason"] == "DEADLINE":
+                    arm_recovery(c, did, d["generation"])
             if changed:
                 # Account movement can include siblings. Keep it separate from provider-attributed cost.
                 delta = (
@@ -1412,7 +1426,8 @@ class LocalMaster:
 
     @scoped
     def reconcile(self, now: float | None = None) -> None:
-        now = time.time() if now is None else now
+        fixed = now
+        now = time.time() if fixed is None else fixed
         inventories: dict[str, dict[str, InspectResult]] = {}
         failures: dict[str, Exception] = {}
 
@@ -1447,6 +1462,16 @@ class LocalMaster:
                 )
             )
 
+        def release_if_due(row: Json) -> bool:
+            # Provider and storage calls can take longer than a sibling's remaining lease.
+            nonlocal now
+            if fixed is None:
+                now = time.time()
+            if not paid_deadline(row):
+                return False
+            self.release(row["device_lease_id"], "DEADLINE", row["generation"])
+            return True
+
         for d in sorted(
             self.leases(),
             key=lambda row: (not row["release_requested"], not paid_deadline(row), row["stop_by"]),
@@ -1457,25 +1482,30 @@ class LocalMaster:
                 if d["release_requested"]:
                     self.release(did, d["release_reason"] or "RELEASE", gen)
                     continue
-                if paid_deadline(d):
-                    self.release(did, "DEADLINE", gen)
+                if release_if_due(d):
                     continue
                 if now < d["stop_by"]:
                     self._control(did, gen)
+                    if release_if_due(d):
+                        continue
                     try:
                         with self.diag.scope(device=did, generation=gen):
                             self.refresh(d, now)
                     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
                         self.db.event("refresh_error", d, error=type(exc).__name__)
+                    if release_if_due(d):
+                        continue
                 try:
                     with self.diag.scope(device=did, generation=gen):
                         terminal = sync(self.db, self.storage, d, self.diag)
                 except (OSError, ValueError, KeyError, TypeError, OrchError, sqlite3.Error) as exc:
                     self.diag.emit("reconcile", "WARN", device=did, generation=gen, error_code="IO")
                     self.db.event("storage_error", d, error=type(exc).__name__)
-                    if now < d["stop_by"] and d["phase"] != "acquiring":
+                    if release_if_due(d) or (now < d["stop_by"] and d["phase"] != "acquiring"):
                         continue
                     terminal = False
+                if release_if_due(d):
+                    continue
                 if terminal:
                     # A receipt proves the task exited. Confirm cleanup before offering a warm slot.
                     if d["reusable"] and now < d["stop_by"]:
@@ -1486,6 +1516,8 @@ class LocalMaster:
                         )
                         if json.loads(current["spec_json"])["keep_warm_s"] > 0:
                             instance = inventory(d["provider_id"]).get(did)
+                            if release_if_due(d):
+                                continue
                             if instance and instance.state in ("running", "unknown"):
                                 continue
                             if (
@@ -1525,6 +1557,8 @@ class LocalMaster:
                     # Consume this device so an old snapshot cannot trigger a second release.
                     item = inventory(d["provider_id"]).pop(did, None)
                 except Exception:
+                    if release_if_due(d):
+                        continue
                     task = self.db.one(
                         "SELECT * FROM task_leases WHERE device_lease_id=? AND generation=?", did, gen
                     )
@@ -1537,6 +1571,8 @@ class LocalMaster:
                         if now - last > timeout:
                             self.finish(d, "lost", now, heartbeat_cutoff=now - timeout)
                     raise
+                if release_if_due(d):
+                    continue
                 if item is None:
                     if d["phase"] == "acquiring":
                         if now >= d["create_by"] + d["visibility_grace_s"]:
@@ -1587,9 +1623,9 @@ class LocalMaster:
                     self.finish(d, "lost", now, heartbeat_cutoff=now - timeout)
                 else:
                     # A very fast agent can exit between the storage and inventory reads.
-                    self.finish(
-                        d, "finished" if sync(self.db, self.storage, d, self.diag) else item.state, now
-                    )
+                    terminal = sync(self.db, self.storage, d, self.diag)
+                    if not release_if_due(d):
+                        self.finish(d, "finished" if terminal else item.state, now)
             except Exception as exc:  # noqa: BLE001 - isolate each provider failure
                 self.diag.emit("reconcile", "ERROR", device=did, generation=gen, error_code="IO")
                 self.db.event("reconcile_error", d, error=redact(str(exc)))
@@ -1627,8 +1663,11 @@ class LocalMaster:
                 self.db.event("inventory_error", {}, provider=provider_id, error=redact(str(exc)))
 
         # Evidence probes may block on storage. Confirm outstanding paid releases first.
-        if not any(d["release_requested"] and paid_deadline(d) for d in self.leases()):
-            recover_deadlines(self.db, self.storage, self.diag)
+        if fixed is None:
+            now = time.time()
+        allow_io = not any(d["release_requested"] and paid_deadline(d) for d in self.leases())
+        recover_deadlines(self.db, self.storage, self.diag, allow_io=allow_io)
+        if allow_io:
             prune_checkpoints(self.db, self.storage)
 
     def poll_delay(self, interval: float | None = None) -> float:
@@ -1645,7 +1684,7 @@ class LocalMaster:
             else:
                 deadline = min(d["stop_by"], d["keep_warm_until"] or d["stop_by"])
                 interval = min(interval, max(0.0, deadline - now))
-        return interval
+        return probe_delay(self.db, now, interval)
 
     def wait(self, run: str, interval: float | None = None) -> Json:
         self.poll_delay(interval)
@@ -1654,8 +1693,7 @@ class LocalMaster:
             status = self.status(run)
             if status["phase"] == "ended" and not status["recovery_pending"]:
                 return status
-            delay = self.poll_delay(interval)
-            time.sleep(min(delay, 1.0) if status["recovery_pending"] else delay)
+            time.sleep(self.poll_delay(interval))
 
     @scoped
     def logs(self, run: str, tail_bytes: int = 65536) -> Json:
@@ -1670,8 +1708,9 @@ class LocalMaster:
             data = json.loads(self.fetch(run, t["receipt_ref"]))
         data.pop("diag", None)
         data.pop("diag_seq", None)
-        for key in ("deadline_probe", "probe_until", "probe_count", "probe_expires"):
-            data.pop(key, None)
+        for key in tuple(data):
+            if key == "deadline_probe" or key.startswith("probe_"):
+                data.pop(key)
         tail = data.get("tail", "").encode()
         data["tail"] = tail[max(0, len(tail) - tail_bytes) :].decode(errors="ignore")
         data["log_gap"] = bool(t["log_gap"])

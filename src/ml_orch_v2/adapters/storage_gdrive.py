@@ -182,9 +182,11 @@ class GDriveAdapter(Service):
 
     @staticmethod
     def metadata(uri: str, row: Json) -> ObjectMeta:
-        hashes = {k.lower().replace("-", ""): v.lower() for k, v in row.get("Hashes", {}).items()}
+        hashes = {
+            k.lower().replace("-", ""): v.lower() for k, v in (row.get("Hashes") or {}).items() if v
+        }
         return ObjectMeta(
-            uri, int(row["Size"]), hashes.get("sha256", ""), hashes.get("md5", ""), row["ID"]
+            uri, int(row["Size"]), hashes.get("sha256", ""), hashes.get("md5", ""), row.get("ID") or ""
         )
 
     @retry_api

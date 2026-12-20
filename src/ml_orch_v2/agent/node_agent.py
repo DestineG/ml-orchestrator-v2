@@ -566,7 +566,12 @@ def upload(plan: Json, name: str, data: Path | bytes, timeout: float) -> Json:
     with BytesIO(data) if isinstance(data, bytes) else data.open("rb") as src:
         if isinstance(data, Path):
             _local.size = size
-            meta["sha256"] = hashlib.file_digest(src, "sha256").hexdigest()
+            sha256, md5 = hashlib.sha256(), hashlib.md5(usedforsecurity=False)
+            while block := src.read(BLOCK):
+                check_checkpoint()
+                sha256.update(block)
+                md5.update(block)
+            meta.update(sha256=sha256.hexdigest(), md5=md5.hexdigest())
             src.seek(0)
         if plan["driver"] == "posix":
             atomic_copy(Path(plan["namespace"]) / name, src, size)

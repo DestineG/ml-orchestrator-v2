@@ -19,7 +19,7 @@ from .diagnostics import GROUPS, Diagnostics
 from .protocols import SMALL, GuardedStorage, component, join_uri, tree_parts
 from .types import Json
 
-TASK = """SELECT t.*,d.stop_by,g.managed_output_prefix,g.readonly_roots_json FROM task_leases t
+TASK = """SELECT t.*,d.stop_by,d.released_at,g.managed_output_prefix,g.readonly_roots_json FROM task_leases t
 JOIN device_leases d USING(device_lease_id,generation)
 JOIN grants g ON g.grant_id=t.grant_id WHERE d.grant_id=t.grant_id """
 FENCE = " AND t.device_lease_id=? AND t.generation=?"
@@ -28,7 +28,9 @@ DEADLINE = (
     TASK
     + """ AND d.release_reason='DEADLINE' AND d.device_released
 AND t.phase='ended' AND t.task_result='lost' AND t.reason_code='DEADLINE'
-AND NOT t.stop_requested AND t.token_revoked AND g.status!='revoked'"""
+AND NOT t.stop_requested AND t.token_revoked AND g.status!='revoked'
+AND json_extract(t.status_json,'$.deadline_probe') IS NULL
+AND coalesce(json_extract(t.status_json,'$.probe_state'),'pending')='pending'"""
 )
 
 
@@ -37,13 +39,40 @@ PROBE_WINDOW = 60.0
 PROBE_ATTEMPTS = 3
 
 
-def recovery_pending(t: Json) -> bool:
+def arm_recovery(c: sqlite3.Connection, did: str, gen: int) -> None:
+    """Start the window in the transaction that first confirms release."""
+    task = c.execute(DEADLINE + FENCE, (did, gen)).fetchone()
+    if task:
+        c.execute(
+            """UPDATE task_leases SET status_json=json_set(coalesce(status_json,'{}'),
+            '$.probe_state','pending','$.probe_expires',coalesce(json_extract(status_json,'$.probe_expires'),?))
+            WHERE task_lease_id=?""",
+            (task["released_at"] + PROBE_WINDOW, task["task_lease_id"]),
+        )
+
+
+def probe_delay(db: Database, now: float, interval: float) -> float:
+    # A claim can outlive its controller. Wake up for either its release or the
+    # final expiry. Explicit reconciles may retry sooner than the normal poll.
+    row = db.one(
+        """SELECT min(min(coalesce(json_extract(status_json,'$.probe_until'),
+        json_extract(status_json,'$.probe_next'),?),
+        coalesce(json_extract(status_json,'$.probe_expires'),released_at+?))) AS wake
+        FROM ("""
+        + DEADLINE
+        + ")",
+        now + 1,
+        PROBE_WINDOW,
+    )
+    return interval if row["wake"] is None else min(interval, max(0.0, row["wake"] - now))
+
+
+def recovery_pending(t: Json | sqlite3.Row) -> bool:
     if t["reason_code"] != "DEADLINE" or t["task_result"] != "lost" or t["stop_requested"]:
         return False
     status = json.loads(t["status_json"] or "{}")
-    return not status.get("deadline_probe") and time.time() < status.get(
-        "probe_expires", t["ended_at"] + PROBE_WINDOW
-    )
+    # Only a committed decision can make the failed task retryable.
+    return status.get("deadline_probe") is None and status.get("probe_state", "pending") == "pending"
 
 
 def classify(t: sqlite3.Row | Json, state: str, outputs: Json) -> tuple[str, str | None]:
@@ -62,54 +91,58 @@ def classify(t: sqlite3.Row | Json, state: str, outputs: Json) -> tuple[str, str
     return "succeeded", None
 
 
-def recover_deadlines(db: Database, stores: StorageRegistry, diag: Diagnostics) -> None:
+def recover_deadlines(
+    db: Database, stores: StorageRegistry, diag: Diagnostics, *, allow_io: bool = True
+) -> None:
     # A claim expires even if its controller dies. Only a definitive outcome or
     # exhausted retry window seals the probe. Storage I/O is outside SQLite.
-    pending = DEADLINE + " AND json_extract(t.status_json,'$.deadline_probe') IS NULL"
-    for task in db.rows(pending):
+    for task in db.rows(DEADLINE):
         key = task["device_lease_id"], task["generation"]
         tid = task["task_lease_id"]
         with db.transaction() as c:
-            live = c.execute(pending + FENCE, key).fetchone()
+            live = c.execute(DEADLINE + FENCE, key).fetchone()
             if not live or live["task_lease_id"] != tid:
                 continue
             status = json.loads(live["status_json"] or "{}")
             now = time.time()
-            if status.get("probe_until", 0) > now:
+            expires = status.setdefault("probe_expires", live["released_at"] + PROBE_WINDOW)
+            budget = min(PROBE_SECONDS, expires - now)
+            if budget > 0 and (not allow_io or status.get("probe_until", 0) > now):
                 continue
             attempt = status.get("probe_count", 0) + 1
-            expires = status.setdefault("probe_expires", now + PROBE_WINDOW)
-            budget = min(PROBE_SECONDS, expires - now)
+            status.pop("probe_next", None)
             if attempt > PROBE_ATTEMPTS or budget <= 0:
-                c.execute(
-                    "UPDATE task_leases SET status_json=json_set(status_json,'$.deadline_probe',1) WHERE task_lease_id=?",
-                    (tid,),
-                )
-                continue
-            status.update(probe_count=attempt, probe_until=now + budget + 1)
+                status.pop("probe_until", None)
+                status["probe_state"] = "expired"
+            else:
+                status.update(probe_state="pending", probe_count=attempt, probe_until=now + budget + 1)
             c.execute(
                 "UPDATE task_leases SET status_json=? WHERE task_lease_id=?", (json.dumps(status), tid)
             )
+        if status["probe_state"] == "expired":
+            continue
         db.event("deadline_probe", task, attempt=attempt)
-        retry = False
+        outcome = "invalid"
         try:
-            if sync(db, stores, task, diag, recover_by=time.monotonic() + budget):
+            if sync(db, stores, task, diag, recover_by=time.monotonic() + budget, probe_attempt=attempt):
                 continue
         except Exception as exc:  # noqa: BLE001 - never undo confirmed release
-            retry = isinstance(
-                exc, (OSError, http.client.HTTPException, sqlite3.OperationalError)
-            ) and not isinstance(exc, FileNotFoundError)
+            if isinstance(exc, FileNotFoundError):
+                outcome = "missing"
+            elif isinstance(exc, (OSError, http.client.HTTPException, sqlite3.OperationalError)):
+                outcome = "pending" if attempt < PROBE_ATTEMPTS and time.time() < expires else "expired"
             db.event("deadline_probe_error", task, error=type(exc).__name__)
         with db.transaction() as c:
-            live = c.execute(pending + FENCE, key).fetchone()
+            live = c.execute(DEADLINE + FENCE, key).fetchone()
             if not live or live["task_lease_id"] != tid:
                 continue
             status = json.loads(live["status_json"])
             if status.get("probe_count") != attempt:
                 continue
             status.pop("probe_until", None)
-            if not retry or attempt >= PROBE_ATTEMPTS or time.time() >= expires:
-                status["deadline_probe"] = 1
+            status["probe_state"] = outcome
+            if outcome == "pending":
+                status["probe_next"] = time.time() + 1
             c.execute(
                 "UPDATE task_leases SET status_json=? WHERE task_lease_id=?", (json.dumps(status), tid)
             )
@@ -122,6 +155,7 @@ def sync(
     diag: Diagnostics | None = None,
     *,
     recover_by: float | None = None,
+    probe_attempt: int | None = None,
 ) -> bool:
     key = d["device_lease_id"], d["generation"]
     query = ACTIVE if recover_by is None else DEADLINE + FENCE
@@ -142,6 +176,8 @@ def sync(
         try:
             data = service.read_small(guard.writable(join_uri(ns, name + ".json")))
         except FileNotFoundError:
+            if recover_by is not None and name == "terminal":
+                raise
             return {}, b""
         doc = json.loads(data)
         if not isinstance(doc, dict) or doc.get("fence") != fence:
@@ -201,13 +237,19 @@ def sync(
                     raise TimeoutError()
                 uri = guard.writable(join_uri(ns, filename))
                 meta = service.stat(uri)
-                if meta.size_bytes != item["size_bytes"] or (
-                    item.get("file_id") and meta.file_id != item["file_id"]
-                ):
+                object_id = item.get("file_id") or item.get("object_id") or ""
+                if meta.size_bytes != item["size_bytes"] or meta.file_id != object_id:
                     return None
                 if service.driver == "posix" and Path(uri).stat().st_mtime > t["stop_by"]:
                     return None
                 digest = meta.sha256
+                if not digest and meta.md5 and item.get("md5"):
+                    if (
+                        not re.fullmatch("[0-9a-f]{32}", meta.md5.lower())
+                        or meta.md5.lower() != item["md5"].lower()
+                    ):
+                        return None
+                    continue
                 if not digest:
                     if not 0 <= meta.size_bytes <= SMALL:
                         return None
@@ -246,6 +288,10 @@ def sync(
         live = c.execute(query, key).fetchone()
         if not live or live["task_lease_id"] != tid:
             return False
+        if recover_by is not None:
+            claim = json.loads(live["status_json"])
+            if claim["probe_count"] != probe_attempt or time.time() >= claim["probe_expires"]:
+                raise TimeoutError()
         c.execute(
             """UPDATE device_leases SET creation_state='OBSERVED'
                     WHERE device_lease_id=? AND generation=? AND creation_state!='OBSERVED'""",
@@ -258,7 +304,7 @@ def sync(
             if len(sha) != 64 or int(sha, 16) < 0:
                 raise ValueError("invalid digest")
             ref = "ref:" + hashlib.sha256(f"{fence}/{kind}/{seq}/{sha}".encode()).hexdigest()
-            meta = {k: item[k] for k in ("name", "file_id") if k in item}
+            meta = {k: item[k] for k in ("name", "file_id", "md5") if k in item}
             if live["receipt_ref"] and kind != "checkpoint":
                 if not c.execute(
                     "SELECT 1 FROM artifacts WHERE artifact_ref=? AND producer_task_lease_id=?",
@@ -306,7 +352,13 @@ def sync(
             if not math.isfinite(ts):
                 raise ValueError("invalid heartbeat")
             if terminal or live["remote_ts"] is None or ts > live["remote_ts"]:
-                status = {"tail": redact(doc.get("tail", ""))}
+                status: Json = {"tail": redact(doc.get("tail", ""))}
+                if recover_by is not None:
+                    status.update(
+                        probe_state="verified",
+                        probe_expires=claim["probe_expires"],
+                        probe_count=probe_attempt,
+                    )
                 previous = json.loads(live["status_json"] or "{}").get("diag_seq", 0)
                 metrics = doc.get("diag")
                 if (
