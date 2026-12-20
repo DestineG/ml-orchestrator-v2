@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -206,3 +207,77 @@ def test_slow_first_release_crosses_second_deadline_before_storage(tmp_path, mon
         count = len(order)
         m.reconcile()
         assert len(order) == count and all(not m.status(t["run"])["recovery_pending"] for t in tasks)
+
+
+def test_extend_sibling_during_slow_release_fences_stale_deadline(tmp_path, monkeypatch):
+    entered, resume = Event(), Event()
+
+    class Slow(Device):
+        def release(self, did, backend_ref=None):
+            if did == first["device_lease"]:
+                entered.set()
+                assert resume.wait(5)
+            return super().release(did, backend_ref)
+
+    dev = Slow(tmp_path / "slots")
+    with cloud(tmp_path, dev) as m, ThreadPoolExecutor(1) as pool:
+        first, second = [m.submit("g", TaskSpec(("train",), duration_s=s)) for s in (60, 65)]
+        did = second["device_lease"]
+        old = m.db.one(DEV, did)
+        clock = clock_at(monkeypatch, old["stop_by"] - 2)
+        work = pool.submit(m.reconcile)
+        try:
+            assert entered.wait(5)
+            m.extend(second["run"], 120)
+            clock.now += 10
+        finally:
+            resume.set()
+        work.result(timeout=5)
+        current = m.db.one(DEV, did)
+        assert current["generation"] == old["generation"] and current["stop_by"] == old["stop_by"] + 120
+        assert not current["release_requested"] and dev.reaped == [first["device_lease"]]
+        assert m.status(second["run"])["phase"] == "running"
+        assert m.release(did)
+
+
+def test_paid_sibling_blocks_io_without_spending_first_probe_window(tmp_path, monkeypatch):
+    reads = []
+
+    class Recording(LocalFSStorage):
+        def read_small(self, uri):
+            reads.append(uri)
+            return super().read_small(uri)
+
+    class Delayed(Device):
+        confirmed = False
+
+        def release(self, did, backend_ref=None):
+            if did == second["device_lease"] and not self.confirmed:
+                return ReleaseResult(False)
+            return super().release(did, backend_ref)
+
+    dev = Delayed(tmp_path / "slots")
+    with cloud(tmp_path, dev, storage=Recording()) as m:
+        clock = clock_at(monkeypatch, time.time())
+        first, second = [
+            m.submit("g", TaskSpec(("train",), duration_s=60, required_outputs=("result",)))
+            for _ in range(2)
+        ]
+        for task in (first, second):
+            write_terminal(tmp_path, task)
+        clock.now += 61
+        m.reconcile()
+        assert (
+            m.status(first["run"])["device_released"] and not m.status(second["run"])["device_released"]
+        )
+        clock.now += 62
+        m.reconcile()
+        assert not reads and m.status(first["run"])["recovery_pending"]
+        assert "probe_expires" not in probe(m, first) and 0 < m.poll_delay(300) <= 1
+        dev.confirmed = True
+        m.reconcile()
+        for task in (first, second):
+            result = m.status(task["run"])
+            assert result["task_result"] == "succeeded" and result["outputs"]["result"]
+            assert probe(m, task)["probe_count"] == 1
+            assert probe(m, task)["probe_expires"] == pytest.approx(clock.now + 60, abs=0.001)

@@ -971,8 +971,10 @@ class LocalMaster:
         if late:
             if d["device_released"]:
                 self.release(did, "LATE_CREATE", gen, late_ref=backend)
+            elif d["release_requested"]:
+                self.release(did, d["release_reason"] or "RELEASE", gen)
             else:
-                self.release(did, d["release_reason"] or "DEADLINE", gen)
+                self.release(did, "DEADLINE", gen, deadline_at=time.time())
 
     def diagnose(
         self, run: str, min_level: str = "DEBUG", op: str | None = None, limit: int = 50
@@ -1180,11 +1182,15 @@ class LocalMaster:
         generation: int | None = None,
         *,
         late_ref: str | None = None,
+        deadline_at: float | None = None,
     ) -> bool:
         with self.db.transaction() as c:
             d = c.execute(DEV, (did,)).fetchone()
             if not d or (generation is not None and generation != d["generation"]):
                 raise StaleLease()
+            # Serialize automatic expiry with extend() before committing release intent.
+            if deadline_at is not None and (d["release_requested"] or d["stop_by"] > deadline_at):
+                return False
             if late_ref is not None and not d["device_released"]:
                 return False
             if d["device_released"] and reason != "LATE_CREATE":
@@ -1469,7 +1475,7 @@ class LocalMaster:
                 now = time.time()
             if not paid_deadline(row):
                 return False
-            self.release(row["device_lease_id"], "DEADLINE", row["generation"])
+            self.release(row["device_lease_id"], "DEADLINE", row["generation"], deadline_at=now)
             return True
 
         for d in sorted(
@@ -1534,7 +1540,9 @@ class LocalMaster:
                         "SELECT * FROM task_leases WHERE device_lease_id=? AND generation=?", did, gen
                     )
                     if task["phase"] == "ended":
-                        if now >= min(d["stop_by"], d["keep_warm_until"] or 0):
+                        if now >= d["stop_by"]:
+                            self.release(did, "DEADLINE", gen, deadline_at=now)
+                        elif now >= (d["keep_warm_until"] or 0):
                             self.release(did, "DEADLINE", gen)
                         continue
                     # An unbilled attached supervisor may drain a receipt after
@@ -1548,10 +1556,11 @@ class LocalMaster:
                         and d["phase"] == "active"
                         else 0
                     )
-                    if now >= d["stop_by"] + grace or (
-                        task["stop_requested"] and now >= (d["keep_warm_until"] or 0)
-                    ):
+                    if task["stop_requested"] and now >= (d["keep_warm_until"] or 0):
                         self.release(did, "DEADLINE", gen)
+                        continue
+                    if now >= d["stop_by"] + grace:
+                        self.release(did, "DEADLINE", gen, deadline_at=now - grace)
                         continue
                 try:
                     # Consume this device so an old snapshot cannot trigger a second release.

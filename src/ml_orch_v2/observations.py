@@ -19,7 +19,7 @@ from .diagnostics import GROUPS, Diagnostics
 from .protocols import SMALL, GuardedStorage, component, join_uri, tree_parts
 from .types import Json
 
-TASK = """SELECT t.*,d.stop_by,d.released_at,g.managed_output_prefix,g.readonly_roots_json FROM task_leases t
+TASK = """SELECT t.*,d.stop_by,g.managed_output_prefix,g.readonly_roots_json FROM task_leases t
 JOIN device_leases d USING(device_lease_id,generation)
 JOIN grants g ON g.grant_id=t.grant_id WHERE d.grant_id=t.grant_id """
 FENCE = " AND t.device_lease_id=? AND t.generation=?"
@@ -40,14 +40,13 @@ PROBE_ATTEMPTS = 3
 
 
 def arm_recovery(c: sqlite3.Connection, did: str, gen: int) -> None:
-    """Start the window in the transaction that first confirms release."""
+    """Record eligibility. A sibling may still block all storage I/O."""
     task = c.execute(DEADLINE + FENCE, (did, gen)).fetchone()
     if task:
         c.execute(
             """UPDATE task_leases SET status_json=json_set(coalesce(status_json,'{}'),
-            '$.probe_state','pending','$.probe_expires',coalesce(json_extract(status_json,'$.probe_expires'),?))
-            WHERE task_lease_id=?""",
-            (task["released_at"] + PROBE_WINDOW, task["task_lease_id"]),
+            '$.probe_state','pending') WHERE task_lease_id=?""",
+            (task["task_lease_id"],),
         )
 
 
@@ -57,12 +56,12 @@ def probe_delay(db: Database, now: float, interval: float) -> float:
     row = db.one(
         """SELECT min(min(coalesce(json_extract(status_json,'$.probe_until'),
         json_extract(status_json,'$.probe_next'),?),
-        coalesce(json_extract(status_json,'$.probe_expires'),released_at+?))) AS wake
+        coalesce(json_extract(status_json,'$.probe_expires'),?))) AS wake
         FROM ("""
         + DEADLINE
         + ")",
         now + 1,
-        PROBE_WINDOW,
+        now + PROBE_WINDOW,
     )
     return interval if row["wake"] is None else min(interval, max(0.0, row["wake"] - now))
 
@@ -94,6 +93,8 @@ def classify(t: sqlite3.Row | Json, state: str, outputs: Json) -> tuple[str, str
 def recover_deadlines(
     db: Database, stores: StorageRegistry, diag: Diagnostics, *, allow_io: bool = True
 ) -> None:
+    if not allow_io:
+        return
     # A claim expires even if its controller dies. Only a definitive outcome or
     # exhausted retry window seals the probe. Storage I/O is outside SQLite.
     for task in db.rows(DEADLINE):
@@ -105,9 +106,12 @@ def recover_deadlines(
                 continue
             status = json.loads(live["status_json"] or "{}")
             now = time.time()
-            expires = status.setdefault("probe_expires", live["released_at"] + PROBE_WINDOW)
+            # Start the window with the first I/O claim, including legacy untried probes.
+            if not status.get("probe_count"):
+                status["probe_expires"] = now + PROBE_WINDOW
+            expires = status["probe_expires"]
             budget = min(PROBE_SECONDS, expires - now)
-            if budget > 0 and (not allow_io or status.get("probe_until", 0) > now):
+            if budget > 0 and status.get("probe_until", 0) > now:
                 continue
             attempt = status.get("probe_count", 0) + 1
             status.pop("probe_next", None)
