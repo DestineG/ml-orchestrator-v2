@@ -6,6 +6,7 @@ import os
 import sqlite3
 import sys
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -90,7 +91,7 @@ def schema(name: str) -> Json:
     }
 
 
-def call(master: LocalMaster, name: str, arguments: Json) -> Json:
+def validate(name: str, arguments: Json) -> None:
     spec = schema(name)
     if (
         not isinstance(arguments, dict)
@@ -109,6 +110,10 @@ def call(master: LocalMaster, name: str, arguments: Json) -> Json:
         }
         if type(v) not in valid[kind]:
             raise ValueError(f"invalid {k}")
+
+
+def call(master: LocalMaster, name: str, arguments: Json) -> Json:
+    validate(name, arguments)
     with master.diag.scope(arguments.get("diag_level")):
         values = DEFAULTS | arguments
         if name == "events":
@@ -154,6 +159,10 @@ def invoke(master: LocalMaster, name: str, values: Json) -> Json:
         OSError,
     ) as exc:
         result = failure(exc)
+    return tool_result(result)
+
+
+def tool_result(result: Json) -> Json:
     return {
         "content": [{"type": "text", "text": json.dumps(result)}],
         "structuredContent": result,
@@ -161,7 +170,26 @@ def invoke(master: LocalMaster, name: str, values: Json) -> Json:
     }
 
 
-def handle(master: LocalMaster, request: Json) -> Json | None:
+def prepare_control(master: LocalMaster, name: str, args: Json) -> Callable[[], object]:
+    if name == "grant_revoke":
+        return master.request_revoke(args["grant_id"])
+    if name == "lease_release":
+        release = master.request_release(args["device"])
+        return lambda: {"device_released": release()}
+    if name == "run_stop":
+        stop = master.request_stop(args["run"], args.get("keep_device", False))
+
+        def stopped() -> Json:
+            stop()
+            return master.status(args["run"])
+
+        return stopped
+    raise ValueError("unknown control")
+
+
+def handle(
+    master: LocalMaster, request: Json, defer: Callable[[Callable[[], Json]], None] | None = None
+) -> Json | None:
     reply: Json = {"jsonrpc": "2.0", "id": request.get("id") if isinstance(request, dict) else None}
 
     def error(code: int, message: str) -> Json:
@@ -206,7 +234,28 @@ def handle(master: LocalMaster, request: Json) -> Json | None:
             if master not in _initialized:
                 return error(-32002, "Initialize the session first")
             try:
-                result = call(master, params["name"], params.get("arguments") or {})
+                name, args = params["name"], params.get("arguments") or {}
+                if defer is not None:
+                    validate(name, args)
+                    with master.diag.scope(args.get("diag_level")):
+                        try:
+                            cleanup = prepare_control(master, name, args)
+                        except (OrchError, sqlite3.Error, OSError) as exc:
+                            return reply | {"result": tool_result(failure(exc))}
+
+                    def finish() -> Json:
+                        try:
+                            with master.diag.scope(args.get("diag_level")):
+                                data = envelope(cleanup())
+                        except (OrchError, sqlite3.Error, OSError, ValueError, KeyError) as exc:
+                            data = failure(exc)
+                        except Exception:  # noqa: BLE001 - isolate provider failures
+                            return error(-32603, "Internal error")
+                        return reply | {"result": tool_result(data)}
+
+                    defer(finish)
+                    return None
+                result = call(master, name, args)
             except (KeyError, TypeError, ValueError) as exc:
                 return error(-32602, str(exc))
             except Exception:  # noqa: BLE001 - isolate a failed tool from the rest of the session
@@ -229,11 +278,13 @@ def main() -> None:
     def dispatch(request: Json) -> None:
         emit(handle(master, request))
 
+    def defer(finish: Callable[[], Json]) -> None:
+        control.submit(lambda: emit(finish()))
+
     with (
         closing(LocalMaster(parser.parse_args().root)) as master,
         ThreadPoolExecutor(1) as ordinary,
         ThreadPoolExecutor(4) as control,
-        ThreadPoolExecutor(2) as revocations,
     ):
         for line in sys.stdin.buffer:
             if not line.strip():
@@ -255,11 +306,13 @@ def main() -> None:
             # Preserve pipeline order except for liveness and cancellation during a long wait.
             if master not in _initialized or method == "ping":
                 dispatch(request)
-            elif isinstance(params, dict) and params.get("name") == "grant_revoke":
-                # Never queue a grant fence behind blocked device cleanup.
-                revocations.submit(dispatch, request)
-            elif isinstance(params, dict) and params.get("name") in ("run_stop", "lease_release"):
-                control.submit(dispatch, request)
+            elif isinstance(params, dict) and params.get("name") in (
+                "grant_revoke",
+                "run_stop",
+                "lease_release",
+            ):
+                # Validate and commit before reading another request. Only backend I/O queues.
+                emit(handle(master, request, defer))
             else:
                 ordinary.submit(dispatch, request)
 

@@ -5,11 +5,12 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from threading import Event
 
 import pytest
-from test_acquire_backoff import SPEC, Clock, setup_cloud
+from test_acquire_backoff import PAIR, SPEC, Clock, setup_cloud
 from test_astra_regressions import CapturingCloud
 from test_audit_fixes_b import failed_parent
 from test_e2e_chaos_stress import publish, until
@@ -167,11 +168,54 @@ def test_same_device_release_overtakes_blocked_oauth(tmp_path, monkeypatch):
     assert after["refreshed_at"] == before["refreshed_at"] and not dev.messages
 
 
-def test_mcp_revoke_overtakes_blocked_lease_release(tmp_path):
+def test_one_reconcile_reaps_late_device_and_running_replacement(tmp_path):
     m, cloud, _ = setup_cloud(tmp_path)
-    queued = m.submit("g", SPEC)
+    cloud.faults["H100"] = "running"
+    task = m.submit("g", PAIR)
+    (old, first), (live, second) = cloud.calls
+    assert (first, second) == ("G4", "H100")
+    assert task["device_lease"] == live and task["phase"] == "running"
+    cloud.late_create(old)
+    assert set(cloud.allocations) == {old, live}
+    m.reconcile()
+    assert not cloud.allocations and not m.leases()
+    assert m.status(task["run"])["device_released"]
+    assert m.db.one(acquisition.RUN, task["run"])["last_reason"] == "LATE_CREATE"
+
+
+def test_deadline_guard_stays_live_during_renewal_drain(tmp_path, monkeypatch):
+    m, cloud, clock = setup_cloud(tmp_path)
     cloud.faults["G4"] = "running"
-    active = m.submit("g", SPEC)
+    task = m.submit("g", SPEC)
+    did = task["device_lease"]
+    started, draining, resume = Event(), Event(), Event()
+
+    def stalled_refresh(*args):
+        started.set()
+        assert resume.wait(8)
+
+    def finish_round():
+        with m._maintenance():
+            assert started.wait(3)
+            draining.set()
+
+    monkeypatch.setattr(m, "refresh", stalled_refresh)
+    with ThreadPoolExecutor(1) as pool:
+        worker = pool.submit(finish_round)
+        try:
+            assert draining.wait(4)
+            # Cross the deadline only after the normal 250 ms scan has wound down.
+            time.sleep(0.4)
+            clock.now = m.db.one(DEV, did)["stop_by"] + 1
+            until(lambda: m.db.one(DEV, did)["device_released"], timeout=3)
+            assert not cloud.allocations and m.db.one(DEV, did)["release_reason"] == "DEADLINE"
+        finally:
+            resume.set()
+        worker.result(timeout=3)
+
+
+@contextmanager
+def blocked_mcp(tmp_path):
     # Exercise the actual stdio dispatcher, controlling only the provider's cleanup latency.
     script = """
 import sys,time
@@ -180,7 +224,7 @@ from ml_orch_v2 import mcp
 from ml_orch_v2.adapters.compute_mock import MockCloudCompute
 class Slow(MockCloudCompute):
     def release(self,*args):
-        (root/'entered').touch()
+        (root/('blocked-'+args[0])).touch()
         limit=time.monotonic()+10
         while not (root/'go').exists() and time.monotonic()<limit:
             time.sleep(.02)
@@ -216,19 +260,63 @@ mcp.main()
         try:
             send(1, "initialize", protocolVersion="2025-06-18")
             assert read()["id"] == 1
-            send(2, "tools/call", name="lease_release", arguments={"device": active["device_lease"]})
-            until(lambda: (tmp_path / "entered").exists())
-            send(3, "tools/call", name="grant_revoke", arguments={"grant_id": "g"})
-            reply = read()
-            assert reply["id"] == 3 and not reply["result"]["isError"]
-            assert m.db.one(acquisition.RUN, queued["run"])["cancel_requested"]
-            assert m.status(queued["run"])["reason"] == "GRANT_REVOKED"
-            (tmp_path / "go").touch()
-            assert read()["id"] == 2
+            yield send, read
         finally:
             (tmp_path / "go").touch()
             proc.stdin.close()
             proc.wait(timeout=8)
+
+
+def test_mcp_revoke_overtakes_blocked_lease_release(tmp_path):
+    m, cloud, _ = setup_cloud(tmp_path)
+    queued = m.submit("g", SPEC)
+    cloud.faults["G4"] = "running"
+    active = m.submit("g", SPEC)
+    with blocked_mcp(tmp_path) as (send, read):
+        send(2, "tools/call", name="lease_release", arguments={"device": active["device_lease"]})
+        until(lambda: any(tmp_path.glob("blocked-*")))
+        send(3, "tools/call", name="grant_revoke", arguments={"grant_id": "g"})
+        reply = read()
+        assert reply["id"] == 3 and not reply["result"]["isError"]
+        assert m.db.one(acquisition.RUN, queued["run"])["cancel_requested"]
+        assert m.status(queued["run"])["reason"] == "GRANT_REVOKED"
+        (tmp_path / "go").touch()
+        assert read()["id"] == 2
+
+
+def test_mcp_control_intents_precede_ping_with_all_cleanup_workers_blocked(tmp_path):
+    m, cloud, clock = setup_cloud(tmp_path, max_concurrent_devices=8)
+    queued = m.submit("g", SPEC)
+    cloud.faults["G4"] = "running"
+    for grant in ("a", "b", "busy"):
+        m.create_grant(Grant(grant, ("mock",), budgets={"CU": Budget()}, max_concurrent_devices=8))
+    m.submit("a", SPEC)
+    m.submit("b", SPEC)
+    leases = [m.submit("busy", SPEC) for _ in range(6)]
+    target = m.submit("g", SPEC)
+    with blocked_mcp(tmp_path) as (send, read):
+        for i, grant in enumerate(("a", "b"), 2):
+            send(i, "tools/call", name="grant_revoke", arguments={"grant_id": grant})
+        for i, t in enumerate(leases[:4], 4):
+            send(i, "tools/call", name="lease_release", arguments={"device": t["device_lease"]})
+        until(lambda: len(list(tmp_path.glob("blocked-*"))) >= 4)
+        send(8, "tools/call", name="grant_revoke", arguments={"grant_id": "g"})
+        send(9, "tools/call", name="run_stop", arguments={"run": leases[4]["run"]})
+        send(10, "tools/call", name="lease_release", arguments={"device": leases[5]["device_lease"]})
+        send(11, "ping")
+        assert read()["id"] == 11
+        assert m.db.one("SELECT status FROM grants WHERE grant_id='g'")["status"] == "revoked"
+        assert m.db.one(acquisition.RUN, queued["run"])["cancel_requested"]
+        assert all(m.db.one(DEV, t["device_lease"])["release_requested"] for t in [target, *leases])
+        calls = len(cloud.calls)
+        clock.now = queued["next_attempt_at"]
+        assert m.advance_acquisition(queued["run"])["reason"] == "GRANT_REVOKED"
+        assert len(cloud.calls) == calls
+        (tmp_path / "go").touch()
+        replies = [read() for _ in range(9)]
+        assert {r["id"] for r in replies} == set(range(2, 11))
+        assert all(not r["result"]["isError"] for r in replies)
+    assert not m.leases()
 
 
 def test_workflow_missing_token_is_permanent_until_explicit_retry(tmp_path, http_root, monkeypatch):

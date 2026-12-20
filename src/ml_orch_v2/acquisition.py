@@ -104,14 +104,15 @@ def reject(db: Database, q: Json, reason: str) -> None:
         )
 
 
-def freeze_late(c: sqlite3.Connection, did: str, backend: str, now: float) -> None:
-    c.execute(
+def freeze_late(c: sqlite3.Connection, did: str, backend: str, now: float) -> set[tuple[str, int]]:
+    reopened = c.execute(
         """UPDATE device_leases SET backend_ref=?,creation_state='OBSERVED',actual_cost=NULL,
         release_requested=1,device_released=0,phase='releasing',released_at=NULL,
         release_reason=CASE WHEN release_reason='DEADLINE' THEN release_reason ELSE 'LATE_CREATE' END
-        WHERE device_lease_id=? AND device_released""",
+        WHERE device_lease_id=? AND device_released RETURNING device_lease_id,generation""",
         (backend, did),
     )
+    affected = {(device, gen) for device, gen in reopened}
     # The late VM and its replacement are a single cancellation decision.
     rows = c.execute(
         """UPDATE run_acquisitions SET cancel_requested=1,next_attempt_at=NULL,
@@ -121,19 +122,22 @@ def freeze_late(c: sqlite3.Connection, did: str, backend: str, now: float) -> No
         (did,),
     ).fetchall()
     for row in rows:
-        c.execute(
+        replacements = c.execute(
             """UPDATE device_leases AS d SET release_requested=1,phase='releasing',
             keep_warm_until=NULL,release_reason=coalesce(release_reason,'LATE_CREATE')
             WHERE NOT device_released AND EXISTS (SELECT 1 FROM task_leases t
-                WHERE t.run_id=? AND t.device_lease_id=d.device_lease_id AND t.generation=d.generation)""",
+                WHERE t.run_id=? AND t.device_lease_id=d.device_lease_id AND t.generation=d.generation)
+            RETURNING device_lease_id,generation""",
             (row["run_id"],),
         )
+        affected.update((device, gen) for device, gen in replacements)
         c.execute(
             """UPDATE task_leases SET phase='ended',task_result='lost',reason_code='LATE_CREATE',
             token_revoked=1,stop_requested=1,ended_at=?,log_gap=(receipt_ref IS NULL OR log_gap)
             WHERE run_id=? AND phase!='ended'""",
             (now, row["run_id"]),
         )
+    return affected
 
 
 def safe_history(c: sqlite3.Connection, run: str, current: str | None = None) -> bool:
