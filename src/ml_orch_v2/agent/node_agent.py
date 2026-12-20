@@ -232,7 +232,7 @@ class Agent:
 
     def prepare(self, item: Json | None) -> None:
         path = self.root / item["dir"] / item["name"] if item else None
-        for delay in (0.1, 0.2, 0):
+        for delay in (1, 4, 0):
             try:
                 if not item or not path:
                     return self.heartbeat()

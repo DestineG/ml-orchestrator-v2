@@ -209,6 +209,8 @@ class ColabAdapter(TunnelLease):
                 "-o",
                 "StrictHostKeyChecking=accept-new",
                 "-o",
+                "RekeyLimit=64G none",
+                "-o",
                 f"ProxyCommand={shlex.join(self.command)} ssh --proxy-mode --rm -s {name}",
             ]
             tunnel(self.runner, ssh, "root@" + name, slot, spec, stop_by, remote=self.remote)

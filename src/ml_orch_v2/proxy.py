@@ -159,12 +159,16 @@ class Request(BaseHTTPRequestHandler):
             if not first and item["size_bytes"]:
                 raise OSError("empty input")
             self.authorize()
+            self.request.settimeout(spec.get("input_stall_s", 120))
             self.streaming = True
             self.send_response(200)
             self.send_header("Content-Length", str(item["size_bytes"]))
             self.end_headers()
+            checked_at = time.monotonic()
             for block in chain((first,), source):
-                self.authorize()
+                if time.monotonic() - checked_at >= 1.0:
+                    self.authorize()
+                    checked_at = time.monotonic()
                 self.wfile.write(block)
             return
 
