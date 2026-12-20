@@ -271,10 +271,19 @@ class ColabAdapter(DetachedLease):
                     re.IGNORECASE,
                 )
                 refusal = re.search(refusal_re, message, re.IGNORECASE)
-                if refusal and not ambiguous and not unexpected_out and did not in self.sessions():
-                    (slot / "rejected").touch()
-                    (slot / "pending").unlink(missing_ok=True)
-                    raise CapacityBusy("503")
+                if refusal and not ambiguous and not unexpected_out:
+                    present: set[str] | None = None
+                    for attempt in range(3):
+                        try:
+                            present = self.sessions()
+                            break
+                        except (OSError, subprocess.SubprocessError):
+                            if attempt < 2:
+                                time.sleep(2.0)
+                    if present is not None and did not in present:
+                        (slot / "rejected").touch()
+                        (slot / "pending").unlink(missing_ok=True)
+                        raise CapacityBusy("503")
                 raise PendingVerify(name)
         if new:
             # Keep the pending marker until SSH has had a chance to create the
