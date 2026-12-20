@@ -81,7 +81,7 @@ def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
                 raise OrchError("conflicting request keys")
             if request_key is None:
                 request_key = args.key
-            for field in ("resume_from", "code", "prefer", "reuse_policy"):
+            for field in ("resume_from", "code", "prefer", "reuse_policy", "acquire_timeout_s"):
                 if (value := getattr(args, field, None)) is not None:
                     raw[field] = value
             data = m.prepare(raw, grant_id)
@@ -114,7 +114,7 @@ def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
         case "list":
             return m.leases()
         case "reconcile":
-            m.reconcile()
+            m.reconcile(dispatch_due=getattr(args, "dispatch_due", False))
             return m.leases()
         case "diagnose":
             return m.diagnose(key, args.min_level, args.op, args.limit)
@@ -174,6 +174,8 @@ def main() -> int:
                 if name == "watch":
                     p.add_argument("--interval", type=float, default=1)
                 continue
+            if name == "reconcile":
+                p.add_argument("--dispatch-due", action="store_true")
             if name not in ("events", "reconcile", "list"):
                 p.add_argument(
                     "id",
@@ -187,6 +189,7 @@ def main() -> int:
             if name in ("submit", "resume"):
                 p.add_argument("--reuse-policy", choices=["never", "prefer", "require"])
                 p.add_argument("--key")
+                p.add_argument("--acquire-timeout-s", type=float)
                 p.add_argument("--reuse-device")
             if name == "handoff":
                 group_args = p.add_mutually_exclusive_group(required=True)

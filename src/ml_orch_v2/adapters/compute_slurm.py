@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 from ..types import (
+    CapacityBusy,
     CapacityUnavailable,
     ComputeCapabilities,
     EnsureResult,
@@ -170,14 +171,21 @@ class SlurmAdapter:
                 (slot / "uncertain").touch()
                 raise PendingVerify(did) from exc
             if result.returncode:
-                if re.search(
-                    "Invalid|QOSMaxJobsPerUserLimit|Requested node configuration is not available",
-                    result.stderr + " " + result.stdout,
-                    re.IGNORECASE,
+                if re.match(r"^\d+(?:;|$)", result.stdout.strip()):
+                    (slot / "uncertain").touch()
+                    raise PendingVerify(did)
+                message = result.stderr + " " + result.stdout
+                busy = re.search(
+                    r"\b(?:QOS|Assoc)Max(?:Submit)?Jobs?(?:PerUser)?Limit\b", message, re.IGNORECASE
+                )
+                if busy or re.search(
+                    "Invalid|Requested node configuration is not available", message, re.IGNORECASE
                 ):
                     with slot_lock(slot.parent):
                         (slot / "rejected").touch()
                         (slot / "pending").unlink(missing_ok=True)
+                    if busy:
+                        raise CapacityBusy(busy.group())
                     raise CapacityUnavailable(result.stderr)
                 (slot / "uncertain").touch()
                 raise PendingVerify(did)

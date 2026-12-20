@@ -147,6 +147,7 @@ class LocalProcessCompute:
         ):
             raise ValueError("invalid GPU list")
         self.gpus = None if gpus is None else tuple(gpus)
+        self.exclusive_slot = bool(self.gpus)
         self.capabilities = ComputeCapabilities(
             network_zones=frozenset(network_zones), mounted_volumes=frozenset(mounted_volumes)
         )

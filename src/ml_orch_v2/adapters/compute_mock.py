@@ -5,7 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from ..types import (
-    CapacityUnavailable,
+    CapacityBusy,
     EnsureResult,
     EnsureSpec,
     HardwareNeeds,
@@ -42,7 +42,7 @@ class MockCloudCompute(LocalProcessCompute):
     ) -> EnsureResult:
         fault = self.faults.get(spec.offer.hardware, "")
         if fault == "503":
-            raise CapacityUnavailable("503")
+            raise CapacityBusy("503")
         if fault == "pending":
             self.pending[device_lease_id] = create_by
             raise PendingVerify()

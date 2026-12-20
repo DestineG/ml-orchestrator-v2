@@ -4,6 +4,7 @@ import shlex
 from pathlib import Path
 
 from ..types import (
+    CapacityBusy,
     CapacityUnavailable,
     ComputeCapabilities,
     EnsureResult,
@@ -113,7 +114,7 @@ class SSHAdapter(DetachedLease):
                 owner = self.root / "owner"
                 if owner.exists() and owner.read_text().split(":")[0] != did:
                     (slot / "pending").unlink(missing_ok=True)
-                    raise CapacityUnavailable("GPU slot occupied")
+                    raise CapacityBusy("GPU slot occupied")
                 if reuse_device and (
                     reuse_device != did
                     or self.state(slot.parent / str(int(slot.name) - 1)) != "finished"

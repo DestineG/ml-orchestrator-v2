@@ -115,6 +115,39 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_tl_request_key
 CREATE INDEX IF NOT EXISTS idx_tl_run ON task_leases(run_id, attempt_no);
 CREATE INDEX IF NOT EXISTS idx_tl_active ON task_leases(phase, last_heartbeat_at);
 
+CREATE TABLE IF NOT EXISTS run_acquisitions (
+    run_id TEXT PRIMARY KEY,
+    grant_id TEXT NOT NULL REFERENCES grants(grant_id),
+    request_key TEXT,
+    request_hash TEXT NOT NULL,
+    spec_json TEXT NOT NULL,
+    parent_run_id TEXT,
+    root_run_id TEXT NOT NULL,
+    reuse_device TEXT,
+    state TEXT NOT NULL CHECK(state IN ('waiting_capacity','acquiring','pending_verify','running','ended')),
+    round_no INTEGER NOT NULL DEFAULT 0,
+    started_at REAL NOT NULL,
+    acquire_by REAL NOT NULL,
+    next_attempt_at REAL,
+    active_task_lease_id TEXT UNIQUE REFERENCES task_leases(task_lease_id),
+    claim_generation INTEGER NOT NULL DEFAULT 0,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    last_reason TEXT,
+    round_start REAL,
+    tried_json TEXT NOT NULL DEFAULT '[]',
+    UNIQUE(grant_id,request_key)
+);
+CREATE INDEX IF NOT EXISTS idx_acquire_due ON run_acquisitions(state,next_attempt_at);
+
+-- All terminal paths (including stop, release and receipt recovery) share this fence.
+CREATE TRIGGER IF NOT EXISTS acquisition_phase AFTER UPDATE OF phase ON task_leases
+WHEN NEW.phase IN ('running','ended')
+BEGIN
+    UPDATE run_acquisitions SET state=NEW.phase, last_reason=NEW.reason_code
+    WHERE active_task_lease_id=NEW.task_lease_id
+    AND NOT (NEW.reason_code IS 'CAPACITY_UNAVAILABLE' AND last_reason IS 'CLEARING');
+END;
+
 CREATE TABLE IF NOT EXISTS artifacts (
     artifact_ref            TEXT PRIMARY KEY,
     storage_id              TEXT NOT NULL,

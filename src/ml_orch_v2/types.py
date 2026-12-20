@@ -24,6 +24,10 @@ class CapacityUnavailable(OrchError):
     hint = "Retry later or allow another hardware model."
 
 
+class CapacityBusy(CapacityUnavailable):
+    """Temporary rejection. A clean release is still required before fallback."""
+
+
 class WarmDeviceUnavailable(CapacityUnavailable):
     code = "WARM_DEVICE_UNAVAILABLE"
     hint = "Wait for a compatible warm device or use reuse_policy=prefer."
@@ -75,6 +79,11 @@ class Budget:
     min_balance: float | None = None
 
 
+def check_timeout(seconds: float) -> None:
+    if type(seconds) not in (int, float) or not 0 <= seconds < float("inf"):
+        raise OrchError("invalid acquisition timeout")
+
+
 type HardwareList = tuple[str, ...] | list[str]
 
 
@@ -86,8 +95,10 @@ class GrantPolicy:
     allow_reuse: bool = True
     allow_extension: bool = True
     default_prefer: str = "speed"
+    default_acquire_timeout_s: float = 0.0
 
     def __post_init__(self) -> None:
+        check_timeout(self.default_acquire_timeout_s)
         allowed = self.allowed_hardware
         for models in allowed.values() if isinstance(allowed, dict) else (allowed,):
             if not isinstance(models, (list, tuple)) or not all(
@@ -167,8 +178,11 @@ class TaskSpec:
     input_cache_max_bytes: int | None = None
     code_root: str | None = None
     code_refs: tuple[str, ...] | None = None
+    acquire_timeout_s: float | None = None
 
     def __post_init__(self) -> None:
+        if self.acquire_timeout_s is not None:
+            check_timeout(self.acquire_timeout_s)
         if type(self.download_workers) is not int or not 1 <= self.download_workers <= 16:
             raise OrchError("download_workers must be in 1..16")
         if not 0 <= self.final_ckpt_grace_s < float("inf"):

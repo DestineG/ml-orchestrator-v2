@@ -285,12 +285,31 @@ class WorkflowEngine:
                 (run["run"], run["task_lease"], workflow_id, name, claim[0]),
             )
 
-    def refresh(self, workflow_id: str) -> Json:
+    def refresh(self, workflow_id: str, *, dispatch_due: bool = False) -> Json:
         self.master.reconcile()
         for n in self.db.rows(NODES, workflow_id):
-            if n["status"] != "running" or not n["active_task_lease_id"]:
+            if n["status"] != "running" or not n["active_run_id"]:
                 continue
-            run = self.master.status(n["active_run_id"])
+            if not n["active_task_lease_id"] and not self._bound(
+                workflow_id, n["node_id"], n["active_run_id"]
+            ):
+                continue
+            inspect = self.master.advance_acquisition if dispatch_due else self.master.status
+            run = inspect(n["active_run_id"])
+            if run["task_lease"] != n["active_task_lease_id"]:
+                with self.db.transaction() as c:
+                    c.execute(
+                        """UPDATE workflow_nodes SET active_task_lease_id=?
+                        WHERE workflow_id=? AND node_id=? AND status='running' AND active_run_id=?
+                        AND active_task_lease_id IS ?""",
+                        (
+                            run["task_lease"],
+                            workflow_id,
+                            n["node_id"],
+                            run["run"],
+                            n["active_task_lease_id"],
+                        ),
+                    )
             # The lease can end before the release and evidence verdict are durable.
             if run["phase"] != "ended" or run["recovery_pending"]:
                 continue
@@ -300,17 +319,28 @@ class WorkflowEngine:
             with self.db.transaction() as c:
                 c.execute(
                     """UPDATE workflow_nodes SET status=?,resolved_outputs_json=?,updated_at=?
-                    WHERE workflow_id=? AND node_id=? AND status='running' AND active_task_lease_id=?""",
+                    WHERE workflow_id=? AND node_id=? AND status='running' AND active_run_id=?""",
                     (
                         "succeeded" if run["task_result"] == "succeeded" else "failed",
                         json.dumps(outputs),
                         time.time(),
                         workflow_id,
                         n["node_id"],
-                        n["active_task_lease_id"],
+                        run["run"],
                     ),
                 )
         return self._summarize(workflow_id)
+
+    def _bound(self, workflow_id: str, name: str, run: str | None) -> bool:
+        return bool(
+            self.db.rows(
+                """SELECT 1 FROM workflow_dispatches w JOIN run_acquisitions q USING(request_key)
+            WHERE workflow_id=? AND node_id=? AND q.run_id=?""",
+                workflow_id,
+                name,
+                run,
+            )
+        )
 
     def _summarize(self, workflow_id: str) -> Json:
         with self.db.transaction() as c:
@@ -334,12 +364,14 @@ class WorkflowEngine:
     def tick(self, workflow_id: str, *, wait: bool = False, interval: float | None = None) -> Json:
         if interval is not None:
             self.master.poll_delay(interval)
-        wf = self.refresh(workflow_id)
+        wf = self.refresh(workflow_id, dispatch_due=True)
         blocked: OrchError | None = None
         if wf["status"] == "active":
             for name, node in wf["nodes"].items():
                 if node["status"] == "pending" or (
-                    node["status"] == "running" and not node["task_lease"]
+                    node["status"] == "running"
+                    and not node["task_lease"]
+                    and not self._bound(workflow_id, name, node["run"])
                 ):
                     try:
                         self.dispatch(wf, name, node)
@@ -370,7 +402,7 @@ class WorkflowEngine:
         result = self._summarize(workflow_id)
         while wait and any(n["status"] == "running" for n in result["nodes"].values()):
             time.sleep(self.master.poll_delay(interval))
-            result = self.refresh(workflow_id)
+            result = self.refresh(workflow_id, dispatch_due=True)
         if blocked:
             raise blocked
         return result

@@ -9,6 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from ..types import (
+    CapacityBusy,
     CapacityUnavailable,
     ComputeCapabilities,
     EnsureResult,
@@ -251,7 +252,7 @@ class ColabAdapter(DetachedLease):
                 message = clean(result.stdout + "\n" + result.stderr)
                 if re.search(r"\b503\b", message) and did not in self.sessions():
                     (slot / "pending").unlink(missing_ok=True)
-                    raise CapacityUnavailable("503")
+                    raise CapacityBusy("503")
                 raise PendingVerify(name)
         if new:
             # Keep the pending marker until SSH has had a chance to create the
