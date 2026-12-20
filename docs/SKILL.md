@@ -5,11 +5,24 @@ description: Plan, submit, monitor, resume and release grant-scoped ML jobs and 
 
 # Operate ml-orch-v2
 
-Use Python 3.12+ and run from the same working directory. Pass `--root PATH` before the command to share a specific state directory (default `.ml-orch-v2`). Keep this directory private. Never put cloud credentials into a command, task environment or workflow.
+Use Python 3.12+ and run from the same working directory. Pass `--root PATH` before the command to share a state directory (default `.ml-orch-v2`). Keep this directory private. Never put cloud credentials into a command, task environment, or workflow. On Windows, JSON arguments can also be `@path.json` strings.
 
-## Start locally
+## Authorization before paid work
 
-The following commands use shell quoting. On Windows, JSON arguments can also be `@path.json` strings. Use a fresh grant ID for a new authorization.
+Effective execution scope is always **`user authorization ∩ Grant hard limits ∩ task constraints`**. Grants do not enforce a GPU allowlist, and defaults (`Budget.max_total=None`, `min_balance=None`, `max_concurrent_devices=2`, `managed_output_prefix="runs"`) are permissive — never rely on defaults to bound paid work.
+
+- **Align once BEFORE creating a paid Grant or dispatching paid work**: establish any unresolved (1) experiment scope, data version, entrypoint and success criteria; (2) total budget per billing unit, `min_balance` safety floor, max concurrent devices and expected `duration_s`; (3) approved `allowed_compute` targets, ordered `needs.preferences` (e.g. `["H100","A100","L4"]`), and speed-vs-cost preference; (4) `readonly_roots` vs disjoint `managed_output_prefix`; and (5) failure/fallback/resume policy (`503` tier fallback, hot-fix + `run resume`). Reuse explicit user instructions and existing Grants; combine remaining questions into one brief prompt. Never infer unlimited spending or unrestricted storage access.
+- **Autonomous within an approved Grant (do not interrupt mid-run)**: plan, select/fall back across authorized hardware, dispatch detached runs (`--no-wait`), reconcile & refresh Drive tokens, inspect logs/status, hot-fix + `run resume` within `max_retries_per_run`, extend within remaining budget/floor, fetch artifacts, and unconditionally stop/release owned devices.
+- **Re-ask the user ONLY when**: budget/floor would be exceeded, new compute/storage roots are needed, experiment design/hyperparameters must change, or `release_unconfirmed` reports an unattributed cloud session requiring manual cleanup.
+- **Scope**: paid smoke tests, `run resume`, `run extend`, `wf tick`/`wf watch` (both dispatch paid work), and equivalent MCP calls follow the same authorization. Never reset limits by creating another Grant or `--root`.
+- **Mandatory 5-step pre-flight before first paid `run submit`**:
+  1. Verify `ROOT/targets.toml` hardware capacities and billing rates against current provider pricing (built-in shapes are estimates only).
+  2. Run `reconcile` and `lease list` to confirm zero stale leases.
+  3. Check provider & storage health (e.g. `colab usage` + `colab sessions`, `rclone lsd <remote>:` + proxy reachability, or non-interactive `ssh` / `squeue --me`).
+  4. Confirm `code`, `inputs`, and `input_roots` reside on storage directly reachable by the target compute (cloud targets cannot read local-only paths).
+  5. Run `plan GRANT @needs.json --prefer speed|cost` and verify no `NO_COMPATIBLE_ACCESS`, disk headroom warning, or balance-floor violation.
+
+## Start locally & core CLI lifecycle
 
 ```sh
 uv run --project . ml-orch-v2 --json grant create demo
@@ -17,30 +30,34 @@ uv run --project . ml-orch-v2 --json plan demo
 uv run --project . ml-orch-v2 --json run submit demo '{"command":["python","-c","print(42)"],"duration_s":60}' --key smoke-1
 ```
 
-- Read `ok`, then `data.task_result`, `reason`, `log_gap` and `device_released` independently. Reuse a request key only for an identical submission. A pending creation requires reconciliation before trying another machine.
-- Compute and storage are independent. Use `--no-wait` to return after detached dispatch. Reconcile regularly for status, token refresh and billing cleanup. Tick again to dispatch the next workflow wave. From a second shell use `lease list`, `events`, `run status RUN` and `run logs RUN --tail-bytes 8192`. Use `run stop RUN` or `lease release D` for unconditional cleanup. Repeat `reconcile` until the device is confirmed released.
-- For an explicitly reusable slot, set `lease handoff D --window 300` before exit. The countdown starts when the task ends. Request `run stop RUN --keep-device` while the handoff is configured to allow a graceful stop. Wait for cleanup, then `run submit GRANT @task.json --reuse-device D`. Cancel with `lease handoff D --cancel`. A handoff does not extend the absolute deadline. Keep reconciling idle slots.
-- Use `run resume RUN @changes.json` to start a related run from its latest checkpoint with a changed command or code. Use `run fetch RUN REF DESTINATION` to stream an object of any size. The CLI and MCP verify SHA-256 before publishing the file.
+- Read `ok`, then `data.task_result`, `reason`, `log_gap`, and `device_released` independently. Reuse `--key` only for an identical submission. Reconcile any uncertain creation outcome before retrying another machine.
+- Compute and storage are independent. Use `--no-wait` to return after detached dispatch. Reconcile regularly for status, billing cleanup, and **Drive 1h access-token refresh (every 10–15 min for Colab + Drive runs >45 min)**; an offline controller cannot renew expired Drive tokens or confirm cloud release.
+- Inspect via `lease list`, `events`, `run status RUN`, and `run logs RUN --tail-bytes 8192`. Use `run stop RUN` or `lease release D` for unconditional cleanup; repeat `reconcile` until `device_released` is confirmed.
+- Resume via `run resume RUN [--from REF] [--code REF] [@changes.json]` to launch a related run from its latest (or specified) checkpoint with updated command/code. Stream artifacts of any size via `run fetch RUN REF DESTINATION` (SHA-256 verified before publish).
+- **Reusable slot handoff (`reusable=true` targets only — e.g. `ssh`/`local`, NOT Colab)**: set `lease handoff D --window 300` before exit, optionally `run stop RUN --keep-device`, wait for cleanup, then `run submit GRANT @task.json --reuse-device D` (cancel with `lease handoff D --cancel`; does not extend absolute deadline).
 
-## Task and workflow files
+## Sandbox & task contract
 
-A task needs an argv array in `command`. Optional `code`, `inputs` and `resume_from` take sealed refs or files inside the grant's `readonly_roots`. Single files in `inputs` keep their basenames. Read from `ML_CODE_DIR`, `ML_INPUT_DIR` and `ML_RESUME_DIR`. Write temporary files under `ML_WORK_DIR`, rename complete checkpoint files to `ML_CKPT_DIR/ready/<positive-sequence>`, poll `ML_STOP_FILE`, and place every `required_outputs` file under `ML_OUTPUT_DIR` before exiting 0.
-
-Use `input_roots` on a task or workflow node to stage read-only directory trees. Each directory must be inside a grant's `readonly_roots`. For example, with a configured `data` store and access to `store://data/research`, submit this task.
-
-```json
-{
-  "input_roots": ["store://data/research/dataset"],
-  "inputs": ["store://data/research/config.json"],
-  "command": ["python", "-c", "import os, pathlib; root = pathlib.Path(os.environ['ML_INPUT_DIR']); print((root / 'dataset/a/manifest.json').read_text())"]
-}
+```text
+sandbox/
+├── code/       ML_CODE_DIR     (0555 read-only; single staged code file, NEVER auto-extracted)
+├── inputs/     ML_INPUT_DIR    (0555 read-only; single files keep basenames, input_roots preserve subpaths)
+├── resume/     ML_RESUME_DIR   (0555 read-only; always created & set; empty when fresh)
+├── work/       ML_WORK_DIR     (writable; default cwd of command)
+├── ckpt/ready/ ML_CKPT_DIR/ready/<positive-sequence>
+├── out/        ML_OUTPUT_DIR   (place all required_outputs here before exit 0)
+└── control/    ML_STOP_FILE    (created on stop / stop_by)
 ```
 
-The agent stages `dataset/a/manifest.json`, `dataset/b/manifest.json` and `config.json` under `ML_INPUT_DIR`. Paths must be unique ignoring case. Empty directories are omitted. The controller seals the listing in one transaction. HTTP listings need a size and SHA-256, MD5 or ETag for each file. Drive uses a single recursive metadata query per root. Keep the source files unchanged until the agent has verified them. Windows read-only attributes do not provide filesystem access control.
+- **`command` & `code`**: `command` is an argv array executed directly with **`cwd = ML_WORK_DIR`** and **no shell expansion** (`"$ML_CODE_DIR/train.py"` is not expanded — use relative `../code/train.py`, `["sh","-c","..."]`, or `os.environ` in Python). Optional `code` accepts a **single file** inside `readonly_roots` on compatible storage (or sealed `ref:`); `node_agent` **never auto-extracts** `.tar`/`.zip` — for multi-file repos, stage via `input_roots` or unpack a tar from `ML_CODE_DIR` into `ML_WORK_DIR` at startup.
+- **`input_roots` (read-only directory trees)**: each directory must lie inside `readonly_roots`. For `"input_roots": ["store://src/datasets/tc_wp_1a"]`, files stage under `ML_INPUT_DIR/tc_wp_1a/<relpath>`. Paths must be unique ignoring case; empty directories are omitted. Controller seals each tree in one batch metadata query (0-byte download; Drive uses a single recursive listing; HTTP requires size + SHA-256/MD5/ETag). Keep source files immutable until agent verification completes.
+- **`ML_RESUME_DIR` contract**: always set and created. When fresh, it is empty. When resuming via `run resume`, the checkpoint lands as its numeric sequence name (`ML_RESUME_DIR/<seq>`, e.g. `7`, not `ckpt-7`); external `resume_from` files keep their basename. Always scan `ML_RESUME_DIR` for files rather than hardcoding a filename.
+- **Checkpoints & `ML_STOP_FILE` graceful stop (critical for cloud storage)**: write temporary files under `ML_WORK_DIR`, then atomically rename each complete checkpoint file to `ML_CKPT_DIR/ready/<positive-sequence>`. On `gdrive`/`http`, `node_agent` uploads queued checkpoints asynchronously and **unlinks `ready/<seq>` once committed to `latest.json`**; a non-zero exit does not wait for pending uploads. When `ML_STOP_FILE` appears: write & rename `ready/<seq>` → **poll until `ready/<seq>` is unlinked by `node_agent`** → then exit (`0` if `required_outputs` are ready or `run stop --keep-device`; non-zero such as `75` if stopped mid-training before `required_outputs` exist).
+- **Defaults**: `input_stall_s=120` (up to 5 attempts with exponential backoff + fresh digest check), `heartbeat_interval_s=15` (keep `heartbeat_timeout_s` well above it), `checkpoint_keep=3`, receipt grace capped at `120s`. Paid leases always end at `stop_by`.
 
-The input stall timeout defaults to 120 seconds (`input_stall_s`), with up to five attempts and exponential backoff and a fresh digest check on each download. Heartbeats default to every 15 seconds (`heartbeat_interval_s`). Keep `heartbeat_timeout_s` comfortably above that interval. Set `checkpoint_keep` to a positive integer to retain the newest checkpoints (default 3). Pinned inputs are preserved. Receipt grace is capped at 120 seconds. Paid leases still end at `stop_by`.
+## Workflows (`wf`)
 
-Save this example as `flow.json`.
+Save a DAG as `flow.json` (`@node/name` and `@node/checkpoint` resolve on dispatch):
 
 ```json
 {
@@ -56,95 +73,72 @@ Save this example as `flow.json`.
 }
 ```
 
-1. Run `wf plan demo @flow.json`, then `wf create experiment demo @flow.json`. Each operation lists each distinct node `input_roots` directory once. Output bindings `@node/name` and `@node/checkpoint` resolve on dispatch.
-2. Use `wf show experiment` and `wf patch experiment train @changes.json` for pending nodes. Patches replace supplied top-level fields including `deps` or `needs`. Supply `input_roots` again to refresh a tree snapshot. Other patches preserve the sealed references.
-3. `wf tick experiment` runs one ready wave to completion. `wf watch experiment` advances the DAG and backs off on transient disconnects.
-4. After failure, use `wf patch experiment train @changes.json --resume` for the failed node's checkpoint or `--retry` to rerun its template. Watch again. Successful upstream nodes retain their outputs.
+1. Run `wf plan demo @flow.json`, then `wf create experiment demo @flow.json` (each distinct `input_roots` directory is listed once).
+2. Inspect with `wf show experiment`; update pending nodes with `wf patch experiment train @changes.json` (replaces supplied top-level fields; re-supply `input_roots` to refresh a tree snapshot).
+3. `wf tick experiment` dispatches and runs one ready wave; `wf watch experiment` advances the full DAG with backoff on transient disconnects.
+4. After failure, run `wf patch experiment train @changes.json --resume` (from failed node's checkpoint) or `--retry`, then watch again. Upstream outputs are preserved.
 
-## Optional backends
+## Canonical `targets.toml` & backends
 
-Enable only needed tables in `ROOT/targets.toml`. Install and authenticate the relevant provider commands separately. Remote agents require Linux and Python 3.12+ on PATH. The sample hardware capacities and CU rates are planning inputs. Verify them against the target before authorizing paid work.
+Use named `[compute.<name>]` and `[storage.<name>]` tables with `store://<storage>/<path>` URIs (legacy `[colab]`/`[gdrive]`/`[targets.*]` shorthands remain compatible aliases — do not mix under the same name; storage names must be lowercase). Remote agents require Linux + Python 3.12+ on `PATH`.
 
+### Example: Colab + readonly Drive + disjoint writable Drive
+
+`ROOT/targets.toml`:
 ```toml
 [master]
 poll_interval_s = 5.0
 
-[colab]
+[compute.colab]
+type = "colab"
 command = ["colab"]
 absence_grace_s = 30.0
 timeout = 300
 high_mem = false
-# shapes = { L4 = [53, 170, 4.82] }  # Overrides the full catalog
-
-[ssh]
-host = "lab-alias"
-gpus = [0, 1]
-hardware = "A100"
-ram_gb = 128
-disk_gb = 500
-
-[slurm]
-hardware = "A100"
-ram_gb = 64
-disk_gb = 250
-partition = "gpu"
-
-
-[targets.lab]
-type = "ssh"
-host = "lab-alias"
-gpus = [2]
-hardware = "L4"
-ram_gb = 53
-disk_gb = 170
-remote_root = "~/scratch/ml-orch"
-python = "/opt/ml/bin/python3"
-ssh_args = ["-p", "2222"]
-
-[gdrive]
-command = ["rclone"]
-metadata_timeout_s = 300.0
-extra_args = []
-readonly_roots = ["gdrive://research/datasets"]
-```
-
-- Named targets use `[targets.NAME]` with `type` set to `ssh`, `slurm` or `colab`. Use the name as the provider ID. Remote waits default to 5 seconds between checks. Local and mock waits use 0.1 seconds.
-- Remote settings include `connect_timeout_s`, `keepalive_interval_s`, `keepalive_count` and `control_timeout_s`. SSH and Slurm also accept `billing_unit` and `rate_per_hour`. Use `sbatch_args` and `gpu_count` for Slurm.
-- Set grant `allowed_compute` to approved provider IDs. Example paid grant settings are `{"allowed_compute":["colab"],"budgets":{"CU":{"max_total":5,"min_balance":10}}}`. Set `needs.preferences` to ordered hardware names. Inspect `plan GRANT --prefer cost` first.
-- Colab uses named disposable sessions, local `colab usage`, and OpenSSH through `colab ssh --proxy-mode`. Configure a recognized SSH key. Each shape tuple is RAM, disk and CU/hour. By default H100, G4, L4, CPU, v5e1 and v6e1 ignore high memory. Use `fixed_ram` to override that list. A 503 permits fallback only after release is confirmed. Account balance changes may include sibling jobs.
-- SSH reserves the configured GPU set together. Verify noninteractive login, host keys and direct storage access. Release removes only that lease's processes and generation directories.
-- Run Slurm on a trusted Linux submit host with `sbatch`, `squeue` and `scancel`. Make the slot directory visible at the same path on submit and worker hosts. One job owns one task. Set the full duration on submission. Slurm rejects extensions and handoff. The scheduler receives the initial assignment via `--export-file` and the bootstrap removes it before launching the agent. Use only clusters whose job environment handling meets your credential policy. Drive refresh also needs `srun --overlap`.
-- Drive uses local rclone for metadata and short-lived authorization. The node reads and writes Drive objects directly. Configure a Drive remote named `research` locally, then use a grant with `readonly_roots` such as `["gdrive://research/datasets"]` and a disjoint `managed_output_prefix` such as `"gdrive://research/runs"`. Keep a single writer per task namespace. Do not switch storage settings while leases or refs are in use.
-
-## Direct storage
-
-```toml
-[compute.worker]
-type = "ssh"
-host = "training"
-gpus = [0]
-hardware = "L4"
-ram_gb = 53
-disk_gb = 170
-network_zones = ["lab", "internet"]
-
-[storage.results]
-type = "http"
-base_url = "https://storage.example.org/runs"
-reachable_from = ["lab"]
-token_env = "LAB_STORAGE_TOKEN"
+# shapes = { L4 = [53, 170, 4.82], A100 = [83.5, 170, 11.77] }  # Verify real rates!
 
 [storage.data]
 type = "gdrive"
-root = "gdrive://research/data"
+root = "gdrive://research/project"
+command = ["rclone"]
+metadata_timeout_s = 300.0
+
+[storage.runs]
+type = "gdrive"
+root = "gdrive://research/ml-runs"
+command = ["rclone"]
+metadata_timeout_s = 300.0
 ```
 
-Grant read access to `store://data/` and write access to `store://results/experiment`. The worker needs direct access to both. For a local independent server use `python -m ml_orch_v2.storage_server --root ./objects`. Use TLS for remote access. Configure a shared POSIX volume with the same absolute path and volume ID on both sides. A missing intersection returns `NO_COMPATIBLE_ACCESS`. Keep credentials out of task specs. Drive requires an authorized local rclone remote. Reconcile regularly during long runs to refresh short-lived access tokens and confirm release.
+Matching `grant.json` and `task.json`:
+```json
+{
+  "allowed_compute": ["colab"],
+  "readonly_roots": ["store://data/code", "store://data/datasets/tc_wp_1a"],
+  "managed_output_prefix": "store://runs/exp-001",
+  "budgets": {"CU": {"max_total": 30, "min_balance": 20}},
+  "max_concurrent_devices": 1,
+  "max_retries_per_run": 3
+}
+```
+```json
+{
+  "code": "store://data/code/train.py",
+  "input_roots": ["store://data/datasets/tc_wp_1a"],
+  "command": ["python3", "../code/train.py"],
+  "needs": {"preferences": ["L4"], "ram_gb": 24, "disk_gb": 60},
+  "duration_s": 3600,
+  "required_outputs": ["metrics.json"]
+}
+```
 
-The HTTP server binds to loopback by default. Set `ML_ORCH_STORAGE_TOKEN` on the server and point the client’s `token_env` at a matching environment variable. The controller keeps the signing key. Each task receives an expiring HMAC token restricted to its declared reads and its own write namespace. With no server key the endpoint is unauthenticated. Restrict access to its root and use TLS for any external endpoint.
-
-After a controller outage, run `ml-orch-v2 --root PATH reconcile` with the same targets. Check `run logs` for the latest saved tail and `run status` for the result. Checkpoint and output names in the task folder are `ckpt-SEQ` and `out-NAME`. Treat `latest.json` and `terminal.json` as commit markers. An offline controller cannot renew an expired Drive token or confirm the end of cloud billing.
+- **Colab**: disposable named sessions (`reusable=false`), local `colab usage`, OpenSSH via `colab ssh --proxy-mode` (configure a recognized SSH key). H100/G4/L4/CPU/v5e1/v6e1 ignore `high_mem` by default (override via `fixed_ram`). A 503 allows fallback only after release is confirmed. `ram_gb` is host RAM, not VRAM.
+- **Google Drive**: requires an authorized local `rclone` remote (on Windows behind a proxy, set `HTTP_PROXY`/`HTTPS_PROXY`). Node reads/writes Drive directly with short-lived access tokens (`refresh_token` stays local). Keep a single writer per task namespace and never mutate storage config while leases/refs are active.
+- **SSH (`type = "ssh"`)**: configure `host`, `gpus = [0]`, `hardware`, `ram_gb`, `disk_gb`, optional `remote_root`, `python`, `ssh_args`, `network_zones`, `billing_unit`, `rate_per_hour`. Reserves configured GPUs together; verify non-interactive login and direct storage access.
+- **Slurm (`type = "slurm"`)**: run on a trusted Linux submit host (`sbatch`/`squeue`/`scancel`) with `partition`, `gpu_count`, `sbatch_args`, and shared slot directory visible at the same path on submit and worker hosts. One job owns one task; no extensions or handoff; Drive token refresh requires `srun --overlap`.
+- **Self-hosted HTTP & shared POSIX storage**: run `python -m ml_orch_v2.storage_server --root ./objects` (binds loopback by default; set `ML_ORCH_STORAGE_TOKEN` and matching client `token_env` for scoped expiring HMAC tokens; use TLS for external endpoints). Configure `[storage.<name>]` with `type = "http"`, `base_url`, `reachable_from`, `token_env`; or shared POSIX with matching absolute path and `volume_id` on compute and storage. Missing capability intersection returns `NO_COMPATIBLE_ACCESS`.
+- **Controller outage recovery**: run `ml-orch-v2 --root PATH reconcile` with the same targets, then check `run logs` and `run status`. Task objects are `ckpt-SEQ` and `out-NAME`; treat `latest.json` and `terminal.json` as commit markers.
 
 ## MCP
 
-Launch `uv run --project . ml-orch-v2-mcp --root PATH` from a trusted local client. Use newline-delimited JSON-RPC over stdio, send `initialize` and `notifications/initialized`, then discover schemas via `tools/list`. Call `run_submit`, `wf_create`, `wf_watch` and other tools with object-valued `spec`. Read the envelope from `structuredContent` or the text content. For MCP `run_fetch`, give a new filename under the state directory's `exports/` folder. A bare filename works. Existing files and subdirectories are refused. Submission and tick default to nonblocking in MCP. Poll status or reconcile after reconnecting, or set `wait: true` to wait.
+Launch `uv run --project . ml-orch-v2-mcp --root PATH` from a trusted local client. Use newline-delimited JSON-RPC over stdio (`initialize`, `notifications/initialized`, `tools/list`). Pass object-valued `spec` to `run_submit`, `wf_create`, `wf_watch`; read envelopes from `structuredContent` or text content. For MCP `run_fetch`, pass a new bare filename under the state directory's `exports/` folder (existing files and subdirectories are refused). Submission and tick default to non-blocking (`wait: true` to block); reconcile after reconnects.
