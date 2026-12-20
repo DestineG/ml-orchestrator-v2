@@ -249,9 +249,14 @@ class ColabAdapter(DetachedLease):
                 raise PendingVerify(name) from exc
             if result.returncode:
                 (slot / "uncertain").touch()
-                message = clean(result.stdout + "\n" + result.stderr)
-                refusal = re.search(
-                    r"\b(?:HTTP(?:/\d(?:\.\d)?)?(?:\s+error)?[: ]+503|503\s+service unavailable|capacity unavailable)\b",
+                # Only a standalone refusal of creation can prove absence. A
+                # polling failure can follow a successful assignment on either stream.
+                message = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout + "\n" + result.stderr).strip()
+                refusal = re.fullmatch(
+                    r"(?:(?:error|create failed|creation failed):[ \t]*)?"
+                    r"(?:(?:HTTP(?:/\d(?:\.\d)?)?(?:[ \t]+error)?[: \t]+503"
+                    r"(?:[ \t:,-]+(?:service unavailable|capacity unavailable))?)|"
+                    r"(?:503[ \t:,-]+)?capacity unavailable|503[ \t:,-]+service unavailable)[.!]?",
                     message,
                     re.IGNORECASE,
                 )

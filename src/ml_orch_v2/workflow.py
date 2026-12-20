@@ -1,17 +1,23 @@
 """Persist templates and dependency edges. Only dispatch resolves upstream artifacts."""
 
-import errno
 import json
-import ssl
 import time
 from collections.abc import Callable
 from graphlib import TopologicalSorter
 from http.client import HTTPException
 
+from .acquisition import transient
 from .agent.node_agent import training_env
 from .master import GRANT, LocalMaster, retry_root
 from .protocols import canonical, component
-from .types import BudgetExceeded, CapacityUnavailable, Json, OrchError, TaskSpec, WarmDeviceUnavailable
+from .types import (
+    CapacityUnavailable,
+    ConcurrencyLimit,
+    Json,
+    OrchError,
+    TaskSpec,
+    WarmDeviceUnavailable,
+)
 
 COMPLETE = {"succeeded", "skipped"}
 WF = "SELECT * FROM workflows WHERE workflow_id=?"
@@ -260,19 +266,28 @@ class WorkflowEngine:
         spec = TaskSpec.parse(json.loads(raw))
         try:
             run = self.master.submit(wf["grant_id"], spec, request_key=key, parent=node["run"])
-        except (OrchError, OSError, HTTPException, KeyError):
+        except (OrchError, OSError, HTTPException, KeyError, ValueError, TypeError) as exc:
+            deferred = isinstance(exc, (CapacityUnavailable, ConcurrencyLimit)) or transient(exc)
             with self.db.transaction() as c:
                 row = c.execute(
-                    """SELECT run_id,task_lease_id FROM task_leases
+                    """SELECT run_id,task_lease_id,reason_code FROM task_leases
                     WHERE grant_id=? AND request_key=? ORDER BY attempt_no DESC LIMIT 1""",
                     (wf["grant_id"], key),
                 ).fetchone()
                 if row is None:
                     c.execute(
-                        """UPDATE workflow_nodes SET status='pending' WHERE workflow_id=? AND node_id=?
+                        """UPDATE workflow_nodes SET status=? WHERE workflow_id=? AND node_id=?
                         AND active_task_lease_id IS NULL AND updated_at=? AND status='running'""",
-                        (workflow_id, name, claim[0]),
+                        ("pending" if deferred else "failed", workflow_id, name, claim[0]),
                     )
+                elif row["reason_code"] == "BIND_FAILED" and not deferred:
+                    c.execute(
+                        """UPDATE workflow_nodes SET status='failed',active_run_id=?,active_task_lease_id=?
+                        WHERE workflow_id=? AND node_id=? AND updated_at=? AND status='running'
+                        AND active_task_lease_id IS NULL""",
+                        (row["run_id"], row["task_lease_id"], workflow_id, name, claim[0]),
+                    )
+                    return
             if row is None:
                 raise
             # A concurrent submit (or this one before a disconnect) committed the lease.
@@ -398,7 +413,7 @@ class WorkflowEngine:
                     except (WarmDeviceUnavailable, SkippedDependency) as exc:
                         # A bad reference must not starve independent ready siblings.
                         blocked = blocked or exc
-                    except (BudgetExceeded, CapacityUnavailable, KeyError) as exc:
+                    except (ConcurrencyLimit, CapacityUnavailable) as exc:
                         self.db.event(
                             "dispatch_deferred",
                             wf,
@@ -407,6 +422,29 @@ class WorkflowEngine:
                             reason=type(exc).__name__,
                         )
                         continue
+                    except (
+                        KeyError,
+                        ValueError,
+                        TypeError,
+                        OrchError,
+                        FileNotFoundError,
+                        PermissionError,
+                    ) as exc:
+                        # Preparation can fail before dispatch obtains its claim.
+                        with self.db.transaction() as c:
+                            c.execute(
+                                """UPDATE workflow_nodes SET status='failed',updated_at=?
+                                WHERE workflow_id=? AND node_id=? AND status='pending'
+                                AND EXISTS(SELECT 1 FROM workflows WHERE workflow_id=? AND updated_at=?)""",
+                                (time.time(), workflow_id, name, workflow_id, wf["updated_at"]),
+                            )
+                        self.db.event(
+                            "dispatch_failed",
+                            wf,
+                            workflow=workflow_id,
+                            node=name,
+                            reason=type(exc).__name__,
+                        )
         result = self._summarize(workflow_id)
         while wait and any(n["status"] == "running" for n in result["nodes"].values()):
             time.sleep(self._delay(workflow_id, interval))
@@ -424,21 +462,7 @@ class WorkflowEngine:
             try:
                 wf = self.tick(workflow_id)
             except (OSError, HTTPException) as exc:
-                drops = (
-                    errno.ECONNREFUSED,
-                    errno.ECONNRESET,
-                    errno.ECONNABORTED,
-                    errno.ETIMEDOUT,
-                    10053,
-                    10054,
-                    10060,
-                    10061,
-                )
-                if (
-                    not isinstance(exc, (ConnectionError, TimeoutError, ssl.SSLError, HTTPException))
-                    and exc.errno not in drops
-                    and getattr(exc, "winerror", None) not in drops
-                ):
+                if not transient(exc):
                     raise
                 sleep(self._delay(workflow_id, delay))
                 delay = min(delay * 2, 30)

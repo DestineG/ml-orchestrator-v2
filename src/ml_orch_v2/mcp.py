@@ -232,7 +232,8 @@ def main() -> None:
     with (
         closing(LocalMaster(parser.parse_args().root)) as master,
         ThreadPoolExecutor(1) as ordinary,
-        ThreadPoolExecutor(1) as control,
+        ThreadPoolExecutor(4) as control,
+        ThreadPoolExecutor(2) as revocations,
     ):
         for line in sys.stdin.buffer:
             if not line.strip():
@@ -254,11 +255,10 @@ def main() -> None:
             # Preserve pipeline order except for liveness and cancellation during a long wait.
             if master not in _initialized or method == "ping":
                 dispatch(request)
-            elif isinstance(params, dict) and params.get("name") in (
-                "run_stop",
-                "lease_release",
-                "grant_revoke",
-            ):
+            elif isinstance(params, dict) and params.get("name") == "grant_revoke":
+                # Never queue a grant fence behind blocked device cleanup.
+                revocations.submit(dispatch, request)
+            elif isinstance(params, dict) and params.get("name") in ("run_stop", "lease_release"):
                 control.submit(dispatch, request)
             else:
                 ordinary.submit(dispatch, request)

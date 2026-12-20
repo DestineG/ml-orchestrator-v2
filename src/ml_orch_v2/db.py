@@ -71,6 +71,7 @@ CREATE INDEX IF NOT EXISTS idx_dl_reconcile
 
 CREATE TABLE IF NOT EXISTS task_leases (
     task_lease_id       TEXT PRIMARY KEY,
+    ensure_started      INTEGER NOT NULL DEFAULT 1 CHECK(ensure_started IN (0,1)),
     run_id              TEXT NOT NULL,
     parent_run_id       TEXT,
     root_run_id         TEXT,
@@ -132,6 +133,7 @@ CREATE TABLE IF NOT EXISTS run_acquisitions (
     next_attempt_at REAL,
     active_task_lease_id TEXT UNIQUE REFERENCES task_leases(task_lease_id),
     claim_generation INTEGER NOT NULL DEFAULT 0,
+    replayed INTEGER NOT NULL DEFAULT 0 CHECK(replayed IN (0,1)),
     cancel_requested INTEGER NOT NULL DEFAULT 0,
     last_reason TEXT,
     round_start REAL,
@@ -141,12 +143,14 @@ CREATE TABLE IF NOT EXISTS run_acquisitions (
 CREATE INDEX IF NOT EXISTS idx_acquire_due ON run_acquisitions(state,next_attempt_at);
 
 -- All terminal paths (including stop, release and receipt recovery) share this fence.
-CREATE TRIGGER IF NOT EXISTS acquisition_phase AFTER UPDATE OF phase ON task_leases
+DROP TRIGGER IF EXISTS acquisition_phase;
+CREATE TRIGGER IF NOT EXISTS acquisition_phase_v2 AFTER UPDATE OF phase ON task_leases
 WHEN NEW.phase IN ('running','ended')
 BEGIN
     UPDATE run_acquisitions SET state=NEW.phase, last_reason=NEW.reason_code
-    WHERE active_task_lease_id=NEW.task_lease_id
-    AND NOT (NEW.reason_code IS 'CAPACITY_UNAVAILABLE' AND last_reason IS 'CLEARING');
+    WHERE active_task_lease_id=NEW.task_lease_id AND NOT cancel_requested
+    AND NOT ((NEW.reason_code IS 'CAPACITY_UNAVAILABLE' OR NEW.reason_code IS 'BIND_FAILED')
+             AND last_reason IS 'CLEARING');
 END;
 
 CREATE TABLE IF NOT EXISTS artifacts (
@@ -251,6 +255,17 @@ class Database:
             if "oom_kill_baseline" not in {r[1] for r in conn.execute("PRAGMA table_info(task_leases)")}:
                 conn.execute("ALTER TABLE task_leases ADD COLUMN oom_kill_baseline INTEGER")
             columns = {r[1] for r in conn.execute("PRAGMA table_info(task_leases)")}
+            if "replayed" not in {r[1] for r in conn.execute("PRAGMA table_info(run_acquisitions)")}:
+                conn.execute(
+                    "ALTER TABLE run_acquisitions ADD COLUMN replayed INTEGER NOT NULL DEFAULT 0"
+                )
+                conn.execute("UPDATE run_acquisitions SET replayed=1")
+            if "ensure_started" not in columns:
+                conn.execute(
+                    "ALTER TABLE task_leases ADD COLUMN ensure_started INTEGER NOT NULL DEFAULT 1"
+                )
+                conn.execute("""UPDATE task_leases SET ensure_started=0 WHERE generation=1
+                    AND device_lease_id IN (SELECT device_lease_id FROM device_leases WHERE NOT ensure_started)""")
             if "root_run_id" not in columns:
                 conn.execute("ALTER TABLE task_leases ADD COLUMN root_run_id TEXT")
                 conn.execute("""WITH RECURSIVE tree(run,root) AS (

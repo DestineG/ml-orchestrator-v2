@@ -16,6 +16,7 @@ from pathlib import Path
 from subprocess import TimeoutExpired
 from typing import Any, Concatenate
 
+from . import acquisition
 from .agent.node_agent import elapsed, lock_agent
 from .db import Database
 from .types import BudgetExceeded, Json
@@ -153,7 +154,7 @@ class Diagnostics:
                 diagnostic_gap=False,
                 records=[],
                 truncated=False,
-                device_released=True,
+                device_released=bool(db.one(acquisition.RELEASED, run)["released"]),
             )
         tasks = db.rows(
             """SELECT t.task_lease_id,t.device_lease_id,t.generation,t.receipt_ref,d.device_released,
@@ -194,7 +195,7 @@ class Diagnostics:
             diagnostic_gap=not tasks[-1]["receipt_ref"],
             records=list(records),
             truncated=count > len(records),
-            device_released=bool(tasks[-1]["device_released"]),
+            device_released=all(t["device_released"] for t in tasks),
         )
 
 
