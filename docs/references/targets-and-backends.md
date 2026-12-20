@@ -1,0 +1,72 @@
+# Targets, Backends & Tuning Reference
+
+Configure `ROOT/targets.toml` with named `[compute.<name>]` and `[storage.<name>]` tables and reference objects via `store://<storage>/<path>`. Storage names must be lowercase. Legacy shorthand tables (`[colab]`, `[ssh]`, `[slurm]`, `[gdrive]`, `[targets.<name>]`) remain compatible aliases — do not mix them under the same name. Remote agents require Linux and Python 3.12+ on `PATH`.
+
+## Canonical Colab + Google Drive example
+
+```toml
+[master]
+poll_interval_s = 10.0
+heartbeat_timeout_s = 300.0
+drive_refresh_lead_s = 600.0
+drive_refresh_interval_s = 1800.0
+
+[diagnostics]
+level = "INFO"          # OFF | ERROR | WARN | INFO | DEBUG
+max_file_mib = 8
+backup_count = 4
+
+[compute.colab]
+type = "colab"
+command = ["colab"]
+reusable = true         # Released immediately unless keep_warm_s / handoff is set
+absence_grace_s = 30.0
+timeout = 300
+high_mem = false
+# billing_account_id = "my-google-acct"  # Share balance reservation across targets
+# shapes = { G4 = [48, 235, 3.60], H100 = [167.1, 235, 11.80] }
+
+[storage.data]
+type = "gdrive"
+root = "gdrive://research/project"
+command = ["rclone"]
+metadata_timeout_s = 300.0
+api_timeout_s = 60.0
+transfer_timeout_s = 300.0
+
+[storage.runs]
+type = "gdrive"
+root = "gdrive://research/ml-runs"
+command = ["rclone"]
+metadata_timeout_s = 300.0
+api_timeout_s = 60.0
+transfer_timeout_s = 300.0
+```
+
+## Compute backends
+
+- **Colab (`type = "colab"`)**: named sessions via `colab new` / `colab ssh --proxy-mode` (configure a recognized SSH key) and local `colab usage` / `colab sessions`. `reusable = true` by default (never stays alive unless `keep_warm_s` or `lease handoff` is set). `H100`, `G4`, `L4`, `CPU`, `v5e1`, `v6e1` ignore `high_mem` by default (override via `fixed_ram`). `ram_gb` is host RAM, not GPU VRAM.
+- **Local (`type = "local"`)**: define `[compute.workstation]` with `hardware`, `gpus = [0]` (isolates `CUDA_VISIBLE_DEVICES`), `ram_gb`, `disk_gb`, `network_zones`, `mounted_volumes`, `reusable`, optional `billing_unit`/`rate_per_hour`. Defining any `type = "local"` compute replaces the built-in default `local` slot.
+- **SSH (`type = "ssh"`)**: configure `host`, `gpus = [0]` (or `[]` for CPU-only), `hardware`, `ram_gb`, `disk_gb`, `reusable = true`, optional `remote_root`, `python`, `ssh_args`, `network_zones`, `mounted_volumes`, `billing_unit`, `rate_per_hour`, `billing_account_id`, `account_balance`. Reserves its configured GPU set together; verify non-interactive login and direct storage access.
+- **Slurm (`type = "slurm"`)**: run on a trusted Linux submit host (`sbatch`/`squeue`/`scancel`) with `partition`, `gpu_count` (`0` for CPU jobs), `sbatch_args` (existing `--gres`/`--gpus` are not duplicated), optional `bootstrap_output`, and shared slot directory visible at the same path on submit and worker hosts. Wall time is fixed (no `run extend`). Drive token refresh and opt-in `reusable = true` require `srun --overlap`.
+
+## Storage backends
+
+- **Local / Shared POSIX (`type = "local"`)**: configure `root`, optional `volume_id` (must match `mounted_volumes` on compute for cross-host NFS/shared mounts).
+- **Google Drive (`type = "gdrive"`)**: requires an authorized local `rclone` remote (`rclone listremotes`). On Windows behind a proxy, set `HTTP_PROXY` and `HTTPS_PROXY`. Nodes transfer directly via Drive REST v3 (4-thread `Range` download, 16 MiB resumable upload) using short-lived access tokens (`refresh_token` never leaves the controller). Keep a single writer per task namespace.
+- **HTTP (`type = "http"`)**: configure `base_url`, `reachable_from`, `auth_mode` (`"anonymous"`, `"scoped"` task HMAC token, `"bearer"` only if safe to share with worker, or read-only `"presigned"`), `token_env`, `api_timeout_s`, `transfer_timeout_s`.
+  - Built-in server: `python -m ml_orch_v2.storage_server --root ./objects` (binds loopback by default; set `ML_ORCH_STORAGE_TOKEN` for scoped HMAC; supports paginated `list_tree` and 16 MiB chunked resumable upload; use TLS for external endpoints).
+- Missing `Storage offers ∩ Compute capabilities ∩ Grant` returns `NO_COMPATIBLE_ACCESS`.
+
+## Default tuning parameters
+
+| Scope | Key | Default | Notes |
+|---|---|---|---|
+| `[master]` | `poll_interval_s` | `5.0` | Remote wait cadence (use `10–20s` for long Colab runs) |
+| `[master]` | `heartbeat_timeout_s` | `180.0` | Keep comfortably above `heartbeat_interval_s` |
+| `[master]` | `drive_refresh_lead_s` / `interval_s` | `600` / `2100` | Drive 1h token proactive refresh thresholds |
+| `Grant` | `max_concurrent_devices` / `max_retries_per_run` | `2` / `3` | Retry limit applies to run failures, never 0-CU capacity queuing |
+| `Grant` | `max_handoff_s` / `default_acquire_timeout_s` | `900` / `0` | Set `default_acquire_timeout_s = 1800`–`3600` for contested GPUs |
+| `TaskSpec` | `download_workers` / `input_stall_s` | `4` (1–16) / `120` | Parallel input staging and per-stream stall timeout |
+| `TaskSpec` | `retry_backoff_s` / `final_ckpt_grace_s` | `[1,2,4,8,16]` / `30` | Transfer retry schedule & non-zero exit checkpoint drain grace |
+| `TaskSpec` | `heartbeat_interval_s` / `checkpoint_keep` | `15` / `3` | Heartbeat cadence and retained checkpoint count (pinned preserved) |

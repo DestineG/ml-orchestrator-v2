@@ -1,0 +1,99 @@
+# Recipes, Workflows & Recovery Playbooks
+
+## 1. Paid Grant with hardware allowlist & capacity queuing
+
+```json
+{
+  "allowed_compute": ["colab"],
+  "allowed_hardware": {"colab": ["G4", "H100"]},
+  "readonly_roots": ["store://data/code", "store://data/datasets/tc_wp_1a"],
+  "managed_output_prefix": "store://runs/exp-001",
+  "budgets": {"CU": {"max_total": 50, "min_balance": 20}},
+  "max_concurrent_devices": 1,
+  "max_retries_per_run": 3,
+  "allow_reuse": true,
+  "allow_extension": true,
+  "max_handoff_s": 600,
+  "default_acquire_timeout_s": 3600,
+  "default_prefer": "speed"
+}
+```
+
+## 2. Task with `code_root` / `input_roots` and warm handoff
+
+```json
+{
+  "code_root": "store://data/code/my_repo",
+  "input_roots": ["store://data/datasets/tc_wp_1a"],
+  "command": ["python3", "../code/my_repo/train.py"],
+  "needs": {"preferences": ["G4", "H100"], "ram_gb": 24, "disk_gb": 100},
+  "duration_s": 7200,
+  "keep_warm_s": 600,
+  "input_cache": "auto",
+  "acquire_timeout_s": 3600,
+  "required_outputs": ["metrics.json", "model.pt"]
+}
+```
+
+- Single-file code uses `"code": "store://data/code/train.py"` (`../code/train.py`). `code` and `code_root` are mutually exclusive.
+- `input_roots` stages `store://data/datasets/tc_wp_1a/<relpath>` at `$ML_INPUT_DIR/tc_wp_1a/<relpath>`.
+- Reuse an existing warm device manually: `run submit GRANT @task.json --reuse-device D` (or `--reuse-policy prefer|require`). Cancel warm hold with `lease handoff D --cancel`.
+
+## 3. Multi-node warm-reuse Workflow (`flow.json`)
+
+```json
+{
+  "train": {
+    "code": "store://data/code/train.py",
+    "input_roots": ["store://data/datasets/tc_wp_1a"],
+    "command": ["python3", "../code/train.py"],
+    "needs": {"preferences": ["G4", "H100"], "ram_gb": 24, "disk_gb": 100},
+    "duration_s": 10800,
+    "keep_warm_s": 600,
+    "input_cache": "auto",
+    "required_outputs": ["model.pt"]
+  },
+  "eval": {
+    "deps": ["train"],
+    "code": "store://data/code/eval.py",
+    "input_roots": ["store://data/datasets/tc_wp_1a"],
+    "inputs": ["@train/model.pt"],
+    "command": ["python3", "../code/eval.py"],
+    "needs": {"preferences": ["G4", "H100"], "ram_gb": 24, "disk_gb": 100},
+    "duration_s": 1800,
+    "keep_warm_s": 0,
+    "reuse_policy": "prefer",
+    "input_cache": "auto",
+    "required_outputs": ["eval.json"]
+  }
+}
+```
+
+```sh
+ml-orch-v2 --root PATH --json wf plan GRANT @flow.json
+ml-orch-v2 --root PATH --json wf create exp1 GRANT @flow.json
+ml-orch-v2 --root PATH --json wf watch exp1 --interval 20
+```
+
+- Patch a pending/failed node: `wf patch exp1 eval @changes.json [--resume | --retry | --skip]`.
+- Re-supply `input_roots` or `code_root` in `@changes.json` to refresh a tree snapshot; otherwise sealed refs are preserved.
+
+## 4. Checkpoint resume & artifact fetch
+
+```sh
+# Resume from latest (or specific) checkpoint with updated code/command and idempotency key:
+ml-orch-v2 --root PATH --json run resume RUN --code store://data/code/train_v2.py --key resume-1 --reuse-policy prefer
+
+# Stream and SHA-256 verify any artifact size:
+ml-orch-v2 --root PATH --json run fetch RUN ref:... ./exports/model.pt
+```
+
+## 5. Diagnostics & outage recovery order
+
+1. **After a controller outage**: run `ml-orch-v2 --root PATH --json reconcile` with the same `targets.toml` (never triggers new paid allocations). Add `--dispatch-due` only when authorized to advance queued runs.
+2. **Diagnose a slow or failed run** (100% local, zero cloud calls):
+   - `ml-orch-v2 --root PATH --json diagnose RUN --min-level WARN --limit 30` → check `phases_ms`, `transfer.goodput_mib_s`, `transfer.cache_hits`, `retries`, and `diagnostic_gap`.
+   - `ml-orch-v2 --root PATH --json run logs RUN --tail-bytes 8192` → check training stdout/stderr tail.
+   - `ml-orch-v2 --root PATH --json events --run RUN --limit 50` → check lease/billing/release timeline.
+3. **Storage layout markers**: task objects are named `ckpt-SEQ` and `out-NAME`; `latest.json` and `terminal.json` are the atomic commit markers.
+4. **Guaranteed cleanup**: `run stop RUN` or `lease release D`, then repeat `reconcile` until `device_released: true` and `lease list` is empty.
