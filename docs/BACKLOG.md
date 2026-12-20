@@ -30,5 +30,10 @@
 - **现场现象**：第 3 轮抢 `G4` 返回干净 503 后，紧随其后的 `colab sessions` 核验遭遇一次 4.3 秒的瞬时网络/代理抖动（`rc=1`），`ensure()` 直接抛出 `IO` → 进入 `PendingVerify` → 420 秒后 `CREATE_EXPIRED`（0 CU），白白消耗了 1 次 `max_retries_per_run` 额度并导致整条工作流撞 `retry limit` 停机。
 - **目标修复**：503 拒配后调用 `self.sessions()` 做残留核验时，增加有界短重试（如 2–3 次、间隔 2s），过滤瞬时网络/代理抖动，避免将干净 503 误升级为 `PendingVerify / CREATE_EXPIRED`。
 
-### 6. 实盘已现场修复记录（2026-12-20）
+### 6. `run extend` 支持在线延长 `waiting_capacity` 任务的等待窗口
+- **现场现象**：排队抢卡期间用户要求扩大剩余等待窗口时，`run extend` 目前仅支持已绑定活跃设备的 `stop_by`，对 `waiting_capacity` 排队 Run 报 `StaleLease`，被迫先 `run stop` 等在途建机收尾后再 `wf patch --retry`。
+- **目标修复**：`run extend RUN --acquire-timeout +S`（或扩展 `acquire_by`）允许在排队态直接原子延长等待窗口，不中断在途抢卡。
+
+### 7. 实盘已现场修复记录（2026-12-20）
 - **`bd4c31f`**：修复 `compute_colab.py:255` 使用整段 `re.fullmatch` 导致真实多行 `[colab]` 503 拒配输出被误判为 `PendingVerify → CREATE_EXPIRED` 的问题（保留对混合输出与 `"503 ms"` 的严格拦截）。
+- **`56e0737`**：为 `compute_colab.py` 503 拒配后的 `self.sessions()` 残留核验增加 3 次短重试（2s 间隔），避免瞬时网络/代理抖动将干净 503 误升级为 `CREATE_EXPIRED`。
