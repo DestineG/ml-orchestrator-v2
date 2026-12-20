@@ -3,12 +3,15 @@
 import hashlib
 import json
 import math
+import os
 import secrets
 import sqlite3
+import subprocess
 import time
 from dataclasses import asdict, replace
 from pathlib import Path
-from urllib.parse import unquote
+from tempfile import NamedTemporaryFile
+from urllib.parse import unquote, urlsplit
 
 from .adapters.compute_colab import ColabAdapter
 from .adapters.registry import StorageRegistry, settings, storages, targets
@@ -493,8 +496,23 @@ class LocalMaster:
                         raise OrchError("expired input")
             try:
                 access = self.access(
-                    grant, files, tid, stop, self.compute[offer.provider_id].capabilities
+                    grant,
+                    files,
+                    tid,
+                    stop + min(spec.receipt_grace_s, MAX_RECEIPT_GRACE_S),
+                    self.compute[offer.provider_id].capabilities,
                 )
+                expiries = {
+                    p["storage_id"]: p["token_expires_at"]
+                    for p in access["stores"]
+                    if p.get("token_expires_at")
+                }
+                if expiries:
+                    with self.db.transaction() as c:
+                        c.execute(
+                            "UPDATE task_leases SET token_expiries_json=? WHERE task_lease_id=?",
+                            (json.dumps(expiries), tid),
+                        )
             except Exception:
                 self.release(did, "BIND_FAILED", gen)
                 raise
@@ -622,7 +640,10 @@ class LocalMaster:
                 (seconds, extra, d["device_lease_id"]),
             )
 
-        provider.send_control(d["device_lease_id"], d["generation"], {"stop_by": d["stop_by"] + seconds})
+            c.execute(
+                "UPDATE task_leases SET deadline_changed=1 WHERE task_lease_id=?", (t["task_lease_id"],)
+            )
+        self._control(d["device_lease_id"], d["generation"])
 
     def set_handoff(self, did: str, window_s: float | None) -> float | None:
         if window_s is not None and not 0 < window_s <= 900:
@@ -700,9 +721,7 @@ class LocalMaster:
                     (t["device_lease_id"], t["generation"]),
                 )
         if graceful:
-            self.compute[d["provider_id"]].send_control(
-                t["device_lease_id"], t["generation"], {"stop": True}
-            )
+            self._control(t["device_lease_id"], t["generation"])
             return False
         return self.release(t["device_lease_id"], "STOP", t["generation"])
 
@@ -841,31 +860,95 @@ class LocalMaster:
             )
         self.release(did, reason or "COMPLETE", gen)
 
-    def refresh(self, d: Json, now: float) -> None:
-        t = self.db.one(
-            "SELECT * FROM task_leases WHERE device_lease_id=? AND generation=?",
-            d["device_lease_id"],
-            d["generation"],
+    def _control(self, did: str, gen: int) -> None:
+        rows = self.db.rows(
+            """SELECT t.task_lease_id,t.stop_requested,d.provider_id,d.stop_by
+            FROM task_leases t JOIN device_leases d USING(device_lease_id,generation)
+            WHERE device_lease_id=? AND generation=? AND NOT d.release_requested
+            AND t.phase!='ended' AND (t.stop_requested OR t.deadline_changed)""",
+            did,
+            gen,
         )
-        if t["phase"] != "running" or now - (t["refreshed_at"] or t["created_at"]) < 2100:
+        if not rows:
+            return
+        row = rows[0]
+        payload = {
+            "fence": f"{did}:{gen}:{row['task_lease_id']}",
+            "stop": bool(row["stop_requested"]),
+            "stop_by": row["stop_by"],
+        }
+        try:
+            self.compute[row["provider_id"]].send_control(did, gen, payload)
+        except (OSError, subprocess.SubprocessError) as exc:
+            self.db.event("control_pending", row, error=type(exc).__name__)
+
+    def refresh(self, d: Json, now: float) -> None:
+        did, gen = d["device_lease_id"], d["generation"]
+        t = self.db.one("SELECT * FROM task_leases WHERE device_lease_id=? AND generation=?", did, gen)
+        if t["phase"] != "running":
+            return
+        expiries = json.loads(t["token_expiries_json"] or "{}")
+        periodic = now - (t["refreshed_at"] or t["created_at"]) >= 2100
+        if (
+            not periodic
+            and not t["deadline_changed"]
+            and all(now < expiry - 600 for expiry in expiries.values())
+        ):
             return
         grant = self.db.one(GRANT, d["grant_id"])
-        locations = [
-            grant["managed_output_prefix"],
-            *(i["uri"] for i in self.files(grant, TaskSpec.parse(json.loads(t["spec_json"])))),
-        ]
-        services = [self.storage.locate(u)[0] for u in locations]
-        for service in {s.storage_id: s for s in services}.values():
-            if refresh := getattr(service, "refresh_token", None):
-                self.compute[d["provider_id"]].send_control(
-                    d["device_lease_id"],
-                    d["generation"],
-                    {"storage_id": service.storage_id, "access_token": refresh()},
+        spec = TaskSpec.parse(json.loads(t["spec_json"]))
+        files = self.files(grant, spec)
+        target, base = self.storage.locate(grant["managed_output_prefix"])
+        locations = [self.storage.locate(item["uri"]) for item in files]
+        groups = {s.storage_id: (s, uri) for s, uri in [*locations, (target, base)]}
+        tid = t["task_lease_id"]
+        until = d["stop_by"] + min(spec.receipt_grace_s, MAX_RECEIPT_GRACE_S)
+        renewed = False
+        for key, (service, uri) in groups.items():
+            old = expiries.get(key, 0)
+            refresh = getattr(service, "refresh_token", None)
+            if service.driver == "gdrive":
+                if now < old - 600:
+                    continue
+                if not refresh:
+                    continue
+                token = refresh(urlsplit(uri).netloc)
+                expiry = getattr(service, "token_expires_at", 0.0)
+                if expiry <= max(old, now):
+                    continue
+            elif service.driver == "http" and old and until > old:
+                reads = [
+                    i | {"uri": u}
+                    for i, (s, u) in zip(files, locations, strict=True)
+                    if s.storage_id == key
+                ]
+                namespace = join_uri(base, tid) if service == target else None
+                plan = service.bind(
+                    tid, reads, namespace, until, self.compute[d["provider_id"]].capabilities
                 )
-        with self.db.transaction() as c:
-            c.execute(
-                "UPDATE task_leases SET refreshed_at=? WHERE task_lease_id=?", (now, t["task_lease_id"])
+                token, expiry = plan["access_token"], until
+            elif refresh and periodic:
+                token, expiry = refresh(), 0
+            else:
+                continue
+            self.compute[d["provider_id"]].send_control(
+                did, gen, {"storage_id": key, "access_token": token}
             )
+            renewed = True
+            if expiry:
+                expiries[key] = expiry
+        if renewed:
+            with self.db.transaction() as c:
+                # A slower concurrent refresh must never move the stored expiry backwards.
+                prior = c.execute(
+                    "SELECT token_expiries_json FROM task_leases WHERE task_lease_id=?", (tid,)
+                ).fetchone()
+                for key, previous in json.loads(prior[0] or "{}").items():
+                    expiries[key] = max(previous, expiries.get(key, 0))
+                c.execute(
+                    "UPDATE task_leases SET refreshed_at=?,token_expiries_json=? WHERE task_lease_id=?",
+                    (now, json.dumps(expiries), tid),
+                )
 
     def reconcile(self, now: float | None = None) -> None:
         now = time.time() if now is None else now
@@ -884,12 +967,29 @@ class LocalMaster:
                 inventories[provider_id] = {row.device_lease_id: row for row in rows}
             return inventories[provider_id]
 
-        for d in sorted(self.leases(), key=lambda row: (not row["release_requested"], row["stop_by"])):
+        def paid_deadline(row: Json) -> bool:
+            return bool(
+                now >= row["stop_by"] and (row["billing_unit"] != "NONE" or row["rate_per_hour"] > 0)
+            )
+
+        for d in sorted(
+            self.leases(),
+            key=lambda row: (not row["release_requested"], not paid_deadline(row), row["stop_by"]),
+        ):
             did, gen = d["device_lease_id"], d["generation"]
             try:
                 if d["release_requested"]:
                     self.release(did, d["release_reason"] or "RELEASE", gen)
                     continue
+                if paid_deadline(d):
+                    self.release(did, "DEADLINE", gen)
+                    continue
+                if now < d["stop_by"]:
+                    self._control(did, gen)
+                    try:
+                        self.refresh(d, now)
+                    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                        self.db.event("refresh_error", d, error=type(exc).__name__)
                 try:
                     terminal = sync(self.db, self.storage, d)
                 except (OSError, ValueError, KeyError, TypeError, OrchError, sqlite3.Error) as exc:
@@ -940,11 +1040,6 @@ class LocalMaster:
                     ):
                         self.release(did, "DEADLINE", gen)
                         continue
-                if now < d["stop_by"] and now - d["created_at"] >= 2100:
-                    try:
-                        self.refresh(d, now)
-                    except (OSError, ValueError) as exc:
-                        self.db.event("refresh_error", d, error=type(exc).__name__)
                 try:
                     # Consume this device so an old snapshot cannot trigger a second release.
                     item = inventory(d["provider_id"]).pop(did, None)
@@ -1012,6 +1107,9 @@ class LocalMaster:
                     self.finish(d, "finished" if sync(self.db, self.storage, d) else item.state, now)
             except Exception as exc:  # noqa: BLE001 - isolate each provider failure
                 self.db.event("reconcile_error", d, error=redact(str(exc)))
+            finally:
+                # No cached observation predating this decision is evidence of a late create.
+                inventories.get(d["provider_id"], {}).pop(did, None)
 
         # A create can become visible after an earlier absence proof. Only act on
         # leases owned by this database with an irreversible release decision.
@@ -1070,7 +1168,7 @@ class LocalMaster:
         data["log_gap"] = bool(t["log_gap"])
         return data
 
-    def fetch(self, run: str, ref: str) -> bytes:
+    def _artifact(self, run: str, ref: str) -> tuple[StorageService, str, str]:
         t = self.db.one(TASK, run)
         a = self.db.one(
             "SELECT * FROM artifacts WHERE artifact_ref=? AND producer_task_lease_id=?",
@@ -1080,7 +1178,28 @@ class LocalMaster:
         service, uri = self.storage.locate(a["uri"])
         if service.storage_id != a["storage_id"]:
             raise ReadOnlyViolationError(uri)
+        return service, uri, a["sha256"]
+
+    def fetch_to(self, run: str, ref: str, dest: Path, *, exclusive: bool = False) -> int:
+        service, uri, expected = self._artifact(run, ref)
+        # Verify in the destination filesystem before publishing. link() is no-clobber.
+        with NamedTemporaryFile(dir=dest.parent, delete=False) as tmp:
+            partial = Path(tmp.name)
+        try:
+            if service.download_to(uri, partial) != expected:
+                raise OrchError("digest mismatch")
+            size = partial.stat().st_size
+            if exclusive:
+                os.link(partial, dest)
+            else:
+                partial.replace(dest)
+            return size
+        finally:
+            partial.unlink(missing_ok=True)
+
+    def fetch(self, run: str, ref: str) -> bytes:
+        service, uri, expected = self._artifact(run, ref)
         data = service.read_small(uri)
-        if hashlib.sha256(data).hexdigest() != a["sha256"]:
+        if hashlib.sha256(data).hexdigest() != expected:
             raise OrchError("digest mismatch")
         return data

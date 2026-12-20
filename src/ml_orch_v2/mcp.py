@@ -120,9 +120,7 @@ def call(master: LocalMaster, name: str, arguments: Json) -> Json:
                 or (os.path.isreserved(path) if hasattr(os.path, "isreserved") else path.is_reserved())
             ):
                 raise ReadOnlyViolationError("choose a new filename in exports")
-            data = master.fetch(values["run"], values["ref"])
-            with path.open("xb") as output:
-                result = envelope(output.write(data))
+            result = envelope(master.fetch_to(values["run"], values["ref"], path, exclusive=True))
         else:
             args = argparse.Namespace(cmd=cmd, id=values.get(primary), **values)
             result = envelope(execute(master, args))

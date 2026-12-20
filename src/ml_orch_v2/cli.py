@@ -87,7 +87,7 @@ def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
             m.extend(key, args.seconds)
             return m.status(key)
         case "fetch":
-            return args.destination.write_bytes(m.fetch(key, args.ref))
+            return m.fetch_to(key, args.ref, args.destination)
         case "release":
             return {"device_released": m.release(key)}
         case "list":

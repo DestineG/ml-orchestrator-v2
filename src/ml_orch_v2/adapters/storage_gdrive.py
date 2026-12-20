@@ -7,11 +7,14 @@ import time
 from collections.abc import Iterable
 from datetime import datetime
 from io import BytesIO
+from pathlib import Path
+from tempfile import gettempdir
 from urllib.parse import unquote, urlencode, urlsplit
 
-from ..agent.node_agent import DRIVE, drive_put, request
-from ..protocols import SMALL, Service, canonical, join_uri, small
+from ..agent.node_agent import DRIVE, drive_find, drive_put, drive_url, request
+from ..protocols import SMALL, Service, canonical, join_uri, small, stream_to
 from ..types import ComputeCapabilities, Json, ObjectMeta, ReadOnlyViolationError
+from .remote import slot_lock
 
 
 class RcloneTransport:
@@ -34,7 +37,11 @@ class RcloneTransport:
     def call(self, *args: str) -> bytes:
         try:
             p = subprocess.run(
-                [*self.command, *args], check=False, capture_output=True, timeout=self.metadata_timeout_s
+                [*self.command, *args],
+                check=False,
+                capture_output=True,
+                timeout=self.metadata_timeout_s,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except subprocess.TimeoutExpired:
             raise TimeoutError("Drive metadata timed out") from None
@@ -44,7 +51,7 @@ class RcloneTransport:
             raise OSError("Drive metadata request failed")
         return p.stdout
 
-    def token(self, remote: str) -> str:
+    def token(self, remote: str, min_ttl_s: float = 1800) -> tuple[str, float]:
         for attempt in range(2):
             entry = json.loads(self.call("config", "dump"))[remote]
             if entry.get("root_folder_id") or entry.get("team_drive"):
@@ -52,8 +59,30 @@ class RcloneTransport:
             raw = entry["token"]
             token = json.loads(raw) if isinstance(raw, str) else raw
             expiry = datetime.fromisoformat(token["expiry"]).timestamp()
-            if expiry > time.time() + 300 or (attempt and expiry > time.time() + 60):
-                return str(token["access_token"])
+            now = time.time()
+            if expiry - now >= min_ttl_s or (attempt and expiry > now):
+                return str(token["access_token"]), expiry
+            if attempt:
+                break
+            if entry.get("client_id") and entry.get("client_secret") and token.get("refresh_token"):
+                form = urlencode(
+                    {
+                        "client_id": entry["client_id"],
+                        "client_secret": entry["client_secret"],
+                        "refresh_token": token["refresh_token"],
+                        "grant_type": "refresh_token",
+                    }
+                ).encode()
+                with request(
+                    "POST",
+                    "https://oauth2.googleapis.com/token",
+                    "",
+                    15,
+                    form,
+                    {"Content-Type": "application/x-www-form-urlencoded"},
+                ) as response:
+                    fresh = json.load(response)
+                return str(fresh["access_token"]), now + int(fresh["expires_in"])
             self.call("about", remote + ":", "--json")
         raise OSError("Drive authorization expired")
 
@@ -87,7 +116,7 @@ class GDriveAdapter(Service):
         self.remote = urlsplit(self.root).netloc
         self.api = api_base.rstrip("/")
         self._token = ""
-        self._until = 0.0
+        self.token_expires_at = 0.0
 
     def path(self, uri: str, write: bool = False) -> str:
         path = self.transport.path(self.check(uri, write))
@@ -97,13 +126,18 @@ class GDriveAdapter(Service):
         self.remote = remote
         return path
 
-    def refresh_token(self) -> str:
-        self._token = self.transport.token(self.remote)
-        self._until = time.time() + 180
+    def refresh_token(self, remote: str = "") -> str:
+        remote = remote or self.remote
+        if not remote or (self.remote and remote != self.remote):
+            raise ValueError("missing or inconsistent Drive remote")
+        self.remote = remote
+        token, expiry = self.transport.token(remote)
+        if expiry >= self.token_expires_at:
+            self._token, self.token_expires_at = token, expiry
         return self._token
 
     def token(self) -> str:
-        return self._token if time.time() < self._until else self.refresh_token()
+        return self._token if self.token_expires_at > time.time() + 60 else self.refresh_token()
 
     def stat(self, uri: str) -> ObjectMeta:
         row = json.loads(self.transport.call("lsjson", "--stat", "--hash", self.path(uri)))
@@ -122,20 +156,18 @@ class GDriveAdapter(Service):
     def folder(self, ns: str) -> str:
         path = self.path(ns, True).partition(":")[2]
         token = self.token()
-        parent = self.transport.root_id
-        url = self.api + "/drive/v3/files"
-        mime = "application/vnd.google-apps.folder"
-        for name in filter(None, path.split("/")):
-            escaped = name.replace("\\", "\\\\").replace("'", "\\'")
-            q = f"'{parent}' in parents and name='{escaped}' and trashed=false and mimeType='{mime}'"
-            with request("GET", url + "?" + urlencode({"q": q, "fields": "files(id)"}), token, 15) as r:
-                rows = json.load(r)["files"]
-            if len(rows) > 1:
-                raise ValueError("ambiguous Drive folder")
-            if rows:
-                parent = rows[0]["id"]
-            else:
-                data = json.dumps({"name": name, "parents": [parent], "mimeType": mime}).encode()
+        # All paths on this remote may share an as-yet uncreated ancestor.
+        with slot_lock(Path(gettempdir()) / "ml-orch-v2-drive" / self.remote):
+            parent = self.transport.root_id
+            for name in filter(None, path.split("/")):
+                existing = drive_find(self.api, token, parent, name, 15, folder=True)
+                if existing:
+                    parent = existing
+                    continue
+                data = json.dumps(
+                    {"name": name, "parents": [parent], "mimeType": "application/vnd.google-apps.folder"}
+                ).encode()
+                url = drive_url(self.api, "/drive/v3/files")
                 with request("POST", url, token, 15, data, {"Content-Type": "application/json"}) as r:
                     parent = json.load(r)["id"]
         return parent
@@ -154,34 +186,44 @@ class GDriveAdapter(Service):
             if not item.get("file_id"):
                 item["file_id"] = self.stat(item["uri"]).file_id
         folder = self.folder(write_namespace) if write_namespace else None
-        return plan | {"access_token": self.token(), "api_base": self.api, "write_folder_id": folder}
+        if self.token_expires_at < time.time() + 1800:
+            self.refresh_token()
+        return plan | {
+            "access_token": self.token(),
+            "token_expires_at": self.token_expires_at,
+            "api_base": self.api,
+            "write_folder_id": folder,
+        }
+
+    def download_to(self, uri: str, dest: Path) -> str:
+        meta = self.stat(uri)
+        with request(
+            "GET", drive_url(self.api, "/drive/v3/files/" + meta.file_id, alt="media"), self.token(), 120
+        ) as response:
+            return stream_to(response, dest)
 
     def read_small(self, uri: str) -> bytes:
         m = self.stat(uri)
         if m.size_bytes >= SMALL:
             raise ValueError("oversized control object")
         with request(
-            "GET", self.api + "/drive/v3/files/" + m.file_id + "?alt=media", self.token(), 15
+            "GET", drive_url(self.api, "/drive/v3/files/" + m.file_id, alt="media"), self.token(), 15
         ) as response:
             return small(response.read(SMALL))
 
     def put_small(self, uri: str, data: bytes) -> None:
         self.path(uri, True)
         parent, _, name = uri.rpartition("/")
-        ids = {}
-        try:
-            ids[unquote(name)] = self.stat(uri).file_id
-        except FileNotFoundError:
-            pass
         plan = {
             "api_base": self.api,
             "write_folder_id": self.folder(parent),
             "access_token": self.token(),
-            "ids": ids,
         }
         drive_put(plan, unquote(name), BytesIO(small(data)), len(data), 15)
 
     def delete(self, uri: str) -> None:
         self.path(uri, True)
-        with request("DELETE", self.api + "/drive/v3/files/" + self.stat(uri).file_id, self.token(), 15):
+        with request(
+            "DELETE", drive_url(self.api, "/drive/v3/files/" + self.stat(uri).file_id), self.token(), 15
+        ):
             pass

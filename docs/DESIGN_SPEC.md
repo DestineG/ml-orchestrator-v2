@@ -18,9 +18,11 @@
 每个任务只写 `<managed_output_prefix>/<task_lease_id>/`。读取项按存储实例分组，只有输出实例可获得写命名空间。每组包含 driver、storage_id、reads、namespace、expires_at。Drive 读取使用 file_id，写入使用 write_folder_id，节点只接收短效 access_token。HTTP 用 HEAD 获取长度及摘要或 ETag，下载时按需发 Range 和 If-Match。预签名表按方法及对象地址索引。自建服务提供 `GET ?list=1` 枚举，JSON 数组的条目含相对路径 path 和字节数 size。
 
 - `ckpt-<seq>` 和 `out-<name>` 保存原始字节。校验和与对象大小写入相应的提交记录。每个目录只有一个代理写入，断点按序号单调发布。控制面只认已提交对象，独立计算路径并复核围栏。
-- `status.json` 含 fence、phase、ts、memory、oom_kill_baseline、latest_ckpt、tail。首次启动后补发一次快照，再按 heartbeat_interval_s 周期写入。`terminal.json` 还含 exit_code、log_gap、outputs。控制面不把状态轮询时间当成心跳时间。
-- `control.json` 在代次目录内原子替换，携带 stop 或 stop_by。短效凭据刷新走同一 send_control 接口，避免把令牌写入 JSON 文件。Linux 用 Unix 域套接字，Windows 用命名管道。在线 reconcile 约每 35 分钟触发一次刷新。
+- `status.json` 含 fence、phase、ts、memory、oom_kill_baseline、latest_ckpt、tail。首次启动后补发一次快照，再按 heartbeat_interval_s 周期写入。`terminal.json` 还含 exit_code、log_gap、outputs。仅当 remote_ts 推进时，控制面才用本机时间更新心跳。
+- `control.json` 在代次目录内原子替换，携带 fence、stop 和 stop_by 的完整期望值。发生延长或协作停止时，对账会重复投递。短效凭据刷新走同一 send_control 接口，避免把令牌写入 JSON 文件。Linux 用 Unix 域套接字，Windows 用命名管道。Drive 按存储实例记录实际过期时间，reconcile 从到期前 10 分钟开始续签。有效期未延长时下一轮重试。OAuth 刷新材料仅在控制端使用。
 - SSH 与 Colab 的启动载荷经短连接 stdin 和匿名管道传递。Slurm 要求可信 Linux 提交机和共享槽位目录。sbatch 通过匿名内存描述符接收导出字段，作业启动器取出并移除 ORCH_INIT，再经 stdin 启动代理。脚本和训练环境均不含令牌。调度器可以看到初始作业环境，部署时须检查其持久化与访问策略。
+
+- 配置主密钥的 HTTP 服务使用 HMAC 校验任务的读取清单、写命名空间和有效期。CLI 与 MCP 通过 download_to 分块下载并校验 SHA-256，校验成功后才发布目标文件。小对象接口仍限制在 1 MiB 以内。
 
 ### 预算准入计算法则（`master.py`，按计价单位独立核对）
 对某 `(grant_id, billing_unit)` 在时刻 `now`：

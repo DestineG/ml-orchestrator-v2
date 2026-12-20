@@ -112,12 +112,13 @@ def sync(db: Database, stores: StorageRegistry, d: Json) -> bool:
             ts = float(doc["ts"])
             if not math.isfinite(ts):
                 raise ValueError("invalid heartbeat")
-            if terminal or ts > (live["last_heartbeat_at"] or 0):
+            if terminal or live["remote_ts"] is None or ts > live["remote_ts"]:
                 c.execute(
-                    """UPDATE task_leases SET last_heartbeat_at=?,telemetry_json=?,
+                    """UPDATE task_leases SET last_heartbeat_at=?,remote_ts=?,telemetry_json=?,
                   oom_kill_baseline=coalesce(oom_kill_baseline,?), status_json=? WHERE task_lease_id=?""",
                     (
-                        min(ts, now),
+                        now,
+                        ts,
                         json.dumps(doc.get("memory", {})),
                         doc.get("oom_kill_baseline", doc.get("memory", {}).get("oom_kill")),
                         json.dumps({"tail": redact(doc.get("tail", ""))}),

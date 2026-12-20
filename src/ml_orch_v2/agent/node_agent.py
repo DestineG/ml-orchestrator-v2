@@ -19,7 +19,7 @@ from pathlib import Path
 from subprocess import DEVNULL, PIPE, STDOUT, Popen
 from tempfile import mkstemp
 from typing import Any, BinaryIO, TypedDict
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, urlencode, urljoin, urlsplit
 
 type Json = dict[str, Any]
 Streams = TypedDict("Streams", {"stdin": int, "stdout": int, "stderr": int})
@@ -247,16 +247,56 @@ def atomic_copy(path: Path, src: BinaryIO, size: int | None = None) -> None:
         Path(temp).unlink(missing_ok=True)
 
 
+def drive_url(api: str, path: str, **params: str) -> str:
+    return api + path + "?" + urlencode({"supportsAllDrives": "true", **params})
+
+
+def drive_find(
+    api: str, token: str, parent: str, name: str, timeout: float, *, folder: bool = False
+) -> str:
+    escaped = name.replace("\\", "\\\\").replace("'", "\\'")
+    op = "=" if folder else "!="
+    q = f"'{parent}' in parents and name='{escaped}' and trashed=false and mimeType{op}'application/vnd.google-apps.folder'"
+    url = drive_url(api, "/drive/v3/files", q=q, fields="files(id)", includeItemsFromAllDrives="true")
+    with request("GET", url, token, timeout) as response:
+        rows = json.load(response)["files"]
+    if len(rows) > 1:
+        raise ValueError("ambiguous Drive name")
+    return str(rows[0]["id"]) if rows else ""
+
+
 def drive_put(plan: Json, name: str, src: BinaryIO, size: int, timeout: float) -> str:
     ids = plan.setdefault("ids", {})
-    file = ids.get(name)
-    base = plan.get("api_base", DRIVE) + "/upload/drive/v3/files"
-    url = base + ("/" + file if file else "") + "?uploadType=resumable"
+    api = plan.get("api_base", DRIVE)
+    for attempt in range(4):
+        token = plan["access_token"]
+        try:
+            file = ids.get(name) or drive_find(api, token, plan["write_folder_id"], name, timeout)
+            ids[name] = drive_session(plan, name, src, size, timeout, file, token)
+            return str(ids[name])
+        except FileNotFoundError:
+            ids.pop(name, None)
+        except OSError as exc:
+            if exc.errno != 401:
+                raise
+            deadline = time.monotonic() + timeout
+            while plan["access_token"] == token and time.monotonic() < deadline:
+                time.sleep(0.1)
+            if plan["access_token"] == token:
+                raise
+    raise OSError("Drive session could not be renewed")
+
+
+def drive_session(
+    plan: Json, name: str, src: BinaryIO, size: int, timeout: float, file: str, token: str
+) -> str:
+    path = "/upload/drive/v3/files" + ("/" + file if file else "")
+    url = drive_url(plan.get("api_base", DRIVE), path, uploadType="resumable")
     meta = {} if file else {"name": name, "parents": [plan["write_folder_id"]]}
     headers = {"Content-Type": "application/json", "X-Upload-Content-Length": str(size)}
     method = "PATCH" if file else "POST"
     body = json.dumps(meta).encode()
-    with request(method, url, plan["access_token"], timeout, body, headers) as r:
+    with request(method, url, token, timeout, body, headers) as r:
         session = urljoin(url, r.getheader("Location") or "")
         if urlsplit(session)[:2] != urlsplit(url)[:2] or session == url:
             raise ValueError("invalid upload session")
@@ -269,16 +309,17 @@ def drive_put(plan: Json, name: str, src: BinaryIO, size: int, timeout: float) -
         span = f"{offset}-{offset + len(block) - 1}" if block else "*"
         try:
             headers = {"Content-Range": f"bytes {span}/{size}"}
-            with request("PUT", session, plan["access_token"], timeout, block, headers) as r:
+            with request("PUT", session, token, timeout, block, headers) as r:
                 if r.status != 308:
-                    ids[name] = json.load(r)["id"]
-                    return str(ids[name])
+                    return str(json.load(r)["id"])
                 ack = r.getheader("Range")
                 end = int(ack.rsplit("-", 1)[1]) + 1 if ack else 0
                 if end > offset:
                     offset, last = end, time.monotonic()
                 probe = False
-        except ERRORS:
+        except ERRORS as exc:
+            if isinstance(exc, FileNotFoundError) or getattr(exc, "errno", None) == 401:
+                raise
             probe = True
         if time.monotonic() - last >= timeout:
             raise TimeoutError("Drive upload stalled")
@@ -293,7 +334,7 @@ def endpoint(plan: Json, uri: str, method: str) -> tuple[str, str]:
 
 
 def download(plan: Json, item: Json, path: Path, timeout: float) -> None:
-    for delay in (0.2, 1, 0):
+    for delay in (0.25, 0.5, 1, 2, 0):
         try:
             if plan["driver"] == "posix":
                 with Path(item["uri"]).open("rb") as src:
@@ -302,8 +343,13 @@ def download(plan: Json, item: Json, path: Path, timeout: float) -> None:
                 url, token = endpoint(plan, item["uri"], "GET")
                 if plan["driver"] == "gdrive":
                     base = plan.get("api_base", DRIVE)
-                    url = f"{base}/drive/v3/files/{quote(item['file_id'], safe='')}?alt=media"
+                    url = drive_url(
+                        base, "/drive/v3/files/" + quote(item["file_id"], safe=""), alt="media"
+                    )
                 n = path.stat().st_size if path.exists() else 0
+                if n > item["size_bytes"]:
+                    path.unlink()
+                    n = 0
                 headers = {"Range": f"bytes={n}-"} if n else {}
                 if item.get("etag"):
                     headers["If-Match"] = item["etag"]
@@ -328,7 +374,9 @@ def download(plan: Json, item: Json, path: Path, timeout: float) -> None:
                     raise ValueError("input digest mismatch")
             path.chmod(0o444)
             return
-        except ERRORS:
+        except ERRORS as exc:
+            if getattr(exc, "errno", None) == 416:
+                path.unlink(missing_ok=True)
             if not delay:
                 raise
             time.sleep(delay)
@@ -368,6 +416,8 @@ class Agent:
         self.grace = min(120, self.spec.get("receipt_grace_s", 15))
         self.timeout = self.spec.get("stall_timeout_s", 120)
         self.stop = threading.Event()
+        self.done = threading.Event()
+        self.release = slot.parent / "release"
         self.kill: Callable[[], None] | None = None
         self.tail = b""
         self.latest: Json = {}
@@ -380,17 +430,22 @@ class Agent:
             if not address:
                 (self.slot / "endpoint").write_text(listener.address)
             while True:
-                with listener.accept() as conn:
-                    msg = json.loads(conn.recv_bytes())
-                    for plan in self.stores:
-                        if msg["storage_id"] == plan["storage_id"]:
-                            plan["access_token"] = msg["access_token"]
+                try:
+                    with listener.accept() as conn:
+                        msg = json.loads(conn.recv_bytes())
+                        token = msg["access_token"]
+                        if isinstance(token, str) and token:
+                            for plan in self.stores:
+                                if msg["storage_id"] == plan["storage_id"]:
+                                    plan["access_token"] = token
+                except (OSError, EOFError, ValueError, KeyError, TypeError):
+                    continue
 
     def guard(self) -> None:
         early = self.spec.get("graceful_stop_s")
         window = early if early is not None else min(60, max(1, (self.stop_by - time.time()) * 0.1))
         sentinel = Path(self.env["ML_STOP_FILE"])
-        release = self.slot.parent / "release"
+        release = self.release
         channel = self.slot / "control.json"
         while True:
             with suppress(OSError, ValueError):
@@ -407,10 +462,13 @@ class Agent:
             if end:
                 break
         self.stop.set()
-        if not release.exists():
-            time.sleep(min(window, max(0, self.stop_by - time.time())))
+        kill_at = min(self.stop_by, time.time() + window)
+        while not release.exists() and time.time() < kill_at:
+            time.sleep(0.05)
         if self.kill:
             self.kill()
+        while not release.exists() and time.time() < self.stop_by:
+            time.sleep(0.05)
         time.sleep(self.grace)
         (self.slot / "lost").touch()
         os._exit(1)
@@ -418,7 +476,7 @@ class Agent:
     def publish(self, name: str, **fields: Any) -> None:
         doc = dict(
             fence=self.fence,
-            phase=self.phase,
+            phase="ended" if name == "terminal" else self.phase,
             ts=time.time(),
             memory=telemetry(),
             oom_kill_baseline=self.baseline,
@@ -439,10 +497,10 @@ class Agent:
     def monitor(self) -> None:
         interval = self.spec.get("heartbeat_interval_s", 15)
         delay = min(0.5, interval)
-        while not self.stop.is_set():
+        while not self.done.is_set() and not self.release.exists():
             with suppress(*ERRORS):
                 self.publish("status")
-            self.stop.wait(delay)
+            self.done.wait(delay)
             delay = interval
 
     def checkpoint(self, seq: int, file: Path) -> None:
@@ -465,7 +523,7 @@ class Agent:
         for name in self.spec["required_outputs"]:
             for delay in (0.2, 0.5, 1, 2, 0):
                 left = self.stop_by - time.time()
-                if left <= 0 or self.stop.is_set():
+                if left <= 0 or self.release.exists():
                     break
                 try:
                     meta = upload(
@@ -476,13 +534,13 @@ class Agent:
                 except (ValueError, FileNotFoundError):
                     break
                 except ERRORS:
-                    self.stop.wait(min(delay, left))
+                    time.sleep(min(delay, left))
         return outputs
 
     def run(self) -> None:
         for job in (self.guard, self.monitor):
             threading.Thread(target=job, daemon=True).start()
-        if any(p["driver"] == "gdrive" for p in self.stores):
+        if any(p.get("access_token") for p in self.stores):
             threading.Thread(target=self.refresh, daemon=True).start()
         code, gap = -1, False
         queue = Checkpoints(self.checkpoint)
@@ -533,14 +591,16 @@ class Agent:
                 self.kill()
         self.phase = "finalizing"
         outputs = self.outputs() if code == 0 else []
-        queue.finish(
-            deadline=min(self.stop_by, time.time() + self.grace) if self.stop.is_set() else self.stop_by
-        )
-        self.phase = "ended"
+        # Preserve a just-written local checkpoint on failure without waiting for network retries.
+        if code == 0:
+            queue.finish(deadline=self.stop_by)
+        elif self.target["driver"] == "posix":
+            queue.finish(deadline=min(self.stop_by, time.time() + 0.2))
         end = time.monotonic() + self.grace
         while True:
             try:
                 self.publish("terminal", exit_code=code, log_gap=gap, outputs=outputs)
+                self.done.set()
                 return
             except ERRORS:
                 if time.monotonic() >= end:

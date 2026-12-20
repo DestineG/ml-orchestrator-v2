@@ -1,7 +1,6 @@
 """Independent HTTP object service. Bind loopback by default. Terminate TLS upstream."""
 
 import argparse
-import hmac
 import json
 import os
 import re
@@ -13,6 +12,7 @@ from urllib.parse import unquote, urlsplit
 
 from .adapters.storage_local import LocalFSStorage
 from .agent.node_agent import atomic_copy
+from .http_scope import authorized
 from .protocols import component
 from .types import ReadOnlyViolationError
 
@@ -27,14 +27,20 @@ def server(root: Path, host: str = "127.0.0.1", port: int = 0, token: str = "") 
             pass
 
         def handle_object(self) -> None:
-            if token and not hmac.compare_digest(
-                self.headers.get("Authorization", ""), "Bearer " + token
-            ):
-                self.send_error(403)
-                return
             try:
                 url = urlsplit(self.path)
-                path = root.joinpath(*(component(p) for p in unquote(url.path).split("/") if p))
+                parts = [component(p) for p in unquote(url.path).split("/") if p]
+                relative = "/" + "/".join(parts)
+                if not authorized(
+                    token,
+                    self.headers.get("Authorization", ""),
+                    relative,
+                    self.command,
+                    url.query == "list=1",
+                ):
+                    self.send_error(403)
+                    return
+                path = root.joinpath(*parts)
                 if path.resolve() != path:
                     raise ReadOnlyViolationError()
                 if self.command == "PUT":

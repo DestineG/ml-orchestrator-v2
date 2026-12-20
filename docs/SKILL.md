@@ -20,13 +20,13 @@ uv run --project . ml-orch-v2 --json run submit demo '{"command":["python","-c",
 - Read `ok`, then `data.task_result`, `reason`, `log_gap` and `device_released` independently. Reuse a request key only for an identical submission. A pending creation requires reconciliation before trying another machine.
 - Compute and storage are independent. Use `--no-wait` to return after detached dispatch. Reconcile regularly for status, token refresh and billing cleanup. Tick again to dispatch the next workflow wave. From a second shell use `lease list`, `events`, `run status RUN` and `run logs RUN --tail-bytes 8192`. Use `run stop RUN` or `lease release D` for unconditional cleanup. Repeat `reconcile` until the device is confirmed released.
 - For an explicitly reusable slot, set `lease handoff D --window 300` before exit. The countdown starts when the task ends. Request `run stop RUN --keep-device` while the handoff is configured to allow a graceful stop. Wait for cleanup, then `run submit GRANT @task.json --reuse-device D`. Cancel with `lease handoff D --cancel`. A handoff does not extend the absolute deadline. Keep reconciling idle slots.
-- Use `run resume RUN @changes.json` to start a related run from its latest checkpoint with a changed command or code. Use `run fetch RUN REF DESTINATION` for a verified object smaller than 1 MiB. Retrieve larger objects directly from the authorized store.
+- Use `run resume RUN @changes.json` to start a related run from its latest checkpoint with a changed command or code. Use `run fetch RUN REF DESTINATION` to stream an object of any size. The CLI and MCP verify SHA-256 before publishing the file.
 
 ## Task and workflow files
 
 A task needs an argv array in `command`. Optional `code`, `inputs` and `resume_from` take sealed refs or files inside the grant's `readonly_roots`. Stage distinct basenames. Read from `ML_CODE_DIR`, `ML_INPUT_DIR` and `ML_RESUME_DIR`. Write temporary files under `ML_WORK_DIR`, rename complete checkpoint files to `ML_CKPT_DIR/ready/<positive-sequence>`, poll `ML_STOP_FILE`, and place every `required_outputs` file under `ML_OUTPUT_DIR` before exiting 0.
 
-The input stall timeout defaults to 120 seconds (`input_stall_s`), with two retries and a fresh digest check on each download. Heartbeats default to every 15 seconds (`heartbeat_interval_s`). Keep `heartbeat_timeout_s` comfortably above that interval. Set `checkpoint_keep` to a positive integer to retain the newest checkpoints (default 3). Pinned inputs are preserved. Receipt grace is capped at 120 seconds. Paid leases still end at `stop_by`.
+The input stall timeout defaults to 120 seconds (`input_stall_s`), with up to five attempts and exponential backoff and a fresh digest check on each download. Heartbeats default to every 15 seconds (`heartbeat_interval_s`). Keep `heartbeat_timeout_s` comfortably above that interval. Set `checkpoint_keep` to a positive integer to retain the newest checkpoints (default 3). Pinned inputs are preserved. Receipt grace is capped at 120 seconds. Paid leases still end at `stop_by`.
 
 Save this example as `flow.json`.
 
@@ -129,7 +129,7 @@ root = "gdrive://research/data"
 
 Grant read access to `store://data/` and write access to `store://results/experiment`. The worker needs direct access to both. For a local independent server use `python -m ml_orch_v2.storage_server --root ./objects`. Use TLS for remote access. Configure a shared POSIX volume with the same absolute path and volume ID on both sides. A missing intersection returns `NO_COMPATIBLE_ACCESS`. Keep credentials out of task specs. Drive requires an authorized local rclone remote. Reconcile regularly during long runs to refresh short-lived access tokens and confirm release.
 
-The HTTP server binds to loopback by default. Set `ML_ORCH_STORAGE_TOKEN` on the server and point the client’s `token_env` at a matching environment variable. The sample server has a single authorization boundary. Restrict access to its root and use TLS for any external endpoint.
+The HTTP server binds to loopback by default. Set `ML_ORCH_STORAGE_TOKEN` on the server and point the client’s `token_env` at a matching environment variable. The controller keeps the signing key. Each task receives an expiring HMAC token restricted to its declared reads and its own write namespace. With no server key the endpoint is unauthenticated. Restrict access to its root and use TLS for any external endpoint.
 
 After a controller outage, run `ml-orch-v2 --root PATH reconcile` with the same targets. Check `run logs` for the latest saved tail and `run status` for the result. Checkpoint and output names in the task folder are `ckpt-SEQ` and `out-NAME`. Treat `latest.json` and `terminal.json` as commit markers. An offline controller cannot renew an expired Drive token or confirm the end of cloud billing.
 

@@ -104,11 +104,11 @@ class StorageRegistry:
             if not within(resolved, canonical(base)):
                 raise ReadOnlyViolationError(uri)
             return service, str(resolved)
-        if isinstance(path, Path):
-            return self.services["local"], str(path)
         for service in sorted(self.services.values(), key=lambda s: -len(s.root)):
             if service.root and within(path, canonical(service.root)):
-                return service, path
+                return service, str(path)
+        if isinstance(path, Path):
+            return self.services["local"], str(path)
         u = urlsplit(path)
         if u.scheme in ("http", "https"):
             origin = f"{u.scheme}://{u.netloc}"

@@ -65,14 +65,16 @@ def test_colab_requires_continuous_absence(tmp_path):
     ],
 )
 def test_failed_stop_needs_independent_evidence(tmp_path, after, clean):
-    sessions = iter(["[orch-d1] endpoint", after])
+    calls = []
 
     def runner(argv, **kw):
-        text = next(sessions) if argv[1] == "sessions" else ""
+        calls.append(argv[1])
+        text = after if argv[1] == "sessions" else ""
         return subprocess.CompletedProcess(argv, int(argv[1] == "stop"), text, "")
 
     adapter = ColabAdapter(root=tmp_path, runner=runner)
     assert adapter.release("d1").clean is clean
+    assert calls[:2] == ["stop", "sessions"]
     assert (tmp_path / "d1/released").exists() is clean
 
 
@@ -139,7 +141,8 @@ def test_colab_command_and_fixed_ram(tmp_path, model):
         adapter.ensure("d1", assignment(offer), time.time() + 30, time.time() + 600)
         assert commands.launched.wait(2)
         cmd, source, _ = commands.calls_for("ssh")[0]
-        assert f"ProxyCommand={shlex.join(prefix)} ssh --proxy-mode -s orch-d1" in cmd
+        command = subprocess.list2cmdline(prefix) if os.name == "nt" else shlex.join(prefix)
+        assert f"ProxyCommand={command} ssh --proxy-mode -s orch-d1" in cmd
         assert "/app/python3" in cmd and "~/jobs" in source
         new = next(c for c, _, _ in commands.calls if c[:2] == ["colab", "new"])
         assert "--high-mem" not in new

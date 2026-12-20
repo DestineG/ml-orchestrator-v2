@@ -1,9 +1,10 @@
 import hashlib
 from collections.abc import Iterable
 from io import BytesIO
+from pathlib import Path
 
 from ..agent.node_agent import atomic_copy
-from ..protocols import SMALL, Service, local_path, small
+from ..protocols import SMALL, Service, local_path, small, stream_to
 from ..types import ComputeCapabilities, ObjectMeta
 
 
@@ -29,6 +30,10 @@ class LocalFSStorage(Service):
         with path.open("rb") as f:
             digest = hashlib.file_digest(f, "sha256").hexdigest()
         return ObjectMeta(str(path), path.stat().st_size, digest)
+
+    def download_to(self, uri: str, dest: Path) -> str:
+        with local_path(self.check(uri)).open("rb") as source:
+            return stream_to(source, dest)
 
     def read_small(self, uri: str) -> bytes:
         with local_path(self.check(uri)).open("rb") as f:

@@ -1,5 +1,6 @@
 """Named disposable Colab sessions with detached SSH bootstrap."""
 
+import os
 import re
 import shlex
 import subprocess
@@ -30,6 +31,7 @@ from .remote import (
     run,
     slot_lock,
     slots,
+    write_marker,
 )
 
 # Planning estimates, replace with account-specific (RAM GiB, disk GiB, CU/h).
@@ -140,9 +142,10 @@ class ColabAdapter(DetachedLease):
             raise OSError("missing Colab sessions report")
         names = set()
         for line in output.splitlines():
-            if not line.strip() or re.search(r"(?i)\bno active sessions\b", line):
+            line = re.sub(r"(?i)^\s*\[colab\]\s*", "", line).strip()
+            if not line or re.match(r"(?i)^(?:active sessions\b|no (?:[\w-]+ )*sessions\b)", line):
                 continue
-            row = re.search(r"\[([^\]\s]+)\][ \t]+(\S+)", line)
+            row = re.match(r"\[([^\]\s]+)\][ \t]+(\S+)", line)
             if row and row[1].lower() not in {"error", "warning", "warn", "fatal", "info", "debug"}:
                 name, endpoint = row.groups()
                 if name == "?":
@@ -151,7 +154,7 @@ class ColabAdapter(DetachedLease):
                     did = name[5:]
                     names.add(did)
                     for slot in slots(self.root, did):
-                        (slot / "endpoint").write_text(endpoint)
+                        write_marker(slot / "endpoint", endpoint)
             elif match := re.fullmatch(r"\s*orch-([\w-]+)\s*", line):
                 names.add(match[1])
             else:
@@ -207,17 +210,28 @@ class ColabAdapter(DetachedLease):
             if late:
                 self.release(did, name)
                 raise PendingVerify(name)
-            self.start(slot, spec, stop_by)
+            try:
+                self.start(slot, spec, stop_by)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                # Loss of the SSH acknowledgement does not prove the agent failed.
+                try:
+                    state = self.state(slot)
+                except (OSError, subprocess.SubprocessError):
+                    raise PendingVerify(name) from exc
+                if state not in ("running", "finished"):
+                    self.release(did, name)
+                    raise PendingVerify(name) from exc
         return EnsureResult(name, spec.offer)
 
     def connection(self, did: str) -> tuple[list[str], str]:
         name = "orch-" + did
+        command = subprocess.list2cmdline(self.command) if os.name == "nt" else shlex.join(self.command)
         return [
             *self.remote.ssh(),
             "-o",
             "StrictHostKeyChecking=accept-new",
             "-o",
-            f"ProxyCommand={shlex.join(self.command)} ssh --proxy-mode -s {name}",
+            f"ProxyCommand={command} ssh --proxy-mode -s {name}",
         ], "root@" + name
 
     def inspect(self, device_lease_id: str | None = None) -> list[InspectResult]:
@@ -269,19 +283,20 @@ class ColabAdapter(DetachedLease):
     def _release(self, d: Path) -> ReleaseResult:
         did = d.name
         (d / "release").touch()
-        sessions = self.sessions()
-        known = slots(self.root, did)
-        if did in sessions or any((s / "active").exists() for s in known):
+        try:
             stopped = self.runner(
                 [*self.command, "stop", "-s", "orch-" + did], timeout=self.control_timeout_s
             )
-            sessions = self.sessions()
-            if did in sessions or (stopped.returncode and any(s.startswith("?") for s in sessions)):
-                return ReleaseResult(False, balance=self.snapshot(), warning="Colab stop not confirmed")
-            for slot in known:
-                (slot / "pending").unlink(missing_ok=True)
-        if any((s / "uncertain").exists() for s in known):
-            anonymous = {s[1:] for s in sessions if s.startswith("?")}
+            failed = bool(stopped.returncode)
+        except (OSError, subprocess.SubprocessError):
+            failed = True
+        sessions = self.sessions()
+        known = slots(self.root, did)
+        endpoints = {p.read_text() for p in d.glob("*/endpoint")}
+        anonymous = {s[1:] for s in sessions if s.startswith("?")}
+        if did in sessions or endpoints & anonymous:
+            return ReleaseResult(False, balance=self.snapshot(), warning="Colab stop not confirmed")
+        if failed or not endpoints or any((s / "uncertain").exists() for s in known):
             for sibling in slots(self.root, None):
                 endpoint = sibling / "endpoint"
                 if (
@@ -298,6 +313,9 @@ class ColabAdapter(DetachedLease):
                     balance=self.snapshot(),
                     warning="Unattributed Colab endpoint(s): " + ", ".join(sorted(anonymous)),
                 )
+        if endpoints:
+            for slot in known:
+                (slot / "pending").unlink(missing_ok=True)
         if any(pending(s) for s in known):
             return ReleaseResult(False, balance=self.snapshot())
         (d / "released").touch()

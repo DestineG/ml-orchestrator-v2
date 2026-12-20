@@ -1,9 +1,10 @@
 import builtins
+import hashlib
 import posixpath
 import re
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Protocol
+from typing import BinaryIO, Protocol
 from urllib.parse import quote, unquote, urlsplit
 from urllib.request import url2pathname
 
@@ -29,6 +30,15 @@ def small(data: bytes) -> bytes:
     if len(data) >= SMALL:
         raise ValueError("control object must be smaller than 1 MiB")
     return data
+
+
+def stream_to(source: BinaryIO, dest: Path) -> str:
+    digest = hashlib.sha256()
+    with dest.open("wb") as output:
+        while block := source.read(256 * 1024):
+            digest.update(block)
+            output.write(block)
+    return digest.hexdigest()
 
 
 class ComputeAdapter(Protocol):
@@ -68,6 +78,7 @@ class StorageService(Protocol):
     ) -> Json: ...
     def delete(self, uri: str) -> None: ...
     def read_small(self, uri: str) -> bytes: ...
+    def download_to(self, uri: str, dest: Path) -> str: ...
     def put_small(self, uri: str, data: bytes) -> None: ...
     def list_tree(self, root_uri: str) -> list[ObjectMeta]: ...
     def prune(self, namespace: str, keep_uris: frozenset[str]) -> int: ...

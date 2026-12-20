@@ -198,7 +198,13 @@ class Database:
             if "oom_kill_baseline" not in {r[1] for r in conn.execute("PRAGMA table_info(task_leases)")}:
                 conn.execute("ALTER TABLE task_leases ADD COLUMN oom_kill_baseline INTEGER")
             columns = {r[1] for r in conn.execute("PRAGMA table_info(task_leases)")}
-            for column, kind in (("status_json", "TEXT"), ("refreshed_at", "REAL")):
+            for column, kind in (
+                ("status_json", "TEXT"),
+                ("refreshed_at", "REAL"),
+                ("remote_ts", "REAL"),
+                ("token_expiries_json", "TEXT"),
+                ("deadline_changed", "INTEGER NOT NULL DEFAULT 0"),
+            ):
                 if column not in columns:
                     conn.execute(f"ALTER TABLE task_leases ADD COLUMN {column} {kind}")
 

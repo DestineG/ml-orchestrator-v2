@@ -278,8 +278,14 @@ def test_drive_resumable_probe_after_interrupted_chunk():
     spans = []
 
     class Resumable(BaseHTTPRequestHandler):
+        def do_GET(self):
+            assert "includeItemsFromAllDrives=true" in self.path
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"files":[]}')
+
         def do_POST(self):
-            assert self.path == "/upload/drive/v3/files?uploadType=resumable"
+            assert self.path == "/upload/drive/v3/files?supportsAllDrives=true&uploadType=resumable"
             assert json.loads(self.rfile.read(int(self.headers["Content-Length"]))) == {
                 "name": "ckpt-3",
                 "parents": ["folder"],
@@ -364,12 +370,14 @@ def test_real_rclone_metadata_and_detached_drive_rest(tmp_path, http_root, drive
             if self.path.startswith("/drive/v3/files?"):
                 self.reply({"files": []})
             else:
-                assert self.path.startswith("/drive/v3/files/") and self.path.endswith("?alt=media")
+                assert self.path.startswith("/drive/v3/files/") and self.path.endswith(
+                    "?supportsAllDrives=true&alt=media"
+                )
                 self.reply((root / self.path.split("?")[0].split("/")[-1]).read_bytes())
 
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            if self.path == "/drive/v3/files":
+            if self.path == "/drive/v3/files?supportsAllDrives=true":
                 folders.append(body["name"])
                 self.reply({"id": "dir-" + body["name"]})
             else:
@@ -430,7 +438,7 @@ assert (pathlib.Path(os.environ['ML_INPUT_DIR'])/'dataset').read_bytes()==b'samp
             assert master.fetch(t["run"], done["outputs"]["answer"]) == b"42"
             assert (tmp_path / "renewed").exists()
             assert folders == (["output", t["task_lease"]] if drive_output else [])
-            assert ("GET", "/drive/v3/files/dataset?alt=media") in calls
+            assert ("GET", "/drive/v3/files/dataset?supportsAllDrives=true&alt=media") in calls
             for path in [*tmp_path.glob("state.db*"), *master.compute["local"].root.rglob("*")]:
                 if path.is_file():
                     assert not any(
@@ -513,6 +521,11 @@ def test_token_refresh_cross_process_memory_only(tmp_path):
     seen = []
 
     class Auth(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"files":[]}')
+
         def do_POST(self):
             self.rfile.read(int(self.headers["Content-Length"]))
             seen.append(self.headers.get("Authorization"))
@@ -549,6 +562,11 @@ def test_token_refresh_cross_process_memory_only(tmp_path):
         try:
             slot = tmp_path / "device/1"
             until(lambda: seen and (slot / ("endpoint" if os.name == "nt" else "refresh")).exists())
+            from multiprocessing.connection import Client
+
+            address = (slot / "endpoint").read_text() if os.name == "nt" else str(slot / "refresh")
+            with Client(address) as broken:
+                broken.send_bytes(b"invalid json")
             backend.send_control(
                 "device", 1, {"storage_id": "drive", "access_token": "replacement-secret"}
             )

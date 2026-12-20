@@ -91,6 +91,7 @@ def run(
         return subprocess.run(
             argv,
             input=input,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             text=True,
             encoding="utf8",
             errors="replace",
@@ -315,7 +316,7 @@ slot=Path({self.remote.remote_root!r}).expanduser()/{did!r}/{slot.name!r}
 if (slot/'clean').exists():
     print('finished')
 elif (slot/'alive').exists():
-    with (slot/'alive').open('rb') as f:
+    with (slot/'alive').open('r+b') as f:
         try: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError: print('running')
         else: print('lost')

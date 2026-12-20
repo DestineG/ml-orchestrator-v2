@@ -5,10 +5,12 @@ import http.client
 import json
 import os
 from collections.abc import Iterable
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from ..agent.node_agent import request
-from ..protocols import SMALL, Service, join_uri, small
+from ..http_scope import sign_scope
+from ..protocols import SMALL, Service, join_uri, small, stream_to
 from ..types import ComputeCapabilities, Json, ObjectMeta
 
 
@@ -30,9 +32,13 @@ class HTTPStorageAdapter(Service):
         super().__init__(storage_id, base_url, reachable_from, readonly_roots)
         if urlsplit(self.root).scheme not in ("http", "https"):
             raise ValueError("expected HTTP storage endpoint")
-        self.token = os.environ[token_env] if token_env else bearer_token
+        self.token_env, self.bearer_token = token_env, bearer_token
         self.urls = presigned_urls or {}
         self.timeout = timeout
+
+    @property
+    def token(self) -> str:
+        return os.environ[self.token_env] if self.token_env else self.bearer_token
 
     def bind(
         self,
@@ -50,14 +56,32 @@ class HTTPStorageAdapter(Service):
             if k.removeprefix("GET ") in reads
             or (write_namespace and k.removeprefix("PUT ").startswith(write_namespace + "/"))
         }
-        return plan | {"access_token": self.token, "urls": urls}
+        key = self.token
+        scoped = sign_scope(key, reads, plan["namespace"], expires_at) if key else ""
+        return plan | {
+            "access_token": scoped,
+            "urls": urls,
+            "token_expires_at": expires_at if scoped else None,
+        }
+
+    def endpoint(self, method: str, uri: str) -> tuple[str, str]:
+        path = self.check(uri, method in ("DELETE", "PUT"))
+        url = self.urls.get(method + " " + path, self.urls.get(path, path))
+        return url, self.token if url == path else ""
+
+    def download_to(self, uri: str, dest: Path) -> str:
+        url, token = self.endpoint("GET", uri)
+        try:
+            with request("GET", url, token, self.timeout) as response:
+                return stream_to(response, dest)
+        except http.client.HTTPException as exc:
+            raise OSError("HTTP download failed") from exc
 
     def call(
         self, method: str, uri: str, data: bytes | None = None, query: str = ""
     ) -> tuple[Json, bytes]:
-        path = self.check(uri, method in ("DELETE", "PUT"))
-        url = self.urls.get(method + " " + path, self.urls.get(path, path)) + query
-        token = self.token if urlsplit(url).netloc == urlsplit(self.root).netloc else ""
+        url, token = self.endpoint(method, uri)
+        url += query
         try:
             with request(method, url, token, self.timeout, data) as response:
                 return {k.lower(): v for k, v in response.getheaders()}, small(response.read(SMALL))
