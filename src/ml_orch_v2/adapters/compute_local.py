@@ -11,16 +11,20 @@ import threading
 import time
 from contextlib import suppress
 from dataclasses import asdict
+from multiprocessing.connection import Client
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from ..agent.node_agent import lock_agent
 from ..protocols import component
 from ..types import (
     CapacityUnavailable,
+    ComputeCapabilities,
     EnsureResult,
     EnsureSpec,
     HardwareNeeds,
     InspectResult,
+    Json,
     Offer,
     ReleaseResult,
 )
@@ -68,13 +72,44 @@ def terminate_peer(slot: Path) -> None:
     elif sys.platform == "linux":
         fd = os.pidfd_open(pid)
         try:
-            if (Path("/proc") / str(pid) / "cwd").resolve() == slot:
+            if (
+                Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+                == (slot / "birth").read_text()
+            ):
                 signal.pidfd_send_signal(fd, signal.SIGKILL)
         finally:
             os.close(fd)
 
 
+def control(slot: Path, payload: Json) -> None:
+    if "access_token" in payload:
+        address = (slot / "endpoint").read_text() if os.name == "nt" else str(slot / "refresh")
+        with Client(address) as conn:
+            conn.send_bytes(json.dumps(payload).encode())
+    else:
+        with NamedTemporaryFile(dir=slot, mode="w", delete=False) as f:
+            json.dump(payload, f)
+        try:
+            for attempt in range(20):
+                try:
+                    os.replace(f.name, slot / "control.json")
+                    return
+                except PermissionError:
+                    if attempt == 19:
+                        raise
+                    time.sleep(0.01)
+        finally:
+            Path(f.name).unlink(missing_ok=True)
+
+
 class LocalProcessCompute:
+    capabilities = ComputeCapabilities(
+        network_zones=frozenset({"local", "internet"}), mounted_volumes=frozenset({"local"})
+    )
+
+    def send_control(self, did: str, gen: int, payload: Json) -> None:
+        control(self.root / component(did) / str(gen), payload)
+
     def __init__(self, root: Path):
         self.root = root.resolve()
         self.root.mkdir(parents=True, exist_ok=True)
@@ -107,6 +142,13 @@ class LocalProcessCompute:
                 child = subprocess.Popen(
                     [getattr(sys, "_base_executable", sys.executable), "-I", "-B", str(AGENT)],
                     cwd=slot,
+                    start_new_session=sys.platform != "win32",
+                    creationflags=(
+                        vars(subprocess)["CREATE_NEW_PROCESS_GROUP"]
+                        | vars(subprocess)["CREATE_NO_WINDOW"]
+                    )
+                    if sys.platform == "win32"
+                    else 0,
                     stdin=subprocess.PIPE,
                     stdout=subprocess.DEVNULL,
                     stderr=warnings,
@@ -117,6 +159,10 @@ class LocalProcessCompute:
             (slot / "pid").write_text(str(child.pid))
             if sys.platform == "win32":
                 (slot / "birth").write_text(str(windows_identity(child.pid)))
+            elif sys.platform == "linux":
+                (slot / "birth").write_text(
+                    Path(f"/proc/{child.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+                )
             assert child.stdin
             with child.stdin as stream:
                 stream.write(json.dumps(asdict(spec) | {"stop_by": stop_by}).encode())

@@ -163,13 +163,6 @@ CREATE TABLE IF NOT EXISTS workflow_dispatches (
     FOREIGN KEY (workflow_id,node_id) REFERENCES workflow_nodes(workflow_id,node_id) ON DELETE CASCADE
 );
 
-CREATE TABLE IF NOT EXISTS active_uploads (
-    upload_id TEXT PRIMARY KEY,
-    task_lease_id TEXT NOT NULL REFERENCES task_leases(task_lease_id) ON DELETE CASCADE,
-    expires_at REAL NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_active_uploads_task ON active_uploads(task_lease_id,expires_at);
-
 CREATE TABLE IF NOT EXISTS events (
     event_id        INTEGER PRIMARY KEY AUTOINCREMENT,
     ts              REAL NOT NULL,
@@ -204,6 +197,10 @@ class Database:
             conn.executescript("BEGIN IMMEDIATE;" + SCHEMA)
             if "oom_kill_baseline" not in {r[1] for r in conn.execute("PRAGMA table_info(task_leases)")}:
                 conn.execute("ALTER TABLE task_leases ADD COLUMN oom_kill_baseline INTEGER")
+            columns = {r[1] for r in conn.execute("PRAGMA table_info(task_leases)")}
+            for column, kind in (("status_json", "TEXT"), ("refreshed_at", "REAL")):
+                if column not in columns:
+                    conn.execute(f"ALTER TABLE task_leases ADD COLUMN {column} {kind}")
 
     def connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, isolation_level=None)

@@ -7,9 +7,7 @@ import shlex
 import sqlite3
 import subprocess
 import sys
-import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -17,15 +15,13 @@ from types import SimpleNamespace
 
 import pytest
 from test_astra_regressions import CapturingCloud, cloud
-from test_e2e_chaos_stress import job, request
-from test_m2_backends_wf_mcp import Commands, Drive, assignment
+from test_e2e_chaos_stress import checkpoint, job, publish
+from test_m2_backends_wf_mcp import Commands, assignment
 
 from ml_orch_v2.adapters.compute_colab import FIXED, SHAPES, ColabAdapter
 from ml_orch_v2.adapters.compute_mock import MockCloudCompute
 from ml_orch_v2.adapters.registry import targets
-from ml_orch_v2.adapters.remote import RemoteConfig, run_forward
 from ml_orch_v2.adapters.storage_gdrive import GDriveAdapter
-from ml_orch_v2.agent import node_agent
 from ml_orch_v2.db import Database
 from ml_orch_v2.master import DEV, TASK, LocalMaster
 from ml_orch_v2.types import (
@@ -33,7 +29,6 @@ from ml_orch_v2.types import (
     Grant,
     HardwareNeeds,
     IdempotencyConflict,
-    Offer,
     OrchError,
     TaskSpec,
 )
@@ -81,13 +76,15 @@ def test_failed_stop_needs_independent_evidence(tmp_path, after, clean):
     assert (tmp_path / "d1/released").exists() is clean
 
 
-def test_503_anonymous_endpoint_blocks_paid_fallback(tmp_path):
+def test_503_anonymous_endpoint_blocks_paid_fallback(tmp_path, http_root):
     cmd = Commands()
     cmd.reject = "H100"
     cmd.sessions.add("?")
     adapter = ColabAdapter(root=tmp_path / "slots", runner=cmd)
     with closing(LocalMaster(tmp_path, {"colab": adapter})) as m:
-        m.create_grant(Grant("g", ("colab",), budgets={"CU": Budget(50)}))
+        m.create_grant(
+            Grant("g", ("colab",), managed_output_prefix=http_root + "/jobs", budgets={"CU": Budget(50)})
+        )
         t = m.submit("g", TaskSpec(("train",), needs=HardwareNeeds(("H100", "L4"))))
         assert t["reason"] == "CAPACITY_UNAVAILABLE" and not t["device_released"]
         assert m.leases()[0]["release_requested"]
@@ -140,9 +137,9 @@ def test_colab_command_and_fixed_ram(tmp_path, model):
     assert offer.rate_per_hour == SHAPES[model][2]
     try:
         adapter.ensure("d1", assignment(offer), time.time() + 30, time.time() + 600)
-        assert commands.tunnel.wait(2)
+        assert commands.launched.wait(2)
         cmd, source, _ = commands.calls_for("ssh")[0]
-        assert f"ProxyCommand={shlex.join(prefix)} ssh --proxy-mode --rm -s orch-d1" in cmd
+        assert f"ProxyCommand={shlex.join(prefix)} ssh --proxy-mode -s orch-d1" in cmd
         assert "/app/python3" in cmd and "~/jobs" in source
         new = next(c for c, _, _ in commands.calls if c[:2] == ["colab", "new"])
         assert "--high-mem" not in new
@@ -152,7 +149,7 @@ def test_colab_command_and_fixed_ram(tmp_path, model):
     assert all(timeout == 9 for c, _, timeout in commands.calls if c[0] == "colab" and c[1] != "new")
 
 
-def test_named_colab_inventory_and_sibling_identity(tmp_path):
+def test_named_colab_inventory_and_sibling_identity(tmp_path, http_root):
     (tmp_path / "targets.toml").write_text(
         "[colab]\n[targets.lab]\ntype='colab'\n[master]\npoll_interval_s=7.5"
     )
@@ -160,7 +157,9 @@ def test_named_colab_inventory_and_sibling_identity(tmp_path):
         a, b = Commands(), Commands()
         m.compute["lab"].runner = a
         m.compute["colab"].runner = b
-        m.create_grant(Grant("g", ("lab",), budgets={"CU": Budget(10)}))
+        m.create_grant(
+            Grant("g", ("lab",), managed_output_prefix=http_root + "/jobs", budgets={"CU": Budget(10)})
+        )
         local = m.poll_delay()
         try:
             tasks = [m.submit("g", TaskSpec(("train",), duration_s=60)) for _ in range(2)]
@@ -209,19 +208,19 @@ def test_named_remote_target_and_billing(tmp_path, kind):
     try:
         backend.ensure("d1", assignment(offer), time.time() + 60, time.time() + 100)
         if kind == "ssh":
-            assert cmd.tunnel.wait(2)
+            assert cmd.launched.wait(2)
             args, source, _ = cmd.calls_for("ssh")[0]
-            assert "-p" in args and "2201" in args and "127.0.0.1:0:127.0.0.1:8765" in args
+            assert "-p" in args and "2201" in args and "-R" not in args
             assert "Path.home()/'.ml-orch-v2'" in source
             command = " ".join(args)
         else:
             args, source, _ = cmd.calls_for("sbatch")[0]
             assert "--account=lab" in args and "--gres=gpu:L4:2" in args
-            assert "time.monotonic()+14" in source
+            assert "ssh -NT" not in source
             command = source
-        assert "~/scratch space" in source and "'/opt/my python'" in command
+        assert (kind == "slurm" or "~/scratch space" in source) and "'/opt/my python'" in command
         for flag in ("ConnectTimeout=17", "ServerAliveInterval=11", "ServerAliveCountMax=8"):
-            assert flag in command
+            assert kind == "slurm" or flag in command
     finally:
         assert backend.release("d1").clean
     if kind == "ssh":
@@ -265,31 +264,8 @@ def test_drive_transport_options_and_independent_publication(tmp_path):
         "[gdrive]\ncommand=['custom','rc']\nextra_args=['--config','profile']\nmetadata_timeout_s=42.0"
     )
     with closing(LocalMaster(tmp_path)) as m:
-        t = m.storage.transport
+        t = m.storages["gdrive"].transport
         assert t.command == ["custom", "rc", "--config", "profile", "--drive-skip-shortcuts"]
-        assert t.metadata_timeout_s == 42
-    slow = "gdrive://test/slow"
-    entered = threading.Event()
-    resume = threading.Event()
-
-    class Blocked(Drive):
-        def move(self, src, dst):
-            if dst == slow + "/latest.json":
-                entered.set()
-                assert resume.wait(5)
-            super().move(src, dst)
-
-    adapter = GDriveAdapter(Blocked())
-    fast = next(p for i in range(100) if hash(p := f"gdrive://test/{i}") % 64 != hash(slow) % 64)
-    with ThreadPoolExecutor(2) as pool:
-        first = pool.submit(adapter.put, slow, "checkpoint", 1, "a", [b"old"])
-        try:
-            assert entered.wait(2)
-            pool.submit(adapter.put, fast, "checkpoint", 3, "b", [b"new"]).result(timeout=2)
-            assert adapter.latest(fast)["seq"] == 3
-        finally:
-            resume.set()
-        first.result()
 
 
 @pytest.mark.parametrize(
@@ -313,31 +289,13 @@ def test_task_checkpoint_retention(tmp_path, keep):
     with cloud(tmp_path, provider) as m:
         t = m.submit("g", TaskSpec(("train",), checkpoint_keep=keep))
         for n in (2, 3, 4, 5, 6, 1):
-            assert (
-                request(provider.assignment, f"out/checkpoint/{n}?seq={n}", str(n).encode(), "PUT")[0]
-                == 200
-            )
+            checkpoint(provider.assignment, n)
+            m.reconcile()
         rows = m.db.rows("SELECT seq,uri FROM artifacts WHERE kind='checkpoint' ORDER BY seq")
         assert [r["seq"] for r in rows] == list(range(7 - keep, 7))
         assert all(Path(r["uri"]).exists() for r in rows)
         assert m.fetch(t["run"], m.status(t["run"])["checkpoint"]) == b"6"
         m.stop(t["run"])
-
-
-@pytest.mark.parametrize(
-    "grace,age,expected", [(70, 55, 200), (45, 51, 403), (200, 110, 200), (200, 121, 403)]
-)
-def test_grace_authorizes_only_receipts_and_never_extends_paid_deadline(tmp_path, grace, age, expected):
-    provider = CapturingCloud(tmp_path / "slots", {"H100": "running"})
-    with cloud(tmp_path, provider) as m:
-        task = m.submit("g", TaskSpec(("train",), receipt_grace_s=grace))
-        now = time.time()
-        with m.db.transaction() as c:
-            c.execute("UPDATE device_leases SET create_by=?,stop_by=?", (now - 300, now - age))
-        assert request(provider.assignment, "heartbeat", b"{}")[0] == 403
-        assert request(provider.assignment, "receipt", b'{"exit_code":0}')[0] == expected
-        m.reconcile()
-        assert m.status(task["run"])["device_released"]
 
 
 def test_local_supervisor_gets_capped_receipt_window(tmp_path):
@@ -363,12 +321,10 @@ def test_oom_counter_delta_survives_reopen(tmp_path, first, last, expected):
     with cloud(tmp_path, provider) as m:
         task = m.submit("g", TaskSpec(("train",)))
         for kills in (first, last):
-            assert (
-                request(provider.assignment, "heartbeat", json.dumps({"oom_kill": kills}).encode())[0]
-                == 200
-            )
+            publish(provider.assignment, "status", memory={"oom_kill": kills})
+            m.reconcile()
         data = json.dumps({"exit_code": 137, "memory": {"oom_kill": last}}).encode()
-        assert request(provider.assignment, "receipt", data)[0] == 200
+        publish(provider.assignment, "terminal", **json.loads(data))
     provider.allocations[task["device_lease"]] = "finished"
     with closing(LocalMaster(tmp_path, {"mock": provider})) as peer:
         peer.reconcile()
@@ -385,84 +341,6 @@ def test_database_upgrades_existing_state(tmp_path):
     db = Database(path)
     assert db.one("SELECT grant_id FROM grants")["grant_id"] == "prior"
     assert "oom_kill_baseline" in {r["name"] for r in db.rows("PRAGMA table_info(task_leases)")}
-
-
-def test_input_transfer_retries_truncation_and_digest_then_fenced_heartbeat(tmp_path):
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-    attempts = []
-
-    class Flaky(BaseHTTPRequestHandler):
-        def log_message(self, *args):
-            pass
-
-        def do_GET(self):
-            attempts.append(self.path)
-            self.send_response(200)
-            self.send_header("Content-Length", "5")
-            self.end_headers()
-            self.wfile.write([b"pa", b"wrong", b"right"][len(attempts) - 1])
-
-        def do_POST(self):
-            attempts.append(self.path)
-            body = json.dumps({"generation": 1, "stop": False, "stop_by": time.time() + 10}).encode()
-            self.send_response(503 if len(attempts) < 6 else 200)
-            self.end_headers()
-            self.wfile.write(body)
-
-    with ThreadingHTTPServer(("127.0.0.1", 0), Flaky) as server:
-        thread = threading.Thread(target=server.serve_forever, args=(0.02,))
-        thread.start()
-        try:
-            config = {
-                "task": {"input_stall_s": 7},
-                "proxy_url": f"http://127.0.0.1:{server.server_port}",
-                "token": "test",
-                "fence": "d:1:t",
-                "stop_by": time.time() + 60,
-            }
-            agent = node_agent.Agent(config, tmp_path)
-            agent.prepare(
-                {
-                    "dir": "inputs",
-                    "name": "x",
-                    "ref": "abc",
-                    "sha256": hashlib.sha256(b"right").hexdigest(),
-                }
-            )
-            path = agent.root / "inputs/x"
-            try:
-                assert path.read_bytes() == b"right" and not path.stat().st_mode & 0o222
-                agent.prepare(None)
-                assert attempts == ["/v1/in/abc"] * 3 + ["/v1/heartbeat"] * 3
-            finally:
-                path.chmod(0o600)
-        finally:
-            server.shutdown()
-            thread.join()
-
-
-@pytest.mark.parametrize("status", [503, 403])
-def test_input_failure_cleanup_and_permanent_fence(tmp_path, status):
-    calls = []
-
-    class Failure(node_agent.Agent):
-        def request(self, route, data, timeout=3):
-            calls.append(timeout)
-            if isinstance(data, Path):
-                assert not data.exists()
-                data.write_bytes(b"partial")
-            raise OSError(status, route)
-
-    a = Failure({"task": {"input_stall_s": 19}, "stop_by": time.time() + 10}, tmp_path)
-    with pytest.raises(OSError):
-        a.prepare({"dir": "inputs", "name": "x", "ref": "ref:1"})
-    assert not (a.root / "inputs/x").exists()
-    assert calls == [19] * (3 if status == 503 else 1)
-    calls.clear()
-    with pytest.raises(OSError):
-        a.prepare(None)
-    assert len(calls) == (3 if status == 503 else 1)
 
 
 def test_agent_environment_and_heartbeat_period(tmp_path, monkeypatch):
@@ -498,32 +376,6 @@ time.sleep(.8)
         assert row["last_heartbeat_at"] - row["started_at"] > 0.4
 
 
-def test_output_retry_schedule_and_receipt_timeout(tmp_path, monkeypatch):
-    waits, attempts = [], []
-    now = 100.0
-
-    def sleep(delay):
-        nonlocal now
-        waits.append(delay)
-        now += delay
-
-    class Agent(node_agent.Agent):
-        def request(self, route, data, timeout):
-            attempts.append(timeout)
-            if route != "receipt":
-                raise ConnectionResetError()
-            return {}
-
-    monkeypatch.setattr(
-        node_agent, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: now, sleep=sleep)
-    )
-    a = Agent({"task": {"receipt_grace_s": 180}, "stop_by": now + 100}, tmp_path)
-    a.deliver("out/output/file?seq=1", tmp_path / "file")
-    assert waits == [1, 2, 4, 8, 16] and len(attempts) == 6
-    a.deliver("receipt", {})
-    assert attempts[-1] == 120
-
-
 def test_old_request_key_preserves_identity_with_default_controls(tmp_path):
     provider = CapturingCloud(tmp_path / "slots", {"H100": "running"})
     spec = TaskSpec(("train",))
@@ -542,11 +394,13 @@ def test_old_request_key_preserves_identity_with_default_controls(tmp_path):
         m.stop(t["run"])
 
 
-def test_remote_poll_never_sleeps_past_deadline(tmp_path):
+def test_remote_poll_never_sleeps_past_deadline(tmp_path, http_root):
     cmd = Commands()
     a = ColabAdapter(root=tmp_path / "slots", runner=cmd)
     with closing(LocalMaster(tmp_path, {"colab": a}, poll_interval_s=600)) as m:
-        m.create_grant(Grant("g", ("colab",), budgets={"CU": Budget(10)}))
+        m.create_grant(
+            Grant("g", ("colab",), managed_output_prefix=http_root + "/jobs", budgets={"CU": Budget(10)})
+        )
         task = m.submit("g", TaskSpec(("train",), duration_s=30))
         try:
             assert 0 < m.poll_delay() <= 30
@@ -560,19 +414,3 @@ def test_rclone_metadata_deadline_kills_slow_command(tmp_path):
     storage = GDriveAdapter(command=(sys.executable, str(script)), metadata_timeout_s=0.2)
     with pytest.raises(TimeoutError, match="timed out"):
         storage.list_tree("gdrive://test/input")
-
-
-def test_forward_setup_uses_configured_timeout(tmp_path):
-    options = RemoteConfig(forward_timeout_s=1)
-    spec = assignment(Offer("ssh", "cpu", 8, 10))
-    now = time.monotonic()
-    with pytest.raises(TimeoutError, match="port allocation"):
-        run_forward(
-            [sys.executable, "-c", "import time; time.sleep(5)"],
-            tmp_path,
-            spec,
-            time.time() + 10,
-            (),
-            options,
-        )
-    assert time.monotonic() - now < 4

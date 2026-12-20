@@ -1,4 +1,4 @@
-"""Named disposable Colab sessions with a loopback SSH reverse forward."""
+"""Named disposable Colab sessions with detached SSH bootstrap."""
 
 import re
 import shlex
@@ -9,6 +9,7 @@ from pathlib import Path
 
 from ..types import (
     CapacityUnavailable,
+    ComputeCapabilities,
     EnsureResult,
     EnsureSpec,
     HardwareNeeds,
@@ -18,9 +19,9 @@ from ..types import (
     ReleaseResult,
 )
 from .remote import (
+    DetachedLease,
     RemoteConfig,
     Runner,
-    TunnelLease,
     checked,
     claim,
     lease,
@@ -29,8 +30,6 @@ from .remote import (
     run,
     slot_lock,
     slots,
-    state,
-    tunnel,
 )
 
 # Planning estimates, replace with account-specific (RAM GiB, disk GiB, CU/h).
@@ -59,7 +58,7 @@ def clean(text: str) -> str:
     )
 
 
-class ColabAdapter(TunnelLease):
+class ColabAdapter(DetachedLease):
     is_active: Callable[[str], bool] | None = None
 
     def __init__(
@@ -74,21 +73,25 @@ class ColabAdapter(TunnelLease):
         command: tuple[str, ...] = ("colab",),
         absence_grace_s: float = 30.0,
         fixed_ram: tuple[str, ...] | None = None,
+        network_zones: tuple[str, ...] = ("internet",),
+        mounted_volumes: tuple[str, ...] = (),
+        protocols: tuple[str, ...] = ("posix", "http", "gdrive"),
         remote_root: str = RemoteConfig.remote_root,
         python: str = RemoteConfig.python,
         connect_timeout_s: int = RemoteConfig.connect_timeout_s,
-        forward_timeout_s: int = RemoteConfig.forward_timeout_s,
         keepalive_interval_s: int = RemoteConfig.keepalive_interval_s,
         keepalive_count: int = RemoteConfig.keepalive_count,
         control_timeout_s: float = RemoteConfig.control_timeout_s,
     ):
         self.root, self.runner, self.timeout = root, runner, max(240, timeout)
         self.create_timeout_s = self.timeout
+        self.capabilities = ComputeCapabilities(
+            frozenset(protocols), frozenset(network_zones), frozenset(mounted_volumes), "agent"
+        )
         self.remote = RemoteConfig(
             remote_root,
             python,
             connect_timeout_s,
-            forward_timeout_s,
             keepalive_interval_s,
             keepalive_count,
             control_timeout_s,
@@ -204,17 +207,18 @@ class ColabAdapter(TunnelLease):
             if late:
                 self.release(did, name)
                 raise PendingVerify(name)
-            ssh = [
-                *self.remote.ssh(),
-                "-o",
-                "StrictHostKeyChecking=accept-new",
-                "-o",
-                "RekeyLimit=64G none",
-                "-o",
-                f"ProxyCommand={shlex.join(self.command)} ssh --proxy-mode --rm -s {name}",
-            ]
-            tunnel(self.runner, ssh, "root@" + name, slot, spec, stop_by, remote=self.remote)
+            self.start(slot, spec, stop_by)
         return EnsureResult(name, spec.offer)
+
+    def connection(self, did: str) -> tuple[list[str], str]:
+        name = "orch-" + did
+        return [
+            *self.remote.ssh(),
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "-o",
+            f"ProxyCommand={shlex.join(self.command)} ssh --proxy-mode -s {name}",
+        ], "root@" + name
 
     def inspect(self, device_lease_id: str | None = None) -> list[InspectResult]:
         sessions = self.sessions()
@@ -230,7 +234,7 @@ class ColabAdapter(TunnelLease):
                     rows.append(InspectResult(did, "orch-" + did, "running", balance=balance))
         for slot in known:
             did = slot.parent.name
-            status = state(slot)
+            status = "running"
             if did in sessions and not (slot / "active").exists():
                 if not (slot / "uncertain").exists() and pending(slot):
                     continue
@@ -243,7 +247,6 @@ class ColabAdapter(TunnelLease):
             if did not in sessions and status == "running":
                 if not (slot / "active").exists():
                     continue
-                # --rm can remove the VM just before the SSH process returns.
                 gone = slot / "absent"
                 if not gone.exists():
                     gone.touch()

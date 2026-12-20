@@ -2,19 +2,18 @@
 
 import math
 import re
-import shlex
 import subprocess
 import time
-from dataclasses import replace
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from ..types import (
     CapacityUnavailable,
+    ComputeCapabilities,
     EnsureResult,
     EnsureSpec,
     HardwareNeeds,
     InspectResult,
+    Json,
     Offer,
     PendingVerify,
     ReleaseResult,
@@ -22,7 +21,7 @@ from ..types import (
 from .remote import (
     RemoteConfig,
     Runner,
-    bootstrap,
+    batch_script,
     checked,
     claim,
     lease,
@@ -44,8 +43,6 @@ class SlurmAdapter:
         disk_gb: float,
         *,
         partition: str | None = None,
-        proxy_url: str | None = None,
-        submit_host: str | None = None,
         root: Path = Path(".ml-orch-v2/slots/slurm"),
         runner: Runner = run,
         provider_id: str = "slurm",
@@ -53,22 +50,23 @@ class SlurmAdapter:
         gpu_count: int = 1,
         billing_unit: str = "NONE",
         rate_per_hour: float = 0.0,
+        network_zones: tuple[str, ...] = ("internet",),
+        mounted_volumes: tuple[str, ...] = (),
+        protocols: tuple[str, ...] = ("posix", "http", "gdrive"),
         remote_root: str = RemoteConfig.remote_root,
         python: str = RemoteConfig.python,
         connect_timeout_s: int = RemoteConfig.connect_timeout_s,
-        forward_timeout_s: int = RemoteConfig.forward_timeout_s,
         keepalive_interval_s: int = RemoteConfig.keepalive_interval_s,
         keepalive_count: int = RemoteConfig.keepalive_count,
         control_timeout_s: float = RemoteConfig.control_timeout_s,
     ):
-        if submit_host and (proxy_url or submit_host.startswith("-")):
-            raise ValueError("configure one trusted callback route")
-        self.submit_host = submit_host
+        self.capabilities = ComputeCapabilities(
+            frozenset(protocols), frozenset(network_zones), frozenset(mounted_volumes), "scheduler"
+        )
         self.remote = RemoteConfig(
             remote_root,
             python,
             connect_timeout_s,
-            forward_timeout_s,
             keepalive_interval_s,
             keepalive_count,
             control_timeout_s,
@@ -87,7 +85,7 @@ class SlurmAdapter:
             ownership="ephemeral",
             reusable=False,
         )
-        self.root, self.runner, self.partition, self.proxy_url = root, runner, partition, proxy_url
+        self.root, self.runner, self.partition = root, runner, partition
 
     def offers(self, needs: HardwareNeeds) -> list[Offer]:
         return [self.offer]
@@ -110,7 +108,6 @@ class SlurmAdapter:
                 "sbatch",
                 *self.sbatch_args,
                 "--parsable",
-                "--export=NONE",
                 "--no-requeue",
                 "--output=/dev/null",
                 "--job-name=orch-" + did,
@@ -120,42 +117,7 @@ class SlurmAdapter:
                 cmd.append("--partition=" + self.partition)
             if self.offer.hardware != "cpu":
                 cmd.append(f"--gres=gpu:{self.offer.hardware}:{self.gpu_count}")
-            if self.proxy_url:
-                spec = replace(spec, proxy_url=self.proxy_url)
-            python = shlex.quote(self.remote.python)
-            setup = ""
-            if self.submit_host:
-                port = urlsplit(spec.proxy_url).port
-                if not port:
-                    raise ValueError("missing submit host port")
-                setup = f"""export ML_FORWARD_PORT=$({python} -Ic 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
-ssh -NT -o BatchMode=yes -o ExitOnForwardFailure=yes -o ConnectTimeout={self.remote.connect_timeout_s} -o ServerAliveInterval={self.remote.keepalive_interval_s} -o ServerAliveCountMax={self.remote.keepalive_count} -L "127.0.0.1:$ML_FORWARD_PORT:127.0.0.1:{port}" -- {shlex.quote(self.submit_host)} &
-SSH_PID=$!
-trap 'kill "$SSH_PID" 2>/dev/null || true' EXIT
-{python} -I - <<'WAIT_FOR_SSH' || exit 1
-import os,socket,time
-deadline=time.monotonic()+{self.remote.forward_timeout_s!r}
-while time.monotonic()<deadline:
-    try:
-        with socket.create_connection(("127.0.0.1",int(os.environ["ML_FORWARD_PORT"])),timeout=.2):
-            break
-    except OSError:
-        time.sleep(.1)
-else:
-    raise SystemExit(1)
-WAIT_FOR_SSH
-kill -0 "$SSH_PID" || exit 1
-"""
-            script = (
-                "#!/bin/sh\n"
-                + setup
-                + ("" if setup else "exec ")
-                + f"{python} -I - <<'ML_ORCH_AGENT'\n"
-                + bootstrap(
-                    slot, spec, stop_by, forward=bool(setup), remote_root=self.remote.remote_root
-                )
-                + "\nML_ORCH_AGENT\n"
-            )
+            script = batch_script(slot, spec, stop_by, self.remote)
             try:
                 result = self.runner(
                     cmd,
@@ -190,6 +152,24 @@ kill -0 "$SSH_PID" || exit 1
                 self.release(did, job)
                 raise PendingVerify(did)
         return EnsureResult((slot / "active").read_text(), self.offer)
+
+    def send_control(self, did: str, gen: int, payload: Json) -> None:
+        from .compute_local import control
+
+        slot = lease(self.root, did) / str(gen)
+        if "access_token" in payload:
+            from .remote import control_source
+
+            job = (slot / "active").read_text()
+            checked(
+                self.runner(
+                    ["srun", "--overlap", "--jobid=" + job, "-N1", "-n1", self.remote.python, "-I", "-"],
+                    input=control_source(str(slot), payload),
+                    timeout=self.control_timeout_s,
+                )
+            )
+        else:
+            control(slot, payload)
 
     def queue(self, cluster: str = "") -> dict[tuple[str, str], tuple[str, str]]:
         scope = ["--clusters=" + cluster] if cluster else []

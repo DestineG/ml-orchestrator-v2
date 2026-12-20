@@ -1,6 +1,5 @@
 """Cold-start regressions. Subprocess fixtures keep their state under tmp_path."""
 
-import http.client
 import json
 import os
 import ssl
@@ -16,16 +15,12 @@ import pytest
 from test_e2e_chaos_stress import CKPT, PY, job, until
 
 from ml_orch_v2.adapters.compute_local import LocalProcessCompute
-from ml_orch_v2.adapters.storage_gdrive import GDriveAdapter, RcloneTransport
-from ml_orch_v2.agent.node_agent import lock_agent
 from ml_orch_v2.master import DEV, TASK, LocalMaster, costs
-from ml_orch_v2.protocols import canonical
 from ml_orch_v2.types import (
     BalanceBelowFloor,
     Budget,
     Grant,
     OrchError,
-    ReadOnlyViolationError,
     TaskSpec,
 )
 from ml_orch_v2.workflow import WorkflowEngine
@@ -62,7 +57,7 @@ def test_account_floor_across_grants_and_live_extension(tmp_path):
                 with pytest.raises(BalanceBelowFloor):
                     master.extend(t["run"], 2)
             assert master.leases()[0]["stop_by"] == before
-            until(lambda: master.db.one(TASK, t["run"])["last_heartbeat_at"])
+            until(lambda: master.reconcile() or master.db.one(TASK, t["run"])["last_heartbeat_at"])
             seen = master.db.one(DEV, t["device_lease"])["last_seen_at"]
             time.sleep(0.1)
         finally:
@@ -71,141 +66,6 @@ def test_account_floor_across_grants_and_live_extension(tmp_path):
         assert final["last_seen_at"] >= seen + 0.09
         with master.db.transaction() as c:
             assert costs(c, "a", "CU")[1] >= 0.1
-
-
-# Minimal CLI implementation backed by files. A kernel lock proves the child
-# really exited, including on Windows, without probing an unrelated PID.
-RCLONE = r"""
-import json,os,sys,time
-from pathlib import Path
-from ml_orch_v2.agent.node_agent import lock_agent
-root=Path(__file__).parent
-flag,cmd,*args=sys.argv[1:]
-assert flag=="--drive-skip-shortcuts"
-def path(s):
-    assert s.startswith("test:")
-    p=root/"objects"/s[5:]
-    assert p.resolve().is_relative_to(root)
-    p.parent.mkdir(parents=True,exist_ok=True)
-    return p
-if cmd=="rcat":
-    p=path(args[0])
-    data=sys.stdin.buffer.read()
-    print("notice: no JSON prefix",file=sys.stderr,flush=True)
-    if data==b"state":
-        with (root/"locked").open("w+b") as f:
-            lock_agent(f.fileno())
-            attempt=len(list(root.glob("attempt-*")))+1
-            (root/f"attempt-{attempt}").write_text(str(os.getpid()))
-            mode=(root/"mode").read_text()
-            if mode=="stall" or mode=="retry" and attempt<=2:
-                time.sleep(20)
-            for n in range(1,6):
-                if mode=="progress": time.sleep(.24)
-                print(json.dumps({"stats":{"bytes":n}}),file=sys.stderr,flush=True)
-    p.write_bytes(data)
-elif cmd=="cat":
-    p=path(args[0])
-    if not p.exists(): sys.exit(4)
-    if (root/"mode").read_text()=="partial":
-        sys.stdout.buffer.write(b"x")
-        sys.exit(1)
-    sys.stdout.buffer.write(p.read_bytes())
-elif cmd=="moveto":
-    src,dst=map(path,args[-2:])
-    if "--immutable" in args: assert not dst.exists()
-    if dst.name=="latest.json" and (root/"mode").read_text()=="move":
-        with (root/"moving").open("w+b") as f:
-            lock_agent(f.fileno())
-            (root/"renaming").touch()
-            time.sleep(20)
-    src.replace(dst)
-elif cmd=="deletefile":
-    path(args[0]).unlink(missing_ok=True)
-elif cmd=="lsjson":
-    base=path(args[-1])
-    print(json.dumps([{"Path":p.relative_to(base).as_posix(),"Size":p.stat().st_size}
-                      for p in base.rglob("*") if p.is_file()]))
-else:
-    raise AssertionError(cmd)
-"""
-
-
-def drive_at(root, mode):
-    script = root / "rclone.py"
-    script.write_text(RCLONE)
-    (root / "mode").write_text(mode)
-    return GDriveAdapter(RcloneTransport((PY, str(script))))
-
-
-def unlocked(path):
-    try:
-        with path.open("r+b") as f:
-            lock_agent(f.fileno())
-        return True
-    except OSError:
-        return False
-
-
-@pytest.mark.parametrize("mode", ["progress", "retry", "stall", "move"])
-def test_rclone_real_pipes_stderr_final_retries_and_revocation(tmp_path, mode):
-    drive = drive_at(tmp_path, mode)
-    with closing(LocalMaster(tmp_path, storage=drive)) as master:
-        master.create_grant(Grant("g", managed_output_prefix="gdrive://test/runs"))
-        spec = TaskSpec.parse(job(CKPT, stall_timeout_s=0.85, duration_s=14))
-        t = master.submit("g", spec)
-        try:
-            until((tmp_path / "attempt-1").exists)
-            if mode in ("stall", "move"):
-                marker = tmp_path / "locked"
-                if mode == "move":
-                    until((tmp_path / "renaming").exists)
-                    marker = tmp_path / "moving"
-                assert not unlocked(marker)
-                master.stop(t["run"])
-                until(lambda: unlocked(marker), timeout=3)
-                until(lambda: not list(tmp_path.rglob(".part-*")), timeout=3)
-                assert not list(tmp_path.rglob("latest.json"))
-                assert not master.status(t["run"])["checkpoint"]
-            else:
-                result = master.wait(t["run"])
-                assert result["task_result"] == "succeeded"
-                assert master.fetch(t["run"], result["checkpoint"]) == b"state"
-                assert len(list(tmp_path.glob("attempt-*"))) == (3 if mode == "retry" else 1)
-                assert drive.latest("gdrive://test/runs/" + t["task_lease"])["seq"] == 7
-                assert unlocked(tmp_path / "locked")
-        finally:
-            master.stop(t["run"])
-
-
-def test_real_drive_quoted_names_and_canonical_prune(tmp_path):
-    drive = drive_at(tmp_path, "normal")
-    ns = "gdrive://test/outputs"
-    keep = drive.put(ns, "output", 1, "file a", [b"ok"])
-    drive.put(ns, "output", 2, "file b", [b"remove"])
-    assert drive.prune(ns, frozenset({"GDRIVE://TEST/outputs/output/1/file a"})) == 1
-    assert b"".join(drive.get(keep.uri)) == b"ok"
-    with pytest.raises(ReadOnlyViolationError):
-        drive.transport.path("gdrive://C/windows")
-    assert canonical("s3://BUCKET/key") == "s3://bucket/key"
-    assert canonical(tmp_path.as_uri().replace("file://", "file://LOCALHOST")) == tmp_path.resolve()
-    with closing(LocalMaster(tmp_path, storage=drive)) as master:
-        with pytest.raises(ReadOnlyViolationError):
-            master.create_grant(Grant("bad", managed_output_prefix="."))
-        master.create_grant(Grant("g", readonly_roots=(ns,), managed_output_prefix="gdrive://test/runs"))
-        source = master.seal(keep.uri, "dataset")
-        duplicate = master.seal(drive.put(ns, "output", 3, "file a", [b"x"]).uri, "dataset")
-        with pytest.raises(OrchError, match="duplicate"):
-            master.submit("g", TaskSpec(("bad",), inputs=(source, duplicate)))
-        script = """import pathlib,os
-assert (pathlib.Path(os.environ["ML_INPUT_DIR"])/"file a").read_bytes()==b"ok"
-(pathlib.Path(os.environ["ML_OUTPUT_DIR"])/"sum #1").write_bytes(b"ok")
-"""
-        run = master.submit(
-            "g", TaskSpec.parse(job(script, inputs=[source], required_outputs=["sum #1"]))
-        )
-        result = master.wait(run["run"])
-        assert result["task_result"] == "succeeded" and set(result["outputs"]) == {"sum #1"}
 
 
 def reap(root, did):
@@ -297,7 +157,7 @@ def test_resume_obeys_limit(tmp_path):
             m.resume(second["run"])
 
 
-def test_no_wait_keeps_real_proxy_until_receipt(tmp_path):
+def test_no_wait_detached_receipt_after_reconcile(tmp_path):
     def cli(*args):
         output = subprocess.run(
             ["ml-orch-v2", "--root", str(tmp_path), "--json", *args],
@@ -313,6 +173,7 @@ def test_no_wait_keeps_real_proxy_until_receipt(tmp_path):
     assert first["phase"] == "running"
 
     def completed(t):
+        cli("reconcile")
         status = cli("run", "status", t["run"])
         if status["phase"] == "ended":
             assert status["task_result"] == "succeeded" and status["receipt"]
@@ -398,7 +259,7 @@ def test_watch_real_tls_eof_and_reconnect(tmp_path):
     failures = []
 
     class TLSInputs(LocalFSStorage):
-        def get(self, uri):
+        def stat(self, uri):
             if not failures:
                 # Feed OpenSSL an actual EOF during its handshake.
                 incoming = ssl.MemoryBIO()
@@ -411,7 +272,7 @@ def test_watch_real_tls_eof_and_reconnect(tmp_path):
                 except ssl.SSLEOFError as exc:
                     failures.append(exc)
                     raise
-            yield from super().get(uri)
+            return super().stat(uri)
 
     with closing(LocalMaster(tmp_path, storage=TLSInputs())) as master:
         master.create_grant(Grant("g", readonly_roots=(str(source),)))
@@ -484,7 +345,8 @@ if cmd=="colab":
         (root/args[2]).unlink(missing_ok=True)
 elif cmd=="ssh":
     session=root/sys.argv[sys.argv.index("--")+1].split("@")[1]
-    while session.exists(): time.sleep(.03)
+    assert session.exists()
+    (root/"remote-source").write_text(sys.stdin.read())
 elif cmd=="sbatch":
     if (root/"error").exists():
         print((root/"error").read_text(),file=sys.stderr)
@@ -508,19 +370,23 @@ def subprocess_provider(tmp_path):
     script.write_text(PROVIDER_CLI)
 
     def invoke(argv, *, input=None, timeout):
-        return run([PY, str(script), *argv], input=input, timeout=timeout)
+        return run(
+            [PY, str(script), *argv], input=str(input) if input is not None else None, timeout=timeout
+        )
 
     return invoke
 
 
-def test_colab_anonymous_and_late_named_recovery_real_cli(tmp_path):
+def test_colab_anonymous_and_late_named_recovery_real_cli(tmp_path, http_root):
     from ml_orch_v2.adapters.compute_colab import ColabAdapter
 
     backend = ColabAdapter(root=tmp_path / "slots", runner=subprocess_provider(tmp_path))
     balance = tmp_path / "balance"
     balance.write_text("100")
     with closing(LocalMaster(tmp_path, {"colab": backend})) as m:
-        m.create_grant(Grant("g", ("colab",), budgets={"CU": Budget()}))
+        m.create_grant(
+            Grant("g", ("colab",), managed_output_prefix=http_root + "/jobs", budgets={"CU": Budget()})
+        )
         spec = TaskSpec(("trainer",), duration_s=60)
         a = m.submit("g", spec)
         b = m.submit("g", spec)
@@ -532,8 +398,8 @@ def test_colab_anonymous_and_late_named_recovery_real_cli(tmp_path):
             assert m.db.one(DEV, did)["balance_after"] == 98.25
             m.extend(b["run"], 10)
             assert (
-                float((backend.root / b["device_lease"] / "1/stop_by").read_text())
-                == m.db.one(DEV, b["device_lease"])["stop_by"]
+                str(m.db.one(DEV, b["device_lease"])["stop_by"])
+                in (tmp_path / "remote-source").read_text()
             )
             balance.write_text("97")
             assert m.stop(a["run"])
@@ -560,7 +426,7 @@ def test_colab_anonymous_and_late_named_recovery_real_cli(tmp_path):
                 m.release(lease["device_lease_id"])
 
 
-def test_real_sbatch_failures_and_extension_refusal(tmp_path):
+def test_real_sbatch_failures_and_extension_refusal(tmp_path, http_root):
     from test_m2_backends_wf_mcp import assignment
 
     from ml_orch_v2.adapters.compute_slurm import SlurmAdapter
@@ -581,155 +447,10 @@ def test_real_sbatch_failures_and_extension_refusal(tmp_path):
         assert backend.release(f"d{i}").clean
     (tmp_path / "error").unlink()
     with closing(LocalMaster(tmp_path, {"slurm": backend})) as m:
-        m.create_grant(Grant("g", ("slurm",)))
+        m.create_grant(Grant("g", ("slurm",), managed_output_prefix=http_root + "/jobs"))
         t = m.submit("g", TaskSpec(("trainer",)))
         d = m.leases()[0]
         with pytest.raises(OrchError, match="wall time"):
             m.extend(t["run"], 5)
         assert m.leases()[0]["stop_by"] == d["stop_by"]
         assert m.stop(t["run"]) and not (tmp_path / "job").exists()
-
-
-def test_ssh_popen_ephemeral_port_and_live_deadline(tmp_path):
-    from test_m2_backends_wf_mcp import assignment
-
-    from ml_orch_v2.adapters.compute_ssh import SSHAdapter
-    from ml_orch_v2.adapters.remote import run, tunnel
-
-    script = tmp_path / "ssh.py"
-    script.write_text("""import sys,socket,time
-from pathlib import Path
-s=socket.socket()
-s.bind(("127.0.0.1",0))
-port=s.getsockname()[1]
-assert "127.0.0.1:0:127.0.0.1:8765" in sys.argv
-assert "ServerAliveInterval=30" in sys.argv and "ServerAliveCountMax=4" in sys.argv
-print(f"Allocated port {port} for remote forward to 127.0.0.1:8765",file=sys.stderr,flush=True)
-data=sys.stdin.read()
-assert f"http://127.0.0.1:{port}" in data
-Path(__file__).with_suffix(".ready").touch()
-time.sleep(10)
-""")
-    backend = SSHAdapter("target", (0,), "cpu", 16, 100, root=tmp_path)
-    slot = tmp_path / "d1/1"
-    slot.mkdir(parents=True)
-    tunnel(run, [PY, str(script)], "target", slot, assignment(backend.offer), time.time() + 8)
-    try:
-        until(script.with_suffix(".ready").exists)
-        backend.set_deadline("d1", 1, time.time() + 60)
-        time.sleep(0.3)
-        assert not (slot / "lost").exists()
-    finally:
-        backend.set_deadline("d1", 1, time.time() - 31)
-    until((slot / "lost").exists, timeout=3)
-
-
-def test_finalizing_active_upload_survives_heartbeat_cutoff(tmp_path):
-    drive = drive_at(tmp_path, "progress")
-    with closing(LocalMaster(tmp_path, storage=drive)) as m:
-        m.create_grant(Grant("g", managed_output_prefix="gdrive://test/runs"))
-        t = m.submit("g", TaskSpec.parse(job(CKPT, stall_timeout_s=8, heartbeat_timeout_s=2)))
-        until(
-            lambda: (
-                m.status(t["run"])["phase"] == "finalizing" and m.db.rows("SELECT * FROM active_uploads")
-            )
-        )
-        m.reconcile(now=time.time() + 4)
-        assert m.status(t["run"])["phase"] == "finalizing"
-        assert m.wait(t["run"])["checkpoint"] and not m.db.rows("SELECT * FROM active_uploads")
-
-
-class LocalClient(LocalProcessCompute):
-    def ensure(self, did, spec, *args):
-        self.issued = spec
-        return super().ensure(did, spec, *args)
-
-
-def test_real_http_read_failure_and_midbody_abort(tmp_path):
-    from urllib.parse import urlsplit
-
-    backend = LocalClient(tmp_path / "slots")
-    drive = drive_at(tmp_path, "normal")
-    data = "gdrive://test/data"
-    src = drive.put(data, "output", 1, "input", [b"initial"]).uri
-    with closing(LocalMaster(tmp_path, {"local": backend}, storage=drive)) as master:
-        master.create_grant(
-            Grant("g", readonly_roots=(data,), managed_output_prefix="gdrive://test/runs")
-        )
-        ref = master.seal(src, "dataset")
-        t = master.submit(
-            "g",
-            TaskSpec.parse(job("import time;print('running',flush=True);time.sleep(15)", inputs=[ref])),
-        )
-        spec = backend.issued
-        headers = {"X-Lease-Fence": spec.fence, "Authorization": "Bearer " + spec.token}
-        try:
-            until(lambda: "running" in master.logs(t["run"])["tail"])
-            drive.transport.delete(src)
-            with closing(http.client.HTTPConnection(urlsplit(spec.proxy_url).netloc, timeout=3)) as conn:
-                conn.request("GET", "/v1/in/" + ref, headers=headers)
-                assert conn.getresponse().status == 503
-            drive.put(data, "output", 1, "input", [b"initial"])
-            (tmp_path / "mode").write_text("partial")
-            with closing(http.client.HTTPConnection(urlsplit(spec.proxy_url).netloc, timeout=3)) as conn:
-                conn.request("GET", "/v1/in/" + ref, headers=headers)
-                response = conn.getresponse()
-                assert response.status == 200
-                with pytest.raises(http.client.IncompleteRead) as error:
-                    response.read()
-                assert error.value.partial == b"x"
-        finally:
-            master.stop(t["run"])
-
-
-@pytest.mark.parametrize("revoke", [True, False])
-def test_proxy_returns_exact_status_and_reaps_rcat(tmp_path, revoke):
-    from test_e2e_chaos_stress import request
-
-    backend = LocalClient(tmp_path / "slots")
-    drive = drive_at(tmp_path, "stall")
-    with closing(LocalMaster(tmp_path, {"local": backend}, storage=drive)) as m:
-        m.create_grant(Grant("g", managed_output_prefix="gdrive://test/runs"))
-        t = m.submit("g", TaskSpec.parse(job("import time;time.sleep(15)", stall_timeout_s=1.5)))
-        try:
-            with ThreadPoolExecutor(1) as pool:
-                future = pool.submit(request, backend.issued, "out/checkpoint/7?seq=7", b"state", "PUT")
-                until((tmp_path / "attempt-1").exists)
-                if revoke:
-                    m.stop(t["run"])
-                status, _ = future.result(timeout=5)
-                assert status == (403 if revoke else 504)
-                until(lambda: unlocked(tmp_path / "locked"), timeout=2)
-                assert not m.db.rows("SELECT * FROM active_uploads")
-                assert not list(tmp_path.rglob("latest.json"))
-        finally:
-            m.stop(t["run"])
-
-
-def test_agent_https_starts_tls_before_sending_credentials(tmp_path):
-    import socket
-
-    from ml_orch_v2.agent.node_agent import Agent
-
-    with socket.socket() as server, ThreadPoolExecutor(1) as pool:
-        server.bind(("127.0.0.1", 0))
-        server.listen(1)
-        server.settimeout(4)
-        url = f"https://127.0.0.1:{server.getsockname()[1]}"
-        agent = Agent(
-            {
-                "task": job(),
-                "token": "local-only",
-                "fence": "d:1:t",
-                "proxy_url": url,
-                "stop_by": time.time() + 10,
-            },
-            tmp_path,
-        )
-        future = pool.submit(agent.request, "heartbeat", {})
-        link, _ = server.accept()
-        with link:
-            hello = link.recv(4096)
-            assert hello.startswith(b"\x16\x03") and b"local-only" not in hello
-        with pytest.raises((ssl.SSLError, ConnectionError)):
-            future.result(timeout=5)

@@ -10,7 +10,7 @@ from http.client import HTTPException
 
 from .agent.node_agent import training_env
 from .master import GRANT, LocalMaster
-from .protocols import TreeCache, canonical, component, within
+from .protocols import TreeCache, component, within
 from .types import BudgetExceeded, CapacityUnavailable, Json, OrchError, ReadOnlyViolationError, TaskSpec
 
 WF = "SELECT * FROM workflows WHERE workflow_id=?"
@@ -47,7 +47,7 @@ class WorkflowEngine:
 
     def plan(self, grant_id: str, nodes: Json) -> Json:
         grant = self.db.one(GRANT, grant_id)
-        allowed = [canonical(r) for r in json.loads(grant["readonly_roots_json"])]
+        allowed = [self.master.storage.resolve(r) for r in json.loads(grant["readonly_roots_json"])]
         cache = TreeCache(self.master.storage)
         result = {}
         for name, template in nodes.items():
@@ -59,7 +59,7 @@ class WorkflowEngine:
                 spec["env"] = training_env(spec["env"])
             inputs = list(spec.get("inputs", []))
             for root in spec.pop("input_roots", []):
-                if not any(within(canonical(root), r) for r in allowed):
+                if not any(within(self.master.storage.resolve(root), r) for r in allowed):
                     raise ReadOnlyViolationError(root)
                 inputs.extend(obj.uri for obj in cache.list_tree(root))
             spec["inputs"] = list(dict.fromkeys(inputs))

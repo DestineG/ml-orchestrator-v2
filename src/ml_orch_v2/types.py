@@ -1,6 +1,6 @@
 """Wire values are plain JSON. Only the supervisor receives an EnsureSpec."""
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from typing import Any, Self
 
 type Json = dict[str, Any]
@@ -26,6 +26,18 @@ class CapacityUnavailable(OrchError):
 
 class PendingVerify(OrchError):
     code = "PENDING_VERIFY"
+
+
+class NoCompatibleAccess(OrchError):
+    code = "NO_COMPATIBLE_ACCESS"
+
+
+@dataclass(frozen=True)
+class ComputeCapabilities:
+    protocols: frozenset[str] = frozenset({"http", "gdrive", "posix"})
+    network_zones: frozenset[str] = frozenset({"internet"})
+    mounted_volumes: frozenset[str] = frozenset()
+    deadline_mode: str = "agent"
 
 
 class ReadOnlyViolationError(OrchError):
@@ -94,7 +106,7 @@ class TaskSpec:
     receipt_grace_s: float = 15
     env: dict[str, str] = field(default_factory=dict)
     input_stall_s: float = 120.0
-    heartbeat_interval_s: float = 2.0
+    heartbeat_interval_s: float = 15.0
     checkpoint_keep: int = 3
 
     def __post_init__(self) -> None:
@@ -145,9 +157,7 @@ class EnsureSpec:
     offer: Offer
     task: TaskSpec
     fence: str
-    token: str
-    proxy_url: str
-    files: tuple[Json, ...] = ()
+    access_plan: Json = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True)
@@ -178,14 +188,10 @@ class ReleaseResult:
 class ObjectMeta:
     uri: str
     size_bytes: int
-
-
-@dataclass(frozen=True)
-class PutResult(ObjectMeta):
-    sha256: str
-
-    def ref(self, kind: str) -> Json:
-        return asdict(self) | {"kind": kind}
+    sha256: str = ""
+    md5: str = ""
+    file_id: str = ""
+    etag: str = ""
 
 
 @dataclass(frozen=True)

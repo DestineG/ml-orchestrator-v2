@@ -18,20 +18,16 @@ from ml_orch_v2.adapters.compute_mock import MockCloudCompute
 from ml_orch_v2.adapters.compute_slurm import SlurmAdapter
 from ml_orch_v2.adapters.compute_ssh import SSHAdapter
 from ml_orch_v2.adapters.storage_gdrive import GDriveAdapter
-from ml_orch_v2.adapters.storage_local import LocalFSStorage
 from ml_orch_v2.master import TASK, LocalMaster
 from ml_orch_v2.mcp import handle
-from ml_orch_v2.protocols import TreeCache
 from ml_orch_v2.types import (
     Budget,
     CapacityUnavailable,
     EnsureSpec,
     Grant,
     HardwareNeeds,
-    ObjectMeta,
     OrchError,
     PendingVerify,
-    ReadOnlyViolationError,
     TaskSpec,
 )
 from ml_orch_v2.workflow import WorkflowEngine
@@ -42,7 +38,7 @@ class Commands:
         self.calls = []
         self.sessions = {"other"}
         self.jobs = {}
-        self.tunnel = threading.Event()
+        self.launched = threading.Event()
         self.done = threading.Event()
         self.reject = ""
         self.uncertain = False
@@ -68,9 +64,11 @@ class Commands:
                 self.sessions.discard(argv[3])
             self.done.set()
         elif argv[0] == "ssh":
-            if "-R" in argv:
-                self.tunnel.set()
-                self.done.wait(10)
+            assert "-R" not in argv
+            if "start_new_session=True" in input:
+                self.launched.set()
+            elif "print('running')" in input:
+                out = "running"
             else:
                 self.done.set()
         elif argv[0] == "sbatch":
@@ -92,7 +90,16 @@ class Commands:
 
 def assignment(offer):
     cmd = (sys.executable, "-c", "import time;time.sleep(10)")
-    return EnsureSpec(offer, TaskSpec(cmd), "d1:1:t1", "private-token", "http://127.0.0.1:8765")
+    return EnsureSpec(
+        offer,
+        TaskSpec(cmd),
+        "d1:1:t1",
+        {
+            "stores": [
+                {"driver": "posix", "access_token": "private-token", "reads": [], "namespace": "objects"}
+            ]
+        },
+    )
 
 
 @pytest.mark.parametrize("kind", ["local", "mock", "ssh", "colab", "slurm"])
@@ -118,9 +125,9 @@ def test_compute_contract(tmp_path, kind, monkeypatch):
         assert len(rows) == 1 and rows == adapter.inspect("d1")
         assert rows[0].backend_ref == first.backend_ref and rows[0].device_lease_id == "d1"
         if kind in {"ssh", "colab"}:
-            assert commands.tunnel.wait(2)
-            [(argv, script, _)] = commands.calls_for("ssh")
-            assert "127.0.0.1:0:127.0.0.1:8765" in argv
+            assert commands.launched.wait(2)
+            argv, script, _ = commands.calls_for("ssh")[0]
+            assert "-R" not in argv and "start_new_session=True" in script
             assert "private-token" not in str(argv) and "private-token" in script
             compile(script, "remote", "exec")
             if kind == "ssh":
@@ -131,7 +138,11 @@ def test_compute_contract(tmp_path, kind, monkeypatch):
         if kind == "slurm":
             [(argv, script, _)] = commands.calls_for("sbatch")
             assert first.backend_ref == "901" and not offer.reusable and "--time=9:59" in argv
-            assert "d1:1:t1" in script and "private-token" not in str(argv)
+            assert (
+                "d1:1:t1" in script.assignment
+                and "private-token" not in script
+                and "private-token" not in str(argv)
+            )
             compile(script.split("\n", 2)[2].rsplit("ML_ORCH_AGENT", 1)[0], "job", "exec")
             with pytest.raises(CapacityUnavailable):
                 adapter.ensure("d1", spec, now + 30, now + 600, reuse_device="d1")
@@ -165,12 +176,14 @@ def test_colab_fixed_shapes_banner_and_timeout(tmp_path, model):
     assert adapter.release("d1").clean
 
 
-def test_colab_503_fallback_and_late_release(tmp_path):
+def test_colab_503_fallback_and_late_release(tmp_path, http_root):
     commands = Commands()
     commands.reject = "A100"
     adapter = ColabAdapter(root=tmp_path / "slots", runner=commands)
     with closing(LocalMaster(tmp_path, {"colab": adapter})) as m:
-        m.create_grant(Grant("g", ("colab",), budgets={"CU": Budget(15)}))
+        m.create_grant(
+            Grant("g", ("colab",), managed_output_prefix=http_root + "/jobs", budgets={"CU": Budget(15)})
+        )
         run = m.submit("g", TaskSpec(("python", "test.py"), needs=HardwareNeeds(("A100", "L4"))))
         assert run["phase"] == "running" and m.leases()[0]["rate_per_hour"] == SHAPES["L4"][2]
         assert m.leases()[0]["balance_before"] == 1234.5
@@ -186,11 +199,11 @@ def test_colab_503_fallback_and_late_release(tmp_path):
     assert adapter.release("d1").clean and commands.sessions == {"other"}
 
 
-def test_slurm_queue_skips_heartbeat_and_verifies_cancel(tmp_path):
+def test_slurm_queue_skips_heartbeat_and_verifies_cancel(tmp_path, http_root):
     commands = Commands()
     backend = SlurmAdapter("A100", 64, 100, root=tmp_path / "jobs", runner=commands, partition="gpu")
     with closing(LocalMaster(tmp_path, {"slurm": backend})) as m:
-        m.create_grant(Grant("g", ("slurm",)))
+        m.create_grant(Grant("g", ("slurm",), managed_output_prefix=http_root + "/jobs"))
         task = m.submit("g", TaskSpec(("train",)))
         m.reconcile(time.time() + 300)
         assert m.status(task["run"])["phase"] == "queued"
@@ -202,78 +215,6 @@ def test_slurm_queue_skips_heartbeat_and_verifies_cancel(tmp_path):
         commands.linger = False
         m.reconcile()
         assert m.status(task["run"])["device_released"]
-
-
-class Drive:
-    def __init__(self):
-        self.objects = {}
-        self.listings = []
-        self.fail = False
-
-    def read(self, key):
-        if key not in self.objects:
-            raise FileNotFoundError(key)
-        yield self.objects[key]
-
-    def write(self, key, blocks, ack, cancel=None):
-        buf = bytearray()
-        for block in blocks:
-            buf.extend(block)
-            if ack:
-                ack(len(buf))
-        if self.fail and key.endswith("latest.json"):
-            raise OSError("interrupt")
-        self.objects[key] = bytes(buf)
-
-    def move(self, src, dst):
-        self.objects[dst] = self.objects.pop(src)
-
-    def delete(self, key):
-        self.objects.pop(key, None)
-
-    def tree(self, root):
-        self.listings.append(root)
-        return [ObjectMeta(k, len(v)) for k, v in self.objects.items() if k.startswith(root + "/")]
-
-
-@pytest.mark.parametrize("remote", [False, True])
-def test_storage_contract(tmp_path, remote):
-    store = GDriveAdapter(Drive()) if remote else LocalFSStorage()
-    ns = "gdrive://test/runs/a" if remote else str(tmp_path)
-    ack = []
-    refs = [store.put(ns, "checkpoint", n, "ckpt", [b"a", b"bc"], 3, ack.append) for n in (1, 4, 2)]
-    assert ack == [1, 3] * 3
-    assert b"".join(store.get(refs[1].uri)) == b"abc"
-    with pytest.raises(ValueError):
-        store.put(ns, "checkpoint", 4, "ckpt", [b"evil"])
-    with pytest.raises(ValueError):
-        store.put(ns, "checkpoint", 5, "ckpt", [b"truncated"], 30)
-    assert json.loads(b"".join(store.get(ns + "/latest.json")))["seq"] == 4
-    page = store.list(ns, limit=2)
-    assert len(page.objects) == 2 and len(store.list(ns, cursor=page.cursor).objects) == 1
-    assert store.prune(ns, frozenset({refs[0].uri})) == 1
-    assert len(store.list(ns).objects) == 2
-
-
-def test_drive_pointer_interruption_cache_and_readonly():
-    transport = Drive()
-    s = GDriveAdapter(transport, ["gdrive://test/data"])
-    ns = "gdrive://test/runs/task"
-    s.put(ns, "checkpoint", 1, "model", [b"ok"])
-    transport.fail = True
-    with pytest.raises(OSError):
-        s.put(ns, "checkpoint", 2, "model", [b"new"])
-    assert s.latest(ns)["seq"] == 1
-    assert not any(".part-" in uri for uri in transport.objects)
-    transport.fail = False
-    s.put(ns, "checkpoint", 2, "model", [b"new"])
-    assert s.latest(ns)["seq"] == 2
-    cache = TreeCache(s)
-    assert cache.list_tree(ns + "/") == cache.list_tree(ns) and len(transport.listings) == 1
-    with pytest.raises(ReadOnlyViolationError):
-        s.prune("gdrive://test/runs/../data", frozenset())
-    with pytest.raises(ReadOnlyViolationError):
-        s.put("gdrive://test/data", "output", 1, "x", [b"x"])
 
 
 def job(code, **kw):
@@ -343,31 +284,6 @@ def test_graph_validation_patch_and_retry(engine):
     assert engine.tick("w", wait=True)["status"] == "failed"
     engine.patch("w", "x", {"command": [sys.executable, "-c", "pass"]}, retry=True)
     assert engine.watch("w", interval=0.05)["status"] == "succeeded"
-
-
-def test_tree_single_pass_each_operation_and_drive_agent(tmp_path):
-    transport = Drive()
-    transport.objects["gdrive://test/data/train.txt"] = b"input"
-    store = GDriveAdapter(transport)
-    with closing(LocalMaster(tmp_path, storage=store)) as m:
-        m.create_grant(
-            Grant(
-                "g", readonly_roots=("gdrive://test/data",), managed_output_prefix="gdrive://test/runs"
-            )
-        )
-        e = WorkflowEngine(m)
-        spec = job(
-            "import os,pathlib; print((pathlib.Path(os.environ['ML_INPUT_DIR'])/'train.txt').read_text())",
-            input_roots=["gdrive://test/data"],
-        )
-        nodes = {"a": spec, "b": spec}
-        e.plan("g", nodes)
-        e.create("w", "g", nodes)
-        assert transport.listings == ["gdrive://test/data"] * 2
-        wf = e.watch("w", interval=0.05)
-        assert wf["status"] == "succeeded"
-        assert m.logs(wf["nodes"]["a"]["run"])["tail"].strip() == "input"
-        assert len(transport.listings) == 2
 
 
 def test_reconnect_backoff_and_permanent_error(engine, monkeypatch):
@@ -448,6 +364,7 @@ def test_mcp_stdio(tmp_path):
     responses = list(map(json.loads, proc.stdout.splitlines()))
     assert [r["id"] for r in responses] == [1, 2, 3, 4, 5, 6, 7, 8, None]
     assert responses[0]["result"]["protocolVersion"] == "2025-06-18"
+    assert len(responses[1]["result"]["tools"]) == 22
     assert {"run_submit", "wf_patch", "grant_create"} <= {
         t["name"] for t in responses[1]["result"]["tools"]
     }
@@ -468,7 +385,7 @@ def test_mcp_rejects_bad_arguments(engine):
     assert not engine.master.leases()
 
 
-def test_registry_and_slurm_callback_route(tmp_path):
+def test_registry_and_slurm_detached_job(tmp_path):
     (tmp_path / "targets.toml").write_text("""
 [colab]
 timeout=180
@@ -488,14 +405,13 @@ readonly_roots=["gdrive://test/inputs"]
 """)
     with closing(LocalMaster(tmp_path)) as m:
         assert set(m.compute) == {"local", "mock", "ssh", "slurm", "colab"}
-        assert isinstance(m.storage, GDriveAdapter)
+        assert isinstance(m.storages["gdrive"], GDriveAdapter)
         adapter = m.compute["slurm"]
         commands = Commands()
         adapter.runner = commands
         adapter.ensure("d1", assignment(adapter.offer), time.time() + 30, time.time() + 600)
         script = commands.calls_for("sbatch")[0][1]
-        assert "ssh -NT" in script and "127.0.0.1:$ML_FORWARD_PORT:127.0.0.1:8765" in script
-        assert 'kill "$SSH_PID"' in script and "-- login" in script
+        assert "ssh -NT" not in script and "ML_FORWARD_PORT" not in script
         assert adapter.release("d1").clean
 
 

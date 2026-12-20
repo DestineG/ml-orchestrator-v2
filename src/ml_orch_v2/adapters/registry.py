@@ -1,16 +1,27 @@
 """Read optional per-state-directory targets. Importing never contacts a provider."""
 
+import hashlib
 import tomllib
+from dataclasses import replace
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
-from ..protocols import ComputeAdapter, StorageAdapter, component
-from ..types import Json
+from ..protocols import (
+    ComputeAdapter,
+    StorageService,
+    canonical,
+    component,
+    join_uri,
+    within,
+)
+from ..types import Json, ObjectMeta, ReadOnlyViolationError
 from .compute_colab import ColabAdapter
 from .compute_local import LocalProcessCompute
 from .compute_mock import MockCloudCompute
 from .compute_slurm import SlurmAdapter
 from .compute_ssh import SSHAdapter
 from .storage_gdrive import GDriveAdapter
+from .storage_http import HTTPStorageAdapter
 from .storage_local import LocalFSStorage
 
 
@@ -27,13 +38,17 @@ def targets(root: Path, config: Json | None = None) -> dict[str, ComputeAdapter]
     config = config or {}
     kinds = ("colab", "ssh", "slurm")
     entries = {kind: {**config[kind], "type": kind} for kind in kinds if kind in config}
-    for name, options in config.get("targets", {}).items():
+    for name, options in [*config.get("targets", {}).items(), *config.get("compute", {}).items()]:
         if name in entries or name in result:
             raise ValueError(f"duplicate target {name}")
         entries[name] = options
     for name, options in entries.items():
         params = dict(options)
         kind = params.pop("type", None)
+        params.pop("forward_timeout_s", None)  # Legacy transport settings.
+        if kind == "slurm":
+            params.pop("submit_host", None)
+            params.pop("proxy_url", None)
         if kind not in kinds:
             raise ValueError(f"unknown target type {kind}")
         slot = root / component(name)
@@ -46,7 +61,85 @@ def targets(root: Path, config: Json | None = None) -> dict[str, ComputeAdapter]
     return result
 
 
-def storage_backend(config: Json) -> StorageAdapter:
+def storages(config: Json, root: Path = Path(".")) -> dict[str, StorageService]:
+    result: dict[str, StorageService] = {"local": LocalFSStorage()}
+    entries = dict(config.get("storage", {}))
     if "gdrive" in config:
-        return GDriveAdapter(**config["gdrive"])
-    return LocalFSStorage()
+        if "gdrive" in entries:
+            raise ValueError("duplicate storage gdrive")
+        entries["gdrive"] = config["gdrive"] | {"type": "gdrive"}
+    for name, entry in entries.items():
+        params = dict(entry)
+        kind = params.pop("type", params.pop("driver", ""))
+        if name in result or name != name.lower():
+            raise ValueError(f"invalid or duplicate storage {name}")
+        if kind in ("posix", "local"):
+            params["root"] = str((root / params["root"]).resolve())
+            result[name] = LocalFSStorage(storage_id=name, **params)
+        elif kind == "http":
+            if "root" in params:
+                params["base_url"] = params.pop("root")
+            result[name] = HTTPStorageAdapter(storage_id=name, **params)
+        elif kind == "gdrive":
+            result[name] = GDriveAdapter(storage_id=name, **params)
+        else:
+            raise ValueError(f"unknown storage type {kind}")
+    return result
+
+
+class StorageRegistry:
+    def __init__(self, services: dict[str, StorageService], root: Path):
+        self.services, self.root = services, root
+
+    def locate(self, uri: str) -> tuple[StorageService, str]:
+        path = canonical(uri)
+        if isinstance(path, str) and path.startswith("store://"):
+            u = urlsplit(path)
+            service = self.services[u.netloc]
+            base = service.root or (str(self.root) if service.driver == "posix" else "")
+            if not base:
+                raise ValueError("named storage requires an explicit root")
+            parts = [component(p) for p in unquote(u.path).split("/") if p]
+            resolved = canonical(join_uri(base, *parts)) if parts else canonical(base)
+            if not within(resolved, canonical(base)):
+                raise ReadOnlyViolationError(uri)
+            return service, str(resolved)
+        if isinstance(path, Path):
+            return self.services["local"], str(path)
+        for service in sorted(self.services.values(), key=lambda s: -len(s.root)):
+            if service.root and within(path, canonical(service.root)):
+                return service, path
+        u = urlsplit(path)
+        if u.scheme in ("http", "https"):
+            origin = f"{u.scheme}://{u.netloc}"
+            key = "http-" + hashlib.sha256(origin.encode()).hexdigest()[:20]
+            if key not in self.services:
+                self.services[key] = HTTPStorageAdapter(origin, key)
+            return self.services[key], path
+        if u.scheme == "gdrive":
+            if "gdrive" in self.services and not self.services["gdrive"].root:
+                return self.services["gdrive"], path
+            key = "gdrive-" + component(u.netloc)
+            if key not in self.services:
+                self.services[key] = GDriveAdapter(storage_id=key, remote=u.netloc)
+            return self.services[key], path
+        raise ReadOnlyViolationError(uri)
+
+    def resolve(self, uri: str) -> Path | str:
+        return canonical(self.locate(uri)[1])
+
+    def list_tree(self, root_uri: str) -> list[ObjectMeta]:
+        service, base = self.locate(root_uri)
+        result = []
+        for obj in service.list_tree(base):
+            if not within(canonical(obj.uri), canonical(base)):
+                raise ReadOnlyViolationError(obj.uri)
+            if root_uri.startswith("store://"):
+                relative = (
+                    Path(obj.uri).relative_to(base).as_posix()
+                    if service.driver == "posix"
+                    else unquote(obj.uri[len(base) :].lstrip("/"))
+                )
+                obj = replace(obj, uri=join_uri(root_uri, *relative.split("/")))
+            result.append(obj)
+        return result

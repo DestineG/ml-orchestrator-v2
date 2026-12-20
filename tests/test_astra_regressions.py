@@ -12,16 +12,14 @@ from dataclasses import asdict, replace
 from queue import Queue
 
 import pytest
-from test_e2e_chaos_stress import PY, job, request, until
-from test_m2_backends_wf_mcp import Commands, Drive, assignment
+from test_e2e_chaos_stress import PY, job, publish, until
+from test_m2_backends_wf_mcp import Commands, assignment
 from test_neon_regressions import subprocess_provider
 
 from ml_orch_v2.adapters.compute_colab import ColabAdapter
 from ml_orch_v2.adapters.compute_mock import MockCloudCompute
 from ml_orch_v2.adapters.compute_slurm import SlurmAdapter
 from ml_orch_v2.adapters.compute_ssh import SSHAdapter
-from ml_orch_v2.adapters.storage_gdrive import GDriveAdapter
-from ml_orch_v2.adapters.storage_local import LocalFSStorage
 from ml_orch_v2.agent import node_agent
 from ml_orch_v2.master import DEV, TASK, LocalMaster
 from ml_orch_v2.types import (
@@ -171,7 +169,7 @@ def test_late_ssh_release_cannot_clear_successor_owner(tmp_path):
     cleaned = []
 
     def runner(argv, *, input, timeout):
-        if "-R" not in argv:
+        if "start_new_session=True" not in input:
             cleaned.append(input)
             if len(cleaned) == 1:
                 overlap.wait()
@@ -344,65 +342,6 @@ def test_workflow_reserved_checkpoint(tmp_path):
             WorkflowEngine(master).create("w", "g", {"task": job(required_outputs=["checkpoint"])})
 
 
-@pytest.mark.parametrize("drive", [False, True], ids=["local", "drive"])
-def test_revoke_after_storage_ack_before_database_commit(tmp_path, drive):
-    staged = threading.Barrier(2, timeout=6)
-    resume = threading.Barrier(2, timeout=6)
-    transport = Drive()
-
-    class Paused(GDriveAdapter if drive else LocalFSStorage):
-        def put(self, *args, **kw):
-            result = super().put(*args, **kw)
-            if args[1] == "checkpoint":
-                staged.wait()
-                resume.wait()
-            return result
-
-    storage = Paused(transport) if drive else Paused()
-    provider = CapturingCloud(tmp_path / "slots", {"H100": "running"})
-    ns = "gdrive://test/runs" if drive else "runs"
-    with (
-        closing(LocalMaster(tmp_path, {"mock": provider}, storage=storage)) as m,
-        ThreadPoolExecutor(1) as pool,
-    ):
-        m.create_grant(Grant("g", ("mock",), budgets={"CU": Budget()}, managed_output_prefix=ns))
-        t = m.submit("g", TaskSpec(("train",)))
-        future = pool.submit(request, provider.assignment, "out/checkpoint/7?seq=7", b"weights", "PUT")
-        staged.wait()
-        assert not list(tmp_path.rglob("checkpoint/7/7"))
-        assert not any(uri.endswith("/checkpoint/7/7") for uri in transport.objects)
-        m.revoke("g")
-        resume.wait()
-        assert future.result(timeout=6)[0] == 403
-        assert m.db.one(TASK, t["run"])["latest_ckpt_ref"] is None
-        assert not m.db.rows("SELECT * FROM artifacts")
-        until(lambda: not list(tmp_path.rglob(".part-*")) and not transport.objects)
-        assert not list(tmp_path.rglob("latest.json"))
-        assert not any(uri.endswith("/latest.json") for uri in transport.objects)
-
-
-def test_drive_latest_visible_only_after_matching_sql_commit(tmp_path):
-    seen = []
-
-    class Observed(Drive):
-        def move(self, src, dst):
-            if dst.endswith("/latest.json"):
-                seen.append(
-                    m.db.rows(
-                        "SELECT seq FROM artifacts a JOIN task_leases t ON t.latest_ckpt_ref=a.artifact_ref"
-                    )
-                )
-            super().move(src, dst)
-
-    with closing(LocalMaster(tmp_path, storage=GDriveAdapter(Observed()))) as m:
-        m.create_grant(Grant("g", managed_output_prefix="gdrive://test/runs"))
-        spec = job(
-            "import os,pathlib;(pathlib.Path(os.environ['ML_CKPT_DIR'])/'ready/3').write_bytes(b'3')"
-        )
-        assert m.wait(m.submit("g", TaskSpec.parse(spec))["run"])["checkpoint"]
-        assert seen == [[{"seq": 3}]]
-
-
 def rpc_line(i, method, **params):
     return json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n"
 
@@ -509,8 +448,7 @@ def test_revoked_assignment_never_launches_trainer(tmp_path):
         )
         master.revoke("g")
         spec = provider.assignment
-        assert request(spec, "heartbeat", b"{}")[0] == 403
-        slot = tmp_path / "late"
+        slot = provider.root / spec.fence.split(":")[0] / "1"
         slot.mkdir()
         subprocess.run(
             [PY, "-I", node_agent.__file__],
@@ -569,7 +507,7 @@ def test_oom_requires_killed_exit_and_cgroup_evidence(tmp_path, code, kills, rea
     with cloud(tmp_path, provider) as m:
         t = m.submit("g", TaskSpec(("train",)))
         body = json.dumps({"exit_code": code, "memory": {"oom_kill": kills}}).encode()
-        assert request(provider.assignment, "receipt", body)[0] == 200
+        publish(provider.assignment, "terminal", oom_kill_baseline=0, **json.loads(body))
         provider.allocations[t["device_lease"]] = "finished"
         m.reconcile()
         assert m.status(t["run"])["reason"] == reason

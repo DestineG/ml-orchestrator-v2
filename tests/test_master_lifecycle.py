@@ -1,10 +1,9 @@
-import http.client
 import json
 import subprocess
 import sys
 import time
 from contextlib import closing
-from urllib.parse import urlsplit
+from pathlib import Path
 
 import pytest
 
@@ -91,7 +90,7 @@ def test_hotfix_resume_different_code(master):
     ]
 
 
-def test_warm_handoff_generation_and_stale_http_403(master, monkeypatch):
+def test_warm_handoff_generation_and_stale_status(master, monkeypatch):
     provider = master.compute["local"]
     ensure = provider.ensure
     assignments = []
@@ -118,16 +117,13 @@ def test_warm_handoff_generation_and_stale_http_403(master, monkeypatch):
     assert master.db.one(DEV, did)["stop_by"] == before["stop_by"]
     with pytest.raises(StaleLease):
         master.stop(first["run"])
-    old = assignments[0]
-    conn = http.client.HTTPConnection(urlsplit(old.proxy_url).netloc, timeout=3)
-    conn.request(
-        "PUT",
-        "/v1/out/checkpoint/1?seq=1",
-        b"stale",
-        {"Authorization": "Bearer " + old.token, "X-Lease-Fence": old.fence},
+    ns = Path(assignments[1].access_plan["stores"][0]["namespace"])
+    ns.mkdir(parents=True, exist_ok=True)
+    (ns / "terminal.json").write_text(
+        json.dumps({"fence": assignments[0].fence, "exit_code": 42, "ts": time.time()})
     )
-    assert conn.getresponse().status == 403
-    conn.close()
+    master.reconcile()
+    assert master.status(second["run"])["phase"] == "running"
     assert master.wait(second["run"])["task_result"] == "succeeded"
 
 

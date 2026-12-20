@@ -10,13 +10,16 @@ import subprocess
 import sys
 import threading
 import time
-from collections import deque
-from collections.abc import Callable
-from contextlib import closing, suppress
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager, suppress
+from io import BytesIO
+from multiprocessing.connection import Listener
 from pathlib import Path
 from subprocess import DEVNULL, PIPE, STDOUT, Popen
-from typing import Any, TypedDict
-from urllib.parse import quote, urlsplit
+from tempfile import mkstemp
+from typing import Any, BinaryIO, TypedDict
+from urllib.parse import quote, urljoin, urlsplit
 
 type Json = dict[str, Any]
 Streams = TypedDict("Streams", {"stdin": int, "stdout": int, "stderr": int})
@@ -76,9 +79,10 @@ class Checkpoints:
             try:
                 self.send(*item)
             except ERRORS as exc:
-                print("checkpoint warning:", exc, file=sys.stderr, flush=True)
+                print("checkpoint warning:", type(exc).__name__, file=sys.stderr, flush=True)
                 with self.cv:
-                    if isinstance(exc, OSError) and exc.errno in (400, 403):
+                    permanent = isinstance(exc, (ValueError, FileNotFoundError))
+                    if permanent or getattr(exc, "errno", 0) in (400, 403):
                         continue
                     retry = self.deadline is None or time.time() + 0.25 < self.deadline
                     if not self.pending and retry:
@@ -122,7 +126,8 @@ def launch(command: list[str], root: Path, env: Json) -> tuple[Popen[bytes], Cal
     if sys.platform == "win32":
         import ctypes
 
-        proc = Popen(command, cwd=cwd, env=env, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP, **io)
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        proc = Popen(command, cwd=cwd, env=env, creationflags=flags, **io)
         kernel = ctypes.WinDLL("kernel32")
         kernel.CreateJobObjectW.restype = ctypes.c_void_p
         job = ctypes.c_void_p(kernel.CreateJobObjectW(None, None))
@@ -167,10 +172,8 @@ def launch(command: list[str], root: Path, env: Json) -> tuple[Popen[bytes], Cal
     return proc, kill
 
 
-def redact(data: bytes | bytearray | str, token: str = "") -> str:
+def redact(data: bytes | bytearray | str) -> str:
     text = data if isinstance(data, str) else data.decode(errors="replace")
-    if token:
-        text = text.replace(token, "[REDACTED]")
     return re.sub(
         r"""(?i)(token|secret|password|api[-_]?key|access_key|authorization)["']?\s*[:=]\s*"""
         r"""(?:(?:bearer|basic)\s+)?(?:"[^"\n]*"?|'[^'\n]*'?|[^\s,;]+)""",
@@ -179,80 +182,224 @@ def redact(data: bytes | bytearray | str, token: str = "") -> str:
     )
 
 
+DRIVE = "https://www.googleapis.com"
+
+
+@contextmanager
+def request(
+    method: str,
+    url: str,
+    token: str,
+    timeout: float,
+    body: bytes | BinaryIO | None = None,
+    headers: dict[str, str] | None = None,
+) -> Iterator[http.client.HTTPResponse]:
+    u = urlsplit(url)
+    if u.scheme not in ("http", "https"):
+        raise ValueError("invalid storage URL")
+    client = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+    auth = {"Authorization": "Bearer " + token} if token else {}
+    with closing(client(u.netloc, timeout=max(0.01, timeout))) as conn:
+        conn.request(
+            method, (u.path or "/") + ("?" + u.query if u.query else ""), body, auth | (headers or {})
+        )
+        with conn.getresponse() as r:
+            if r.status == 404:
+                raise FileNotFoundError("object not found")
+            if not (200 <= r.status < 300 or r.status == 308 and method == "PUT"):
+                raise OSError(r.status, "storage request failed")
+            yield r
+
+
+# Serialize only publication of a particular path, never the streaming transfer.
+_COMMITS = tuple(threading.Lock() for _ in range(64))
+
+
+def atomic_copy(path: Path, src: BinaryIO, size: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.parent.resolve() != path.parent or path.is_symlink():
+        raise ValueError("unsafe destination")
+    fd, temp = mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as tmp:
+            while size is None or size > 0:
+                block = src.read(min(size or BLOCK, BLOCK))
+                if not block:
+                    if size:
+                        raise ConnectionError("short write")
+                    break
+                tmp.write(block)
+                if size is not None:
+                    size -= len(block)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            evict(tmp.fileno(), tmp.tell())
+        with _COMMITS[hash(path) % 64]:
+            for retry in range(40):
+                try:
+                    os.replace(temp, path)
+                    return
+                except PermissionError:
+                    if retry == 39 or os.name != "nt":
+                        raise
+                    time.sleep(0.01)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def drive_put(plan: Json, name: str, src: BinaryIO, size: int, timeout: float) -> str:
+    ids = plan.setdefault("ids", {})
+    file = ids.get(name)
+    base = plan.get("api_base", DRIVE) + "/upload/drive/v3/files"
+    url = base + ("/" + file if file else "") + "?uploadType=resumable"
+    meta = {} if file else {"name": name, "parents": [plan["write_folder_id"]]}
+    headers = {"Content-Type": "application/json", "X-Upload-Content-Length": str(size)}
+    method = "PATCH" if file else "POST"
+    body = json.dumps(meta).encode()
+    with request(method, url, plan["access_token"], timeout, body, headers) as r:
+        session = urljoin(url, r.getheader("Location") or "")
+        if urlsplit(session)[:2] != urlsplit(url)[:2] or session == url:
+            raise ValueError("invalid upload session")
+    offset = 0
+    probe = False
+    last = time.monotonic()
+    while True:
+        src.seek(offset)
+        block = b"" if probe else src.read(16 << 20)
+        span = f"{offset}-{offset + len(block) - 1}" if block else "*"
+        try:
+            headers = {"Content-Range": f"bytes {span}/{size}"}
+            with request("PUT", session, plan["access_token"], timeout, block, headers) as r:
+                if r.status != 308:
+                    ids[name] = json.load(r)["id"]
+                    return str(ids[name])
+                ack = r.getheader("Range")
+                end = int(ack.rsplit("-", 1)[1]) + 1 if ack else 0
+                if end > offset:
+                    offset, last = end, time.monotonic()
+                probe = False
+        except ERRORS:
+            probe = True
+        if time.monotonic() - last >= timeout:
+            raise TimeoutError("Drive upload stalled")
+        if probe:
+            time.sleep(0.1)
+
+
+def endpoint(plan: Json, uri: str, method: str) -> tuple[str, str]:
+    urls = plan.get("urls", {})
+    url = urls.get(method + " " + uri, urls.get(uri, uri))
+    return url, plan.get("access_token", "") if url == uri else ""
+
+
+def download(plan: Json, item: Json, path: Path, timeout: float) -> None:
+    for delay in (0.2, 1, 0):
+        try:
+            if plan["driver"] == "posix":
+                with Path(item["uri"]).open("rb") as src:
+                    atomic_copy(path, src)
+            else:
+                url, token = endpoint(plan, item["uri"], "GET")
+                if plan["driver"] == "gdrive":
+                    base = plan.get("api_base", DRIVE)
+                    url = f"{base}/drive/v3/files/{quote(item['file_id'], safe='')}?alt=media"
+                n = path.stat().st_size if path.exists() else 0
+                headers = {"Range": f"bytes={n}-"} if n else {}
+                if item.get("etag"):
+                    headers["If-Match"] = item["etag"]
+                with request("GET", url, token, timeout, headers=headers) as r:
+                    if r.status == 206 and not (r.getheader("Content-Range") or "").startswith(
+                        f"bytes {n}-"
+                    ):
+                        raise ValueError("bad range")
+                    with path.open("ab" if r.status == 206 else "wb") as dest:
+                        while block := r.read1(BLOCK):
+                            dest.write(block)
+                        dest.flush()
+                        evict(dest.fileno(), dest.tell())
+            if path.stat().st_size != item["size_bytes"]:
+                raise OSError("short input")
+            algorithm = "sha256" if item.get("sha256") else "md5"
+            if digest := item.get(algorithm):
+                with path.open("rb") as f:
+                    actual = hashlib.file_digest(f, algorithm).hexdigest()
+                if actual != digest:
+                    path.unlink()
+                    raise ValueError("input digest mismatch")
+            path.chmod(0o444)
+            return
+        except ERRORS:
+            if not delay:
+                raise
+            time.sleep(delay)
+
+
+def upload(plan: Json, name: str, data: Path | bytes, timeout: float) -> Json:
+    if isinstance(data, Path) and (not data.is_file() or data.resolve() != data):
+        raise ValueError("missing or unsafe output")
+    size = len(data) if isinstance(data, bytes) else data.stat().st_size
+    meta: Json = {"size_bytes": size}
+    with BytesIO(data) if isinstance(data, bytes) else data.open("rb") as src:
+        if isinstance(data, Path):
+            meta["sha256"] = hashlib.file_digest(src, "sha256").hexdigest()
+            src.seek(0)
+        if plan["driver"] == "posix":
+            atomic_copy(Path(plan["namespace"]) / name, src, size)
+        elif plan["driver"] == "http":
+            url, token = endpoint(
+                plan, plan["namespace"].rstrip("/") + "/" + quote(name, safe=""), "PUT"
+            )
+            with request("PUT", url, token, timeout, src, {"Content-Length": str(size)}) as response:
+                if response.status == 308:
+                    raise ValueError("incomplete PUT")
+        else:
+            meta["file_id"] = drive_put(plan, name, src, size, timeout)
+    return meta
+
+
 class Agent:
     def __init__(self, config: Json, slot: Path):
         self.slot, self.root = slot, slot / "sandbox"
-        self.config, self.spec, self.stop_by = config, config["task"], config["stop_by"]
+        self.spec, self.stop_by = config["task"], config["stop_by"]
+        self.fence = config["fence"]
+        self.stores = config["access_plan"]["stores"]
+        self.target = next(p for p in self.stores if p["namespace"])
         self.env = environment(self.root, self.spec.get("env"))
         self.grace = min(120, self.spec.get("receipt_grace_s", 15))
-        self.upload_timeout = max(30, self.spec.get("stall_timeout_s", 120))
-        self.logs: deque[bytes] = deque(maxlen=64)
+        self.timeout = self.spec.get("stall_timeout_s", 120)
         self.stop = threading.Event()
         self.kill: Callable[[], None] | None = None
+        self.tail = b""
+        self.latest: Json = {}
+        self.baseline = telemetry().get("oom_kill", 0)
+        self.phase = "preparing"
 
-    def request(self, route: str, data: Json | Path, timeout: float = 3) -> Json:
-        cfg = self.config
-        url = urlsplit(cfg["proxy_url"])
-        headers = {"Authorization": "Bearer " + cfg["token"], "X-Lease-Fence": cfg["fence"]}
-        client = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
-        with closing(client(url.netloc, timeout=timeout)) as conn:
-            if isinstance(data, Path) and route.startswith("in/"):
-                conn.request("GET", "/v1/" + route, headers=headers)
-            elif isinstance(data, Path):
-                if not data.is_file() or data.resolve() != data:
-                    raise ValueError("unsafe output")
-                headers["Content-Length"] = str(data.stat().st_size)
-                with data.open("rb") as src:
-                    conn.request("PUT", "/v1/" + route, src, headers)
-                # Only the proxy sees storage ACKs. It enforces inactivity after send.
-                if conn.sock:
-                    conn.sock.settimeout(max(0.001, self.stop_by - time.time()))
-            else:
-                body = json.dumps(data, ensure_ascii=False).encode()
-                conn.request("POST", "/v1/" + route, body, headers)
-            response = conn.getresponse()
-            if response.status != 200:
-                raise OSError(response.status, route)
-            if isinstance(data, Path) and route.startswith("in/"):
-                digest = hashlib.sha256()
-                with data.open("xb") as dest:
-                    while chunk := response.read(BLOCK):
-                        digest.update(chunk)
-                        dest.write(chunk)
-                    dest.flush()
-                    evict(dest.fileno(), dest.tell())
-                return {"sha256": digest.hexdigest()}
-            return dict(json.loads(response.read()))
-
-    def heartbeat(self) -> None:
-        reply = self.request("heartbeat", telemetry())
-        if reply["generation"] != int(self.config["fence"].split(":")[1]) or reply["stop"]:
-            self.stop.set()
-        self.stop_by = reply["stop_by"]
-
-    def prepare(self, item: Json | None) -> None:
-        path = self.root / item["dir"] / item["name"] if item else None
-        for delay in (1, 4, 0):
-            try:
-                if not item or not path:
-                    return self.heartbeat()
-                reply = self.request("in/" + item["ref"], path, self.spec.get("input_stall_s", 120))
-                if reply["sha256"] != item["sha256"]:
-                    raise ValueError("input digest mismatch")
-                path.chmod(0o444)
-                return
-            except ERRORS as exc:
-                if path and not isinstance(exc, FileExistsError):
-                    path.unlink(missing_ok=True)
-                if not delay or getattr(exc, "errno", None) in (400, 403) or self.stop.wait(delay):
-                    raise
+    def refresh(self) -> None:
+        address = None if os.name == "nt" else str(self.slot / "refresh")
+        with Listener(address, family="AF_PIPE" if os.name == "nt" else "AF_UNIX") as listener:
+            if not address:
+                (self.slot / "endpoint").write_text(listener.address)
+            while True:
+                with listener.accept() as conn:
+                    msg = json.loads(conn.recv_bytes())
+                    for plan in self.stores:
+                        if msg["storage_id"] == plan["storage_id"]:
+                            plan["access_token"] = msg["access_token"]
 
     def guard(self) -> None:
         early = self.spec.get("graceful_stop_s")
         window = early if early is not None else min(60, max(1, (self.stop_by - time.time()) * 0.1))
         sentinel = Path(self.env["ML_STOP_FILE"])
         release = self.slot.parent / "release"
+        channel = self.slot / "control.json"
         while True:
+            with suppress(OSError, ValueError):
+                if channel.exists():
+                    msg = json.loads(channel.read_bytes())
+                    if msg.get("fence", self.fence) == self.fence:
+                        self.stop_by = max(self.stop_by, float(msg.get("stop_by", 0)))
+                        if msg.get("stop"):
+                            self.stop.set()
             end = self.stop.wait(0.05) or release.exists() or time.time() >= self.stop_by
             if end or (time.time() >= self.stop_by - window and not sentinel.exists()):
                 with suppress(OSError):
@@ -264,55 +411,80 @@ class Agent:
             time.sleep(min(window, max(0, self.stop_by - time.time())))
         if self.kill:
             self.kill()
-        time.sleep(self.grace + (0 if release.exists() else max(0, self.stop_by - time.time())))
+        time.sleep(self.grace)
         (self.slot / "lost").touch()
         os._exit(1)
 
-    def stream_logs(self) -> None:
-        token, partial = self.config["token"], b""
-        while not self.stop.wait(0 if self.logs else 0.1):
-            data = b"".join(self.logs.popleft() for _ in range(min(2, len(self.logs))))
-            if data:
-                combined = partial + data
-                text = redact(combined, token)[len(redact(partial, token)) :]
-                partial = combined.rsplit(b"\n", 1)[-1][-TAIL:]
-                with suppress(Exception):
-                    self.request("logs", {"text": text}, 1)
+    def publish(self, name: str, **fields: Any) -> None:
+        doc = dict(
+            fence=self.fence,
+            phase=self.phase,
+            ts=time.time(),
+            memory=telemetry(),
+            oom_kill_baseline=self.baseline,
+            latest_ckpt=self.latest,
+            **fields,
+        )
+        limit = TAIL if name == "terminal" else 4096
+        text = redact(self.tail).encode()[-limit:].decode(errors="ignore")
+        while True:
+            data = json.dumps(doc | {"tail": text}, ensure_ascii=False).encode()
+            if name == "terminal" or len(data) < 8192:
+                break
+            if not text:
+                raise ValueError("oversized status")
+            text = text[512:]
+        upload(self.target, name + ".json", data, self.grace)
 
-    def deliver(self, route: str, data: Json | Path) -> None:
-        output = isinstance(data, Path)
-        end = time.monotonic() + (self.stop_by - time.time() if output else self.grace)
-        retries, delay = (5, 1.0) if output else (0, 0.1)
-        while (left := end - time.monotonic()) > 0 and not (output and self.stop.is_set()):
-            try:
-                self.request(route, data, min(left, self.upload_timeout if output else self.grace))
-                return
-            except (OSError, ValueError, http.client.HTTPException) as exc:
-                if getattr(exc, "errno", None) in (400, 403):
-                    return
-                if output and (not retries or isinstance(exc, (ValueError, FileNotFoundError))):
-                    return
-                retries -= 1
-                time.sleep(max(0, min(delay, end - time.monotonic())))
-                delay = min(16 if output else 1, 2 * delay)
+    def monitor(self) -> None:
+        interval = self.spec.get("heartbeat_interval_s", 15)
+        delay = min(0.5, interval)
+        while not self.stop.is_set():
+            with suppress(*ERRORS):
+                self.publish("status")
+            self.stop.wait(delay)
+            delay = interval
 
     def checkpoint(self, seq: int, file: Path) -> None:
-        self.request(f"out/checkpoint/{quote(file.name)}?seq={seq}", file, self.upload_timeout)
-        if file.parent.resolve() == file.parent:
-            for ready in file.parent.iterdir():
-                if ready.name.isdecimal() and int(ready.name) <= seq and ready.is_file():
-                    with suppress(OSError):
-                        ready.unlink()
+        if seq <= self.latest.get("seq", 0):
+            return
+        meta = upload(self.target, f"ckpt-{seq}", file, self.timeout) | {"seq": seq, "name": file.name}
+        upload(
+            self.target, "latest.json", json.dumps(meta | {"fence": self.fence}).encode(), self.timeout
+        )
+        self.latest = meta
+        if file.parent.resolve() != file.parent:
+            return
+        for ready in file.parent.iterdir():
+            if ready.name.isdecimal() and int(ready.name) <= seq:
+                with suppress(OSError):
+                    ready.unlink()
+
+    def outputs(self) -> list[Json]:
+        outputs = []
+        for name in self.spec["required_outputs"]:
+            for delay in (0.2, 0.5, 1, 2, 0):
+                left = self.stop_by - time.time()
+                if left <= 0 or self.stop.is_set():
+                    break
+                try:
+                    meta = upload(
+                        self.target, "out-" + name, self.root / "out" / name, min(left, self.timeout)
+                    )
+                    outputs.append(meta | {"name": name})
+                    break
+                except (ValueError, FileNotFoundError):
+                    break
+                except ERRORS:
+                    self.stop.wait(min(delay, left))
+        return outputs
 
     def run(self) -> None:
-        def monitor() -> None:
-            while not self.stop.wait(self.spec.get("heartbeat_interval_s", 2.0)):
-                with suppress(Exception):
-                    self.heartbeat()
-
-        for job in (self.guard, monitor, self.stream_logs):
+        for job in (self.guard, self.monitor):
             threading.Thread(target=job, daemon=True).start()
-        tail, code, gap = b"", -1, False
+        if any(p["driver"] == "gdrive" for p in self.stores):
+            threading.Thread(target=self.refresh, daemon=True).start()
+        code, gap = -1, False
         queue = Checkpoints(self.checkpoint)
 
         def scan() -> None:
@@ -320,22 +492,27 @@ class Agent:
                 if file.name.isdecimal() and file.is_file():
                     queue.offer(int(file.name), file)
 
+        def stage(pair: tuple[Json, Json]) -> None:
+            plan, item = pair
+            path = self.root / item["dir"] / item["name"]
+            download(plan, item, path, self.spec.get("input_stall_s", 120))
+
         try:
-            for item in (*self.config["files"], None):
-                self.prepare(item)
+            with ThreadPoolExecutor(4) as pool:
+                list(pool.map(stage, ((p, i) for p in self.stores for i in p["reads"])))
             for folder in ("code", "inputs", "resume"):
                 (self.root / folder).chmod(0o555)
-            if self.stop.is_set() or time.time() >= self.stop_by:
-                return
+            released = (self.slot.parent / "release").exists()
+            if released or self.stop.is_set() or time.time() >= self.stop_by:
+                raise ValueError("stopped")
+            self.phase = "running"
             proc, self.kill = launch(self.spec["command"], self.root, self.env)
 
             def drain() -> None:
-                nonlocal tail
                 assert proc.stdout
                 with proc.stdout as output:
                     while block := os.read(output.fileno(), 8192):
-                        tail = (tail + block)[-TAIL:]
-                        self.logs.append(block)
+                        self.tail = (self.tail + block)[-2 * TAIL :]
 
             reader = threading.Thread(target=drain, daemon=True)
             reader.start()
@@ -347,21 +524,28 @@ class Agent:
             self.kill = None
             reader.join(3)
             gap = reader.is_alive()
+            scan()
         except ERRORS as exc:
-            tail, gap = tail + str(exc).encode(), True
+            self.tail += type(exc).__name__.encode()
+            gap = True
         finally:
             if self.kill:
                 self.kill()
-            text = redact(tail[-TAIL:], self.config["token"])
-            receipt = {"exit_code": code, "log_gap": gap, "memory": telemetry(), "tail": text}
-            while len(text.encode()) > TAIL or len(json.dumps(receipt).encode()) > 2 * TAIL:
-                receipt["tail"] = text = text[1024:]
-            self.deliver("receipt", receipt)
-        scan()
-        if code == 0 and not self.stop.is_set():
-            for i, name in enumerate(self.spec["required_outputs"], 1):
-                self.deliver(f"out/output/{quote(name)}?seq={i}", self.root / "out" / name)
-        queue.finish(deadline=self.stop_by)
+        self.phase = "finalizing"
+        outputs = self.outputs() if code == 0 else []
+        queue.finish(
+            deadline=min(self.stop_by, time.time() + self.grace) if self.stop.is_set() else self.stop_by
+        )
+        self.phase = "ended"
+        end = time.monotonic() + self.grace
+        while True:
+            try:
+                self.publish("terminal", exit_code=code, log_gap=gap, outputs=outputs)
+                return
+            except ERRORS:
+                if time.monotonic() >= end:
+                    return
+                time.sleep(0.2)
 
 
 def lock_agent(fd: int) -> None:
@@ -376,13 +560,22 @@ def lock_agent(fd: int) -> None:
 
 
 if __name__ == "__main__":
+    if sys.platform == "linux":
+        import ctypes
+
+        if ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) != 0:
+            raise OSError("cannot disable dumps")
     slot = Path.cwd().resolve()
     # The OS drops this lock even on a hard kill. Publish only once locked.
     fd = os.open(slot / "alive", os.O_RDWR | os.O_CREAT)
     lock_agent(fd)
+    if sys.platform == "linux":
+        (slot / "birth").write_text(Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19])
     os.write(fd, f"@{os.getpid()}".encode())
     try:
-        Agent(json.load(sys.stdin), slot).run()
+        with os.fdopen(int(sys.argv[1])) if len(sys.argv) > 1 else sys.stdin as stream:
+            assignment = json.load(stream)
+        Agent(assignment, slot).run()
     finally:
         root = slot / "sandbox"
 

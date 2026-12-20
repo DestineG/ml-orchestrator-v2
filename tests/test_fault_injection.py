@@ -1,7 +1,6 @@
 import json
 import subprocess
 import sys
-import threading
 import time
 from contextlib import closing
 from dataclasses import replace
@@ -9,7 +8,6 @@ from dataclasses import replace
 import pytest
 
 from ml_orch_v2.adapters.compute_mock import MockCloudCompute
-from ml_orch_v2.adapters.storage_local import LocalFSStorage
 from ml_orch_v2.master import DEV, LocalMaster, costs
 from ml_orch_v2.types import Budget, Grant, HardwareNeeds, ReleaseResult, TaskSpec
 
@@ -141,74 +139,7 @@ def test_mlo08_pending_becomes_visible_without_second_ensure(cloud):
     assert len(m.leases()) == 1
 
 
-class Blocked(LocalFSStorage):
-    def __init__(self):
-        self.started = threading.Event()
-        self.unblock = threading.Event()
-        self.tries = 0
-
-    def put(self, namespace, kind, seq, name, stream, size_bytes=None, on_ack=None):
-        if kind == "checkpoint":
-            self.tries += 1
-            if self.tries == 1:
-                self.started.set()
-                self.unblock.wait(5)
-        return super().put(namespace, kind, seq, name, stream, size_bytes, on_ack)
-
-
-@pytest.mark.parametrize("stop", [False, True])
-def test_mlo11_stall_retry_no_stop_and_release_priority(tmp_path, stop):
-    storage = Blocked()
-    script = """
-import os,time,pathlib
-f=pathlib.Path(os.environ['ML_CKPT_DIR'])/'ready/1'
-f.write_bytes(b'checkpoint')
-time.sleep(1.2)
-assert not pathlib.Path(os.environ['ML_STOP_FILE']).exists()
-"""
-    with closing(LocalMaster(tmp_path, storage=storage)) as m:
-        m.create_grant(Grant("g"))
-        t = m.submit("g", TaskSpec((sys.executable, "-c", script), stall_timeout_s=0.2, duration_s=10))
-        try:
-            assert storage.started.wait(3)
-            if stop:
-                m.stop(t["run"])
-                deadline = time.monotonic() + 3
-                while m.leases() and time.monotonic() < deadline:
-                    time.sleep(0.05)
-                    m.reconcile()
-                assert not m.leases() and m.status(t["run"])["task_result"] == "stopped"
-            else:
-                result = m.wait(t["run"])
-                assert result["task_result"] == "succeeded"
-                assert result["checkpoint"] and storage.tries == 2
-        finally:
-            storage.unblock.set()
-
-
-def test_mlo01_receipt_bypasses_blocked_checkpoint(tmp_path):
-    storage = Blocked()
-    cmd = (
-        sys.executable,
-        "-c",
-        "import os,pathlib,time; (pathlib.Path(os.environ['ML_CKPT_DIR'])/'ready/1').write_bytes(b'x');time.sleep(.4);raise SystemExit(3)",
-    )
-    with closing(LocalMaster(tmp_path, storage=storage)) as m:
-        m.create_grant(Grant("g"))
-        t = m.submit("g", TaskSpec(cmd, duration_s=10))
-        try:
-            assert storage.started.wait(3)
-            deadline = time.monotonic() + 1.5
-            while not m.status(t["run"])["receipt"] and time.monotonic() < deadline:
-                time.sleep(0.02)
-            assert m.status(t["run"])["exit_code"] == 3
-            assert not m.status(t["run"])["checkpoint"]
-        finally:
-            storage.unblock.set()
-        assert m.wait(t["run"])["task_result"] == "failed"
-
-
-def test_independent_agent_deadline_without_proxy(tmp_path):
+def test_independent_agent_deadline_without_master(tmp_path):
     m = LocalMaster(tmp_path)
     m.create_grant(Grant("g"))
     t = m.submit(
@@ -249,27 +180,6 @@ def test_missing_heartbeats_override_running_backend(tmp_path, master_timeout, o
         assert not backend.inspect()
 
 
-def test_final_checkpoint_drains_past_two_seconds(tmp_path):
-    storage = Blocked()
-    cmd = (
-        sys.executable,
-        "-c",
-        "import os,pathlib; (pathlib.Path(os.environ['ML_CKPT_DIR'])/'ready/1').write_bytes(b'final')",
-    )
-    with closing(LocalMaster(tmp_path, storage=storage)) as m:
-        m.create_grant(Grant("g"))
-        run = m.submit("g", TaskSpec(cmd, duration_s=10))["run"]
-        try:
-            assert storage.started.wait(3)
-            time.sleep(2.3)
-            m.reconcile()
-            assert m.status(run)["phase"] == "finalizing"
-        finally:
-            storage.unblock.set()
-        result = m.wait(run)
-        assert m.fetch(run, result["checkpoint"]) == b"final"
-
-
 def test_graceful_stop_file_precedes_deadline(tmp_path):
     script = """
 import os,time,pathlib
@@ -285,32 +195,6 @@ print(time.time())
         result = m.wait(run["run"])
         assert result["task_result"] == "succeeded"
         assert 0.4 < deadline - float(m.logs(run["run"])["tail"]) <= 1.6
-
-
-def test_deadline_kill_and_receipt_retry(tmp_path, monkeypatch):
-    storage = LocalFSStorage()
-    put = storage.put
-    attempts = []
-
-    def flaky(ns, kind, *args):
-        if kind == "receipt":
-            attempts.append(time.time())
-            if len(attempts) < 3:
-                raise OSError("retry")
-        return put(ns, kind, *args)
-
-    monkeypatch.setattr(storage, "put", flaky)
-    with closing(LocalMaster(tmp_path, storage=storage)) as m:
-        m.create_grant(Grant("g"))
-        run = m.submit(
-            "g",
-            TaskSpec(
-                (sys.executable, "-c", "import time;time.sleep(30)"), duration_s=1.5, receipt_grace_s=3
-            ),
-        )
-        result = m.wait(run["run"])
-        assert len(attempts) == 3 and attempts[0] >= m.db.one(DEV, run["device_lease"])["stop_by"]
-        assert result["receipt"] and result["exit_code"] != 0 and result["device_released"]
 
 
 def test_release_terminates_wedged_local_supervisor(tmp_path):

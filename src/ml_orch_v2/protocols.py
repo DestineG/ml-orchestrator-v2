@@ -1,52 +1,40 @@
 import builtins
 import posixpath
 import re
-import threading
-from collections.abc import Callable, Iterable, Iterator
-from contextvars import ContextVar
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import quote, unquote, urlsplit
 from urllib.request import url2pathname
 
 from .types import (
+    ComputeCapabilities,
     EnsureResult,
     EnsureSpec,
     HardwareNeeds,
     InspectResult,
+    Json,
     ListPage,
+    NoCompatibleAccess,
     ObjectMeta,
     Offer,
-    PutResult,
     ReadOnlyViolationError,
     ReleaseResult,
 )
 
-type Ack = Callable[[int], None]
+SMALL = 1 << 20
 
 
-class UploadGuard:
-    """One transfer's progress callback, publication fence and cancellation signal."""
-
-    def __init__(self, ack: Ack, check: Callable[[], None]):
-        self.ack, self.check = ack, check
-        self.cancel = threading.Event()
-        self.install: Callable[[], None] | None = None
-        self.discard: Callable[[], None] | None = None
-        self.publish: Callable[[], None] | None = None
-        self.committed = threading.Event()
-        self.published = threading.Event()
-
-    def __call__(self, count: int) -> None:
-        self.ack(count)
-        self.check()
-
-
-# Scoped to the proxy transfer thread. Storage wrappers may decorate on_ack.
-staging: ContextVar[UploadGuard | None] = ContextVar("staging", default=None)
+def small(data: bytes) -> bytes:
+    if len(data) >= SMALL:
+        raise ValueError("control object must be smaller than 1 MiB")
+    return data
 
 
 class ComputeAdapter(Protocol):
+    capabilities: ComputeCapabilities
+
+    def send_control(self, did: str, gen: int, payload: Json) -> None: ...
     def offers(self, needs: HardwareNeeds) -> list[Offer]: ...
     def ensure(
         self,
@@ -60,23 +48,120 @@ class ComputeAdapter(Protocol):
     def release(self, device_lease_id: str, backend_ref: str | None = None) -> ReleaseResult: ...
 
 
-class StorageAdapter(Protocol):
-    def get(self, uri: str) -> Iterator[bytes]: ...
-    def put(
+class StorageService(Protocol):
+    storage_id: str
+    root: str
+    protocols: frozenset[str]
+    reachable_from: frozenset[str]
+    driver: str
+
+    def compatible(self, caps: ComputeCapabilities) -> bool: ...
+    def stat(self, uri: str) -> ObjectMeta: ...
+    def seal(self, uri: str) -> ObjectMeta: ...
+    def bind(
         self,
-        namespace: str,
-        kind: str,
-        seq: int,
-        name: str,
-        stream: Iterable[bytes],
-        size_bytes: int | None = None,
-        on_ack: Ack | None = None,
-    ) -> PutResult: ...
+        task_lease_id: str,
+        read_items: list[Json],
+        write_namespace: str | None,
+        expires_at: float,
+        compute_caps: ComputeCapabilities,
+    ) -> Json: ...
+    def delete(self, uri: str) -> None: ...
+    def read_small(self, uri: str) -> bytes: ...
+    def put_small(self, uri: str, data: bytes) -> None: ...
+    def list_tree(self, root_uri: str) -> list[ObjectMeta]: ...
+    def prune(self, namespace: str, keep_uris: frozenset[str]) -> int: ...
     def list(
         self, namespace: str, kind: str | None = None, cursor: str | None = None, limit: int = 100
     ) -> ListPage: ...
-    def list_tree(self, root_uri: str) -> builtins.list[ObjectMeta]: ...
-    def prune(self, namespace: str, keep_uris: frozenset[str]) -> int: ...
+
+
+class Service:
+    """Shared offer and namespace checks. Concrete drivers supply metadata and authorization."""
+
+    driver: str
+
+    def __init__(
+        self,
+        storage_id: str,
+        root: str,
+        reachable_from: Iterable[str],
+        readonly_roots: Iterable[str] = (),
+    ):
+        self.storage_id = component(storage_id)
+        self.root = str(canonical(root)) if root else ""
+        self.protocols = frozenset({self.driver})
+        self.reachable_from = frozenset(reachable_from)
+        self.readonly = tuple(map(canonical, readonly_roots))
+
+    def compatible(self, caps: ComputeCapabilities) -> bool:
+        return self.driver in caps.protocols and bool(self.reachable_from & caps.network_zones)
+
+    def check(self, uri: str, write: bool = False) -> str:
+        path = canonical(uri)
+        if (self.root and not within(path, canonical(self.root))) or (
+            write and any(overlaps(path, r) for r in self.readonly)
+        ):
+            raise ReadOnlyViolationError(uri)
+        return str(path)
+
+    def bind(
+        self,
+        task_lease_id: str,
+        read_items: list[Json],
+        write_namespace: str | None,
+        expires_at: float,
+        compute_caps: ComputeCapabilities,
+    ) -> Json:
+        if not self.compatible(compute_caps):
+            raise NoCompatibleAccess(self.storage_id)
+        for item in read_items:
+            self.check(item["uri"])
+        ns = self.check(write_namespace, True) if write_namespace else None
+        return {
+            "driver": self.driver,
+            "storage_id": self.storage_id,
+            "task_lease_id": task_lease_id,
+            "reads": read_items,
+            "namespace": ns,
+            "expires_at": expires_at,
+        }
+
+    def stat(self, uri: str) -> ObjectMeta:
+        raise NotImplementedError
+
+    def seal(self, uri: str) -> ObjectMeta:
+        meta = self.stat(uri)
+        if meta.size_bytes < 0 or not (meta.sha256 or meta.md5 or meta.etag):
+            raise ValueError("object has no verifiable metadata")
+        return meta
+
+    def list_tree(self, root_uri: str) -> list[ObjectMeta]:
+        raise NotImplementedError
+
+    def delete(self, uri: str) -> None:
+        raise NotImplementedError
+
+    def prune(self, namespace: str, keep_uris: frozenset[str]) -> int:
+        root = self.check(namespace, True)
+        keep = {canonical(u) for u in keep_uris}
+        removed = 0
+        for obj in self.list_tree(root):
+            if not within(canonical(obj.uri), canonical(root)):
+                raise ReadOnlyViolationError(obj.uri)
+            if canonical(obj.uri) not in keep:
+                self.delete(self.check(obj.uri, True))
+                removed += 1
+        return removed
+
+    def list(
+        self, namespace: str, kind: str | None = None, cursor: str | None = None, limit: int = 100
+    ) -> ListPage:
+        objs = self.list_tree(join_uri(namespace, component(kind)) if kind else namespace)
+        start = int(cursor or 0)
+        return ListPage(
+            objs[start : start + limit], str(start + limit) if start + limit < len(objs) else None
+        )
 
 
 def canonical(uri: str) -> Path | str:
@@ -87,7 +172,7 @@ def canonical(uri: str) -> Path | str:
     if parts.scheme == "file":
         host = "" if authority in ("", "localhost") else "//" + authority
         return Path(url2pathname(host + parts.path)).resolve()
-    if parts.query or parts.fragment or "\\" in parts.netloc:
+    if parts.username is not None or parts.query or parts.fragment or "\\" in parts.netloc:
         raise ReadOnlyViolationError(uri)
     path = posixpath.normpath("/" + unquote(parts.path).replace("\\", "/").lstrip("/"))
     return f"{parts.scheme}://{authority}{quote(path, safe='/@:+=,')}"
@@ -132,7 +217,7 @@ def component(name: str) -> str:
 
 class GuardedStorage:
     def __init__(
-        self, adapter: StorageAdapter, managed_output_prefix: str, readonly_roots: Iterable[str] = ()
+        self, adapter: StorageService, managed_output_prefix: str, readonly_roots: Iterable[str] = ()
     ):
         self.adapter = adapter
         self.root = canonical(managed_output_prefix)
@@ -144,37 +229,31 @@ class GuardedStorage:
             raise ReadOnlyViolationError(namespace)
         return str(path)
 
-    def put(
+    def put_small(self, uri: str, data: bytes) -> None:
+        self.adapter.put_small(self.writable(uri), small(data))
+
+    def bind(
         self,
-        namespace: str,
-        kind: str,
-        seq: int,
-        name: str,
-        stream: Iterable[bytes],
-        size_bytes: int | None = None,
-        on_ack: Ack | None = None,
-    ) -> PutResult:
-        ns = self.writable(namespace)
-        self.writable(join_uri(ns, component(kind), str(seq), component(name)))
-        return self.adapter.put(ns, kind, seq, name, stream, size_bytes, on_ack)
+        tid: str,
+        items: list[Json],
+        namespace: str | None,
+        expires_at: float,
+        caps: ComputeCapabilities,
+    ) -> Json:
+        return self.adapter.bind(
+            tid, items, self.writable(namespace) if namespace else None, expires_at, caps
+        )
 
     def prune(self, namespace: str, keep_uris: frozenset[str]) -> int:
         return self.adapter.prune(self.writable(namespace), keep_uris)
 
-    def get(self, uri: str) -> Iterator[bytes]:
-        return self.adapter.get(uri)
 
-    def list_tree(self, root_uri: str) -> builtins.list[ObjectMeta]:
-        return self.adapter.list_tree(root_uri)
-
-    def list(
-        self, namespace: str, kind: str | None = None, cursor: str | None = None, limit: int = 100
-    ) -> ListPage:
-        return self.adapter.list(namespace, kind, cursor, limit)
+class TreeSource(Protocol):
+    def list_tree(self, root_uri: str) -> list[ObjectMeta]: ...
 
 
 class TreeCache:
-    def __init__(self, storage: StorageAdapter):
+    def __init__(self, storage: TreeSource):
         self.storage = storage
         self.cache: dict[str, list[ObjectMeta]] = {}
 

@@ -1,7 +1,6 @@
 """Process-boundary and adversarial tests. Commands target only private tmp_path state."""
 
 import ast
-import http.client
 import json
 import os
 import subprocess
@@ -14,10 +13,9 @@ from dataclasses import replace
 from graphlib import CycleError
 from pathlib import Path
 from queue import Queue
-from urllib.parse import urlsplit
 
 import pytest
-from test_m2_backends_wf_mcp import Commands, Drive, assignment
+from test_m2_backends_wf_mcp import Commands, assignment
 
 from ml_orch_v2.adapters.compute_colab import ColabAdapter
 from ml_orch_v2.adapters.compute_mock import MockCloudCompute
@@ -125,7 +123,7 @@ def test_cli_real_lifecycle(tmp_path):
     assert cli("reconcile") == []
     assert sum(e["event_type"] == "dispatch" for e in cli("events")) == 5
     assert cli("events", "--after", str(cli("events")[-1]["event_id"])) == []
-    # Keep the proxy owner alive while sibling CLIs extend and stop its running task.
+    # Keep a synchronous caller waiting while sibling CLIs extend and stop its running task.
     spec = job("import time; print('active',flush=True); time.sleep(20)")
     with subprocess.Popen(
         [*prefix, "run", "submit", "g", json.dumps(spec)], stdout=subprocess.PIPE
@@ -314,12 +312,28 @@ def cloud(tmp_path, monkeypatch):
         integrity(m)
 
 
-def request(s, route, data=b"", method="POST"):
-    headers = {"X-Lease-Fence": s.fence, "Authorization": "Bearer " + s.token}
-    with closing(http.client.HTTPConnection(urlsplit(s.proxy_url).netloc, timeout=10)) as conn:
-        conn.request(method, "/v1/" + route, data, headers)
-        response = conn.getresponse()
-        return response.status, json.loads(response.read())
+def publish(s, kind, **data):
+    from ml_orch_v2.agent.node_agent import upload
+
+    plan = s.access_plan["stores"][0]
+    upload(plan, kind + ".json", json.dumps({"ts": time.time(), "fence": s.fence, **data}).encode(), 3)
+
+
+def checkpoint(s, seq):
+    import hashlib
+
+    from ml_orch_v2.agent.node_agent import upload
+
+    data = str(seq).encode()
+    upload(s.access_plan["stores"][0], f"ckpt-{seq}", data, 3)
+    publish(
+        s,
+        "latest",
+        seq=seq,
+        name=str(seq),
+        size_bytes=len(data),
+        sha256=hashlib.sha256(data).hexdigest(),
+    )
 
 
 def test_eight_masters_wal_duplicate_distinct_and_parallel_reap(cloud):
@@ -372,14 +386,17 @@ def test_race_release_stop_heartbeat_upload_receipt(cloud, monkeypatch):
                 if i == 1:
                     return m.release(did)
                 if i == 2:
-                    return request(s, "receipt", b'{"exit_code":0,"tail":"done"}')[0]
-                if i < 5:
-                    return request(s, "heartbeat", b'{"oom":0}')[0]
-                return request(s, f"out/checkpoint/{i}?seq={i}", b"X" * 1024, "PUT")[0]
+                    publish(s, "terminal", exit_code=0, tail="done")
+                elif i < 5:
+                    publish(s, "status", memory={"oom": 0})
+                else:
+                    checkpoint(s, i)
+                m.logs(t["run"])
 
             statuses = list(pool.map(race, range(8)))
-            assert statuses[:2] == [True, True] and set(statuses[2:]) <= {200, 403}
-            assert request(s, "heartbeat", b"{}")[0] == 403
+            assert statuses[:2] == [True, True]
+            publish(s, "terminal", exit_code=0)
+            m.reconcile()
             result = m.status(t["run"])
             assert result["device_released"] and result["task_result"] == "stopped"
             assert m.db.one(TASK, t["run"])["token_revoked"]
@@ -393,7 +410,7 @@ def test_eight_way_handoff_and_stale_requests(cloud):
     with ThreadPoolExecutor(8) as pool:
         for gen in range(1, ROUNDS + 1):
             old = issued[f"{did}:{gen}:{t['task_lease']}"]
-            assert request(old, "receipt", b'{"exit_code":0}')[0] == 200
+            publish(old, "terminal", exit_code=0)
             m.compute["mock"].allocations[did] = "finished"
             m.reconcile()
             assert m.status(t["run"])["task_result"] == "succeeded"
@@ -413,14 +430,10 @@ def test_eight_way_handoff_and_stale_requests(cloud):
             t = latest[0]
 
             def stale(i, old=old):
-                if i % 2:
-                    return request(old, "out/checkpoint/1?seq=1", b"stale", "PUT")
-                return request(old, "heartbeat", b"{}")
+                checkpoint(old, i + 1)
+                m.reconcile()
 
-            assert all(
-                code == 403 and body["error"] == StaleLease.code
-                for code, body in pool.map(stale, range(8))
-            )
+            list(pool.map(stale, range(8)))
             assert m.status(t["run"])["phase"] == "running" and not m.status(t["run"])["checkpoint"]
     assert m.stop(t["run"])
 
@@ -431,20 +444,15 @@ def test_reverse_sequence_concurrent_retention(cloud):
     s = next(iter(issued.values()))
 
     def upload(i):
-        status, data = request(s, f"out/checkpoint/{i}?seq={i}", str(i).encode(), "PUT")
-        assert status == 200 and (data.get("ref") or data.get("superseded"))
+        checkpoint(s, i)
+        m.logs(t["run"])
 
     highest = 8 * ROUNDS
+    for seq in range(highest - 2, highest + 1):
+        upload(seq)
     with ThreadPoolExecutor(8) as pool:
-        list(pool.map(upload, range(highest, 0, -1)))
-    assert request(s, "out/checkpoint/1?seq=1", b"1", "PUT") == (200, {"superseded": True})
-    pointer = json.loads(next(m.root.rglob("latest.json")).read_bytes())
-    assert pointer["seq"] == highest
-    assert (
-        Path(pointer["uri"]).read_bytes()
-        == m.fetch(t["run"], m.status(t["run"])["checkpoint"])
-        == str(highest).encode()
-    )
+        list(pool.map(upload, range(highest - 3, 0, -1)))
+    assert m.fetch(t["run"], m.status(t["run"])["checkpoint"]) == str(highest).encode()
     rows = m.db.rows("SELECT seq,uri FROM artifacts ORDER BY seq DESC")
     assert [r["seq"] for r in rows] == [highest, highest - 1, highest - 2]
     assert all(Path(r["uri"]).exists() for r in rows)
@@ -586,69 +594,16 @@ def test_missed_heartbeat_without_provider_exit(cloud):
     m, issued = cloud
     t = m.submit("g", TaskSpec(("noop",), heartbeat_timeout_s=5))
     s = next(iter(issued.values()))
-    assert request(s, "heartbeat", b"{}")[0] == 200
+    publish(s, "status")
+    m.reconcile()
     ts = m.db.one(TASK, t["run"])["last_heartbeat_at"]
     m.reconcile(ts + 4.9)
     assert m.leases()
     m.reconcile(ts + 5.1)
     assert not m.leases() and m.logs(t["run"])["log_gap"]
-    assert request(s, "heartbeat", b"{}")[0] == 403
-
-
-@pytest.mark.parametrize("stall", [False, True], ids=["long-progress", "zero-byte-stall"])
-def test_checkpoint_watchdog_in_real_agent(tmp_path, stall):
-    timeout = 0.5
-    attempts = []
-    acks = []
-    retried = threading.Event()
-    drained = threading.Event()
-
-    class Delayed(LocalFSStorage):
-        def put(self, ns, kind, seq, name, stream, size_bytes=None, on_ack=None):
-            if kind != "checkpoint":
-                return super().put(ns, kind, seq, name, stream, size_bytes, on_ack)
-            attempts.append(time.monotonic())
-            if len(attempts) > 1:
-                retried.set()
-            if stall and len(attempts) == 1:
-                # No reads or ACKs until the client has actually started another PUT.
-                try:
-                    retried.wait(4)
-                    return super().put(ns, kind, seq, name, stream, size_bytes, on_ack)
-                finally:
-                    drained.set()
-
-            def blocks():
-                for b in b"".join(stream):
-                    if not stall:
-                        time.sleep(0.17)
-                    yield bytes([b])
-
-            def ack(n):
-                on_ack(n)
-                acks.append(n)
-
-            return super().put(ns, kind, seq, name, blocks(), size_bytes, ack)
-
-    with closing(LocalMaster(tmp_path, storage=Delayed())) as m:
-        m.create_grant(Grant("g"))
-        payload = b"0123456789ab"
-        cmd = CKPT.replace("b'state'", repr(payload))
-        if not stall:
-            cmd += "; import time;time.sleep(2.5);assert not pathlib.Path(os.environ['ML_STOP_FILE']).exists()"
-        t = m.submit("g", TaskSpec.parse(job(cmd, stall_timeout_s=timeout)))
-        result = m.wait(t["run"])
-        if stall:
-            assert drained.wait(5) and len(attempts) == 2
-            assert attempts[1] - attempts[0] >= timeout
-        else:
-            assert time.monotonic() - attempts[0] > 3 * timeout and len(attempts) == 1
-        assert acks == list(range(1, len(payload) + 1))
-        assert result["task_result"] == "succeeded" and result["checkpoint"]
-        assert m.fetch(t["run"], result["checkpoint"]) == payload
-        assert not list(tmp_path.rglob(".part-*"))
-        warnings = next(tmp_path.rglob("warnings.log")).read_text()
-        assert warnings.count("checkpoint warning") == int(stall)
+    publish(s, "status")
+    m.reconcile()
+    assert not m.leases()
 
 
 def test_redaction_stream_receipt_and_events(tmp_path):
@@ -674,44 +629,20 @@ time.sleep(1.4)
         result = m.wait(run)
         assert result["task_result"] == "succeeded"
         events = m.db.events(run=run)
-        live = "".join(
-            json.loads(e["payload_json"])["entry"]["text"] for e in events if e["event_type"] == "logs"
-        )
+        assert "superprivate" not in json.dumps(events)
         receipt = m.fetch(run, result["receipt"]).decode()
-        for data in [live, receipt, m.logs(run)["tail"], json.dumps(events)]:
+        for data in [receipt, m.logs(run)["tail"]]:
             assert "ready" in data and "superprivate" not in data
             assert data.count("[REDACTED]") >= 6
 
 
-def test_proxy_redacts_untrusted_diagnostics(cloud, monkeypatch):
-    m, issued = cloud
-    t = m.submit("g", TaskSpec(("noop",)))
-    s = next(iter(issued.values()))
-    message = f"warning api_key=superprivate {s.token}"
-    assert request(s, "logs", json.dumps({"text": message}).encode())[0] == 200
-    code, data = request(s, "receipt", json.dumps({"exit_code": 1, "tail": message}).encode())
-    assert code == 200
-
-    def fail(did):
-        raise OSError("provider secret=superprivate")
-
-    monkeypatch.setattr(m.compute["mock"], "inspect", fail)
-    m.reconcile()
-    for content in [
-        m.logs(t["run"])["tail"],
-        m.fetch(t["run"], data["ref"]).decode(),
-        json.dumps(m.db.events()),
-    ]:
-        assert "warning" in content and "superprivate" not in content and s.token not in content
-    assert m.stop(t["run"])
-
-
 @pytest.mark.parametrize("drive", [False, True], ids=["local", "drive"])
 def test_write_and_prune_canonical_boundaries(tmp_path, drive):
-    transport = Drive()
+    from ml_orch_v2.protocols import component
+
     base = "gdrive://test" if drive else str(tmp_path)
     managed, ro = base + "/runs", base + "/runs/Frozen"
-    store = GDriveAdapter(transport) if drive else LocalFSStorage()
+    store = GDriveAdapter() if drive else LocalFSStorage()
     guard = GuardedStorage(store, managed, [ro])
     bad = [
         base + "/runs-other",
@@ -742,15 +673,13 @@ def test_write_and_prune_canonical_boundaries(tmp_path, drive):
             bad.append(managed + "/fRoZeN/child")
     for ns in bad:
         with pytest.raises(ReadOnlyViolationError):
-            guard.put(ns, "checkpoint", 1, "weights", [b"bad"])
+            guard.put_small(ns, b"bad")
         with pytest.raises(ReadOnlyViolationError):
             guard.prune(ns, frozenset())
     for name in ("", "..", "/absolute", r"..\file", "sub/../file", "C:alt", "file:extra", "null\x00"):
         with pytest.raises(ReadOnlyViolationError):
-            guard.put(managed + "/safe", "output", 1, name, [b"bad"])
-    assert not transport.objects and not transport.listings
-    safe = guard.put(managed + "/Frozen2", "output", 1, "ok", [b"ok"])
-    assert b"".join(guard.get(safe.uri)) == b"ok"
+            component(name)
+    assert guard.writable(managed + "/Frozen2")
 
 
 def test_local_symlink_namespace_file_and_pointer(tmp_path):
@@ -771,63 +700,26 @@ def test_local_symlink_namespace_file_and_pointer(tmp_path):
     with pytest.raises(ReadOnlyViolationError):
         guard.prune(str(link), frozenset())
     with pytest.raises(ReadOnlyViolationError):
-        guard.put(str(link / "deeper"), "output", 1, "escape", [b"bad"])
+        guard.put_small(str(link / "deeper"), b"bad")
     path = managed / "output/1"
     path.mkdir(parents=True)
     (path / "name").symlink_to(blob)
     with pytest.raises(ReadOnlyViolationError):
-        guard.put(str(managed), "output", 1, "name", [b"bad"])
+        guard.put_small(str(path / "name"), b"bad")
     (managed / "latest.json").symlink_to(blob)
     with pytest.raises(ReadOnlyViolationError):
-        guard.put(str(managed), "checkpoint", 1, "weights", [b"bad"])
-    with pytest.raises(ReadOnlyViolationError):
-        guard.prune(str(managed), frozenset())
+        guard.put_small(str(managed / "latest.json"), b"bad")
+    assert guard.prune(str(managed), frozenset()) == 0
     assert blob.read_bytes() == b"untouched" and list(ro.iterdir()) == [blob]
-
-
-def test_drive_transport_traversal_and_late_checkpoint():
-    from ml_orch_v2.types import ObjectMeta
-
-    class Shortcuts(Drive):
-        def tree(self, root):
-            return super().tree(root) + [ObjectMeta(root + "/%2e%2e/Frozen/secret", 5)]
-
-    drive = Shortcuts()
-    ns = "gdrive://test/data/runs"
-    ro = "gdrive://test/data/Frozen"
-    drive.objects[ro + "/secret"] = b"never"
-    adapter = GDriveAdapter(drive, [ro])
-    with pytest.raises(ReadOnlyViolationError):
-        adapter.put("GDRIVE://test/data/frozen", "output", 1, "test", [b"X"])
-    started, finish = threading.Event(), threading.Event()
-
-    def late():
-        started.set()
-        assert finish.wait(5)
-        yield b"old"
-
-    with ThreadPoolExecutor(2) as pool:
-        future = pool.submit(adapter.put, ns, "checkpoint", 1, "a", late())
-        assert started.wait(3)
-        newest = adapter.put(ns, "checkpoint", 5, "a", [b"current"])
-        finish.set()
-        old = future.result()
-    assert adapter.latest(ns)["seq"] == 5
-    assert adapter.prune(ns, frozenset()) == 1
-    assert old.uri not in drive.objects and drive.objects[newest.uri] == b"current"
-    assert drive.objects[ro + "/secret"] == b"never"
-    assert all(".part-" not in name for name in drive.objects)
 
 
 def assignment_from_stdin(source):
     # Parse, never execute the remote program. Values must be literal JSON data.
     tree = ast.parse(source)
-    writes = [
-        n for n in tree.body if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "sys.stdin"
+    (stmt,) = [
+        n for n in ast.walk(tree) if isinstance(n, ast.Call) and ast.unparse(n.func) == "out.write"
     ]
-    (stmt,) = writes
-    assert ast.unparse(stmt.value.func) == "io.StringIO"
-    return json.loads(ast.literal_eval(stmt.value.args[0]))
+    return json.loads(ast.literal_eval(stmt.args[0]))
 
 
 def test_colab_failure_then_l4_quoted_literal(tmp_path):
@@ -848,10 +740,12 @@ def test_colab_failure_then_l4_quoted_literal(tmp_path):
     cmds.reject = ""
     try:
         adapter.ensure("d2", replace(spec, fence="d2:1:t2"), now + 5, now + 30)
-        assert cmds.tunnel.wait(3)
+        assert cmds.launched.wait(3)
         create = [c for c in cmds.calls if c[0][:2] == ["colab", "new"]]
         assert len(create) == 2 and all(0 < c[2] <= 30 and "--high-mem" not in c[0] for c in create)
-        assert all(payload not in str(argv) and spec.token not in str(argv) for argv, _, _ in cmds.calls)
+        assert all(
+            payload not in str(argv) and "private-token" not in str(argv) for argv, _, _ in cmds.calls
+        )
         script = cmds.calls_for("ssh")[0][1]
         assert assignment_from_stdin(script)["task"]["command"] == ["trainer", payload]
     finally:
@@ -882,16 +776,16 @@ def test_ssh_competing_slots_and_reacquire(tmp_path):
         with ThreadPoolExecutor(8) as pool:
             owners = list(filter(None, pool.map(enter, [f"s{i}" for i in range(8)])))
         (did,) = owners
-        assert cmds.tunnel.wait(3)
+        assert cmds.launched.wait(3)
         ((argv, source, _),) = cmds.calls_for("ssh")
-        assert argv[argv.index("-R") + 1] == "127.0.0.1:0:127.0.0.1:8765"
-        assert "ExitOnForwardFailure=yes" in argv and argv[argv.index("--") + 1] == "user@host"
+        assert "-R" not in argv and "start_new_session=True" in source
+        assert argv[argv.index("--") + 1] == "user@host"
         assert assignment_from_stdin(source)["task"]["env"]["CUDA_VISIBLE_DEVICES"] == "1,3"
         assert adapter.release(did).clean and adapter.release(did).clean
         assert not (tmp_path / "owner").exists()
         cleanup = cmds.calls_for("ssh")[-1][1]
         assert "killpg" in cleanup and "rmtree" in cleanup and "shutdown" not in cleanup
-        assert did in cleanup and spec.token not in cleanup
+        assert did in cleanup and "private-token" not in cleanup
         with pytest.raises(CapacityUnavailable):
             adapter.ensure(did, replace(spec, fence=f"{did}:1:t"), now + 30, now + 60)
         adapter.ensure("d1", spec, now + 30, now + 60)
@@ -918,8 +812,8 @@ def test_slurm_single_generation_job_fence_and_reap(tmp_path, monkeypatch):
     with pytest.raises(CapacityUnavailable):
         ensure(replace(spec, fence="d1:2:t2"))
     ((argv, script, _),) = cmds.calls_for("sbatch")
-    assert "--time=61:40" in argv and "--no-requeue" in argv and "--export=NONE" in argv
-    assert spec.token not in str(argv) and script.count("d1:1:t1") == 1
+    assert "--time=61:40" in argv and "--no-requeue" in argv and "ssh -NT" not in script
+    assert "private-token" not in str(argv) and script.assignment.count("d1:1:t1") == 1
     cmds.jobs["999"] = ("orch-unrelated", "RUNNING")
     cmds.linger = True
     assert not adapter.release("d1", "901").clean
@@ -970,9 +864,9 @@ def test_remote_missing_output_preserves_later_files_and_clean_agent_exit(tmp_pa
     agents = []
 
     def run_ssh(argv, *, input, timeout):
-        if "-R" not in argv:
+        if "start_new_session=True" not in input:
             return subprocess.CompletedProcess(argv, 0, "", "")
-        # Run the standalone supervisor with the real tunnel assignment and loopback proxy.
+        # Run the standalone supervisor with the actual detached assignment.
         proc = subprocess.run(
             [PY, "-I", AGENT],
             check=False,
@@ -985,7 +879,17 @@ def test_remote_missing_output_preserves_later_files_and_clean_agent_exit(tmp_pa
         agents.append(proc)
         return proc
 
-    backend = SSHAdapter("host", (0,), "cpu", 16, 100, root=tmp_path / "slots", runner=run_ssh)
+    backend = SSHAdapter(
+        "host",
+        (0,),
+        "cpu",
+        16,
+        100,
+        root=tmp_path / "slots",
+        runner=run_ssh,
+        network_zones=("local",),
+        mounted_volumes=("local",),
+    )
     script = """import os
 from pathlib import Path
 out = Path(os.environ['ML_OUTPUT_DIR'])
@@ -1003,36 +907,6 @@ out = Path(os.environ['ML_OUTPUT_DIR'])
         assert master.fetch(result["run"], result["outputs"]["answer"]) == b"42"
 
 
-@pytest.mark.parametrize("failures", [5, 100])
-def test_output_transient_retry_limit_and_continuation(tmp_path, failures):
-    attempts = []
-
-    class Unavailable(LocalFSStorage):
-        def put(self, namespace, kind, seq, name, *args):
-            if kind == "output" and name == "first":
-                attempts.append(seq)
-                if len(attempts) <= failures:
-                    raise OSError("temporary storage outage")
-            return super().put(namespace, kind, seq, name, *args)
-
-    script = """import os
-from pathlib import Path
-for name in ('first','last'):
-    (Path(os.environ['ML_OUTPUT_DIR'])/name).write_text(name)
-"""
-    with closing(LocalMaster(tmp_path, storage=Unavailable())) as master:
-        master.create_grant(Grant("g"))
-        spec = TaskSpec.parse(job(script, duration_s=60, required_outputs=["first", "last"]))
-        result = master.wait(master.submit("g", spec)["run"])
-        assert attempts == [1] * 6
-        assert master.fetch(result["run"], result["outputs"]["last"]) == b"last"
-        if failures == 5:
-            assert result["task_result"] == "succeeded"
-            assert master.fetch(result["run"], result["outputs"]["first"]) == b"first"
-        else:
-            assert result["reason"] == "MISSING_OUTPUT"
-
-
 def test_release_guard_uses_only_receipt_grace(tmp_path):
     slot = tmp_path / "generation"
     slot.mkdir()
@@ -1040,7 +914,7 @@ def test_release_guard_uses_only_receipt_grace(tmp_path):
     script = """import sys,time
 from pathlib import Path
 from ml_orch_v2.agent.node_agent import Agent
-Agent({'task':{'receipt_grace_s':0.15},'stop_by':time.time()+600},Path(sys.argv[1])).guard()
+Agent({'fence':'d:1:t','access_plan':{'stores':[{'namespace':'out'}]},'task':{'receipt_grace_s':0.15},'stop_by':time.time()+600},Path(sys.argv[1])).guard()
 """
     proc = subprocess.run([PY, "-c", script, str(slot)], check=False, timeout=4)
     assert proc.returncode == 1 and (slot / "lost").is_file()

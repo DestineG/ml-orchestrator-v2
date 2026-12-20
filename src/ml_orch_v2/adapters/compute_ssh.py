@@ -5,6 +5,7 @@ from pathlib import Path
 
 from ..types import (
     CapacityUnavailable,
+    ComputeCapabilities,
     EnsureResult,
     EnsureSpec,
     HardwareNeeds,
@@ -13,9 +14,9 @@ from ..types import (
     ReleaseResult,
 )
 from .remote import (
+    DetachedLease,
     RemoteConfig,
     Runner,
-    TunnelLease,
     checked,
     claim,
     lease,
@@ -23,13 +24,11 @@ from .remote import (
     run,
     slot_lock,
     slots,
-    state,
-    tunnel,
     write_marker,
 )
 
 
-class SSHAdapter(TunnelLease):
+class SSHAdapter(DetachedLease):
     def __init__(
         self,
         host: str,
@@ -44,10 +43,12 @@ class SSHAdapter(TunnelLease):
         ssh_args: tuple[str, ...] = (),
         billing_unit: str = "NONE",
         rate_per_hour: float = 0.0,
+        network_zones: tuple[str, ...] = ("internet",),
+        mounted_volumes: tuple[str, ...] = (),
+        protocols: tuple[str, ...] = ("posix", "http", "gdrive"),
         remote_root: str = RemoteConfig.remote_root,
         python: str = RemoteConfig.python,
         connect_timeout_s: int = RemoteConfig.connect_timeout_s,
-        forward_timeout_s: int = RemoteConfig.forward_timeout_s,
         keepalive_interval_s: int = RemoteConfig.keepalive_interval_s,
         keepalive_count: int = RemoteConfig.keepalive_count,
         control_timeout_s: float = RemoteConfig.control_timeout_s,
@@ -60,11 +61,13 @@ class SSHAdapter(TunnelLease):
         ):
             raise ValueError("invalid SSH target")
         self.host, self.gpus, self.root, self.runner = host, tuple(gpus), root, runner
+        self.capabilities = ComputeCapabilities(
+            frozenset(protocols), frozenset(network_zones), frozenset(mounted_volumes), "agent"
+        )
         self.remote = RemoteConfig(
             remote_root,
             python,
             connect_timeout_s,
-            forward_timeout_s,
             keepalive_interval_s,
             keepalive_count,
             control_timeout_s,
@@ -72,6 +75,9 @@ class SSHAdapter(TunnelLease):
         self.control_timeout_s = control_timeout_s
         self.ssh = self.remote.ssh(*ssh_args)
         self.offer = Offer(provider_id, hardware, ram_gb, disk_gb, billing_unit, rate_per_hour)
+
+    def connection(self, did: str) -> tuple[list[str], str]:
+        return self.ssh, self.host
 
     def offers(self, needs: HardwareNeeds) -> list[Offer]:
         return [self.offer]
@@ -93,21 +99,23 @@ class SSHAdapter(TunnelLease):
                     (slot / "pending").unlink(missing_ok=True)
                     raise CapacityUnavailable("GPU slot occupied")
                 if reuse_device and (
-                    reuse_device != did or state(slot.parent / str(int(slot.name) - 1)) != "finished"
+                    reuse_device != did
+                    or self.state(slot.parent / str(int(slot.name) - 1)) != "finished"
                 ):
                     raise CapacityUnavailable("slot not clean")
                 if (slot.parent / "release").exists():
                     raise CapacityUnavailable("released")
                 write_marker(owner, spec.fence)
-                tunnel(
-                    self.runner, self.ssh, self.host, slot, spec, stop_by, self.gpus, remote=self.remote
-                )
-                mark(slot, did)
+                try:
+                    self.start(slot, spec, stop_by, self.gpus)
+                finally:
+                    # A dropped acknowledgement still requires a remote inventory check.
+                    mark(slot, did)
         return EnsureResult(did, self.offer)
 
     def inspect(self, device_lease_id: str | None = None) -> list[InspectResult]:
         return [
-            InspectResult(s.parent.name, s.parent.name, state(s), generation=int(s.name))
+            InspectResult(s.parent.name, s.parent.name, self.state(s), generation=int(s.name))
             for s in slots(self.root, device_lease_id)
             if (s / "active").exists()
         ]
@@ -122,7 +130,7 @@ class SSHAdapter(TunnelLease):
             if epoch.split(":")[0] != device_lease_id:
                 return ReleaseResult(True)
         # Validate the group leader's cwd before signalling. Keep a tombstone
-        # outside the generation workspaces to fence a late tunnel startup.
+        # outside the generation workspaces to fence a late bootstrap.
         cleanup = f"""import os,signal,time,shutil
 from pathlib import Path
 root=Path({self.remote.remote_root!r}).expanduser().resolve()/{d.name!r}
@@ -134,7 +142,9 @@ for slot in root.iterdir():
         try:
             pid=int((slot/marker).read_text())
             def alive():
-                return pid>1 and Path(f'/proc/{{pid}}/cwd').resolve(strict=True)==slot.resolve() and os.getpgid(pid)==pid
+                stat=Path(f'/proc/{{pid}}/stat').read_text().rsplit(')',1)[1].split()
+                match=stat[19]==(slot/'birth').read_text() if marker=='pid' else Path(f'/proc/{{pid}}/cwd').resolve(strict=True)==slot.resolve()
+                return pid>1 and stat[0]!='Z' and match and os.getpgid(pid)==pid
             signals=(signal.SIGKILL,) if marker=='child_pgid' else (signal.SIGTERM,signal.SIGKILL)
             for sig in signals:
                 if not alive(): break

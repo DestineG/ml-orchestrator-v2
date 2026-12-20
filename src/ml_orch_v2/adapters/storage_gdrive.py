@@ -1,369 +1,187 @@
-"""Drive transport lives on the master. Each task namespace has a single proxy writer."""
+"""Drive control plane. rclone stays on the operator machine."""
 
-import hashlib
 import json
 import re
-import secrets
 import subprocess
-import threading
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager, suppress
-from contextvars import ContextVar
-from typing import Protocol
-from urllib.parse import unquote, urlsplit
+import time
+from collections.abc import Iterable
+from datetime import datetime
+from io import BytesIO
+from urllib.parse import unquote, urlencode, urlsplit
 
-from ..protocols import Ack, UploadGuard, canonical, component, join_uri, overlaps, staging, within
-from ..types import ListPage, ObjectMeta, PutResult, ReadOnlyViolationError
-from .storage_local import CHUNK, LocalFSStorage
-
-
-class DriveTransport(Protocol):
-    def read(self, uri: str) -> Iterator[bytes]: ...
-    def write(
-        self, uri: str, stream: Iterable[bytes], ack: Ack | None, cancel: threading.Event | None = None
-    ) -> None:
-        """Commit one complete Drive revision on success."""
-        ...
-
-    def move(self, src: str, dst: str) -> None: ...
-    def delete(self, uri: str) -> None: ...
-    def tree(self, root: str) -> list[ObjectMeta]: ...
-
-
-# Nested reads and renames during publication share the request's cancellation,
-# while independent downloads and temporary-object cleanup remain unaffected.
-publishing: ContextVar[threading.Event | None] = ContextVar("publishing", default=None)
-
-
-def cancel_signal() -> threading.Event | None:
-    stage = staging.get()
-    return stage.cancel if stage else publishing.get()
-
-
-@contextmanager
-def interruptible(p: subprocess.Popen[bytes], cancel: threading.Event | None) -> Iterator[None]:
-    finished = threading.Event()
-
-    def interrupt() -> None:
-        if cancel is None:
-            return
-        while not finished.wait(0.04):
-            if cancel.is_set():
-                p.kill()
-                return
-
-    monitor = threading.Thread(target=interrupt, daemon=True)
-    monitor.start()
-    try:
-        yield
-    finally:
-        finished.set()
-        monitor.join()
-        if p.poll() is None:
-            p.kill()
-            p.wait()
+from ..agent.node_agent import DRIVE, drive_put, request
+from ..protocols import SMALL, Service, canonical, join_uri, small
+from ..types import ComputeCapabilities, Json, ObjectMeta, ReadOnlyViolationError
 
 
 class RcloneTransport:
-    """gdrive://remote/path references a preconfigured local rclone remote."""
-
     def __init__(
         self,
         command: tuple[str, ...] = ("rclone",),
-        metadata_timeout_s: float = 300.0,
+        metadata_timeout_s: float = 300,
         extra_args: tuple[str, ...] = (),
     ):
         self.command = [*command, *extra_args, "--drive-skip-shortcuts"]
         self.metadata_timeout_s = metadata_timeout_s
 
-    def path(self, uri: str) -> str:
+    @staticmethod
+    def path(uri: str) -> str:
         u = urlsplit(str(canonical(uri)))
-        if u.scheme != "gdrive" or len(u.netloc) == 1 or not re.fullmatch(r"[\w][\w.-]*", u.netloc):
+        if u.scheme != "gdrive" or not re.fullmatch(r"[\w][\w.-]+", u.netloc):
             raise ReadOnlyViolationError(uri)
         return u.netloc + ":" + unquote(u.path).lstrip("/")
 
     def call(self, *args: str) -> bytes:
-        cancel = cancel_signal() if args[0] == "moveto" else None
-        if cancel and cancel.is_set():
-            raise TimeoutError("cancelled")
-        with (
-            subprocess.Popen(
-                [*self.command, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE
-            ) as p,
-            interruptible(p, cancel),
-        ):
-            try:
-                out, err = p.communicate(timeout=self.metadata_timeout_s)
-            except subprocess.TimeoutExpired as exc:
-                raise TimeoutError("rclone timed out") from exc
+        try:
+            p = subprocess.run(
+                [*self.command, *args], check=False, capture_output=True, timeout=self.metadata_timeout_s
+            )
+        except subprocess.TimeoutExpired:
+            raise TimeoutError("Drive metadata timed out") from None
         if p.returncode in (3, 4):
             raise FileNotFoundError(args[-1])
         if p.returncode:
-            raise OSError(err.decode(errors="replace"))
-        return out
+            raise OSError("Drive metadata request failed")
+        return p.stdout
 
-    def read(self, uri: str) -> Iterator[bytes]:
-        with (
-            subprocess.Popen(
-                [*self.command, "cat", self.path(uri)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-            ) as p,
-            interruptible(p, cancel_signal()),
-        ):
-            assert p.stdout
-            with p.stdout:
-                while data := p.stdout.read(CHUNK):
-                    yield data
-            if p.wait() in (3, 4):
-                raise FileNotFoundError(uri)
-            if p.returncode:
-                raise OSError("rclone cat failed")
+    def token(self, remote: str) -> str:
+        for attempt in range(2):
+            entry = json.loads(self.call("config", "dump"))[remote]
+            if entry.get("root_folder_id") or entry.get("team_drive"):
+                self.root_id = entry.get("root_folder_id") or entry["team_drive"]
+            raw = entry["token"]
+            token = json.loads(raw) if isinstance(raw, str) else raw
+            expiry = datetime.fromisoformat(token["expiry"]).timestamp()
+            if expiry > time.time() + 300 or (attempt and expiry > time.time() + 60):
+                return str(token["access_token"])
+            self.call("about", remote + ":", "--json")
+        raise OSError("Drive authorization expired")
 
-    def write(
-        self, uri: str, stream: Iterable[bytes], ack: Ack | None, cancel: threading.Event | None = None
-    ) -> None:
-        # Read transfer counters concurrently so neither pipe can block the other.
-        cmd = [
-            *self.command,
-            "rcat",
-            self.path(uri),
-            "--use-json-log",
-            "--stats=1s",
-            "--stats-log-level=NOTICE",
-        ]
-        with (
-            subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE) as p,
-            interruptible(p, cancel),
-        ):
-            assert p.stdin and p.stderr
-            errors: list[Exception] = []
-            high = 0
-
-            def progress() -> None:
-                nonlocal high
-                assert p.stderr
-                try:
-                    for line in p.stderr:
-                        try:
-                            report = json.loads(line)
-                        except (ValueError, UnicodeError):
-                            continue
-                        stats = report.get("stats") if isinstance(report, dict) else None
-                        count = stats.get("bytes") if isinstance(stats, dict) else None
-                        if ack and isinstance(count, int) and count > high:
-                            ack(count)
-                            high = count
-                except Exception as exc:  # noqa: BLE001 - relay cancellation to the upload thread
-                    errors.append(exc)
-                    p.kill()
-
-            reader = threading.Thread(target=progress, daemon=True)
-            reader.start()
-            total = 0
-            try:
-                with p.stdin as pipe:
-                    for data in stream:
-                        total += pipe.write(data)
-                p.wait()
-            finally:
-                if p.poll() is None:
-                    p.kill()
-                    p.wait()
-                reader.join()
-                if errors:
-                    raise errors[0]
-            if p.returncode:
-                raise OSError("rclone upload failed")
-            if ack and total > high:
-                ack(total)
-
-    def move(self, src: str, dst: str) -> None:
-        flags = [] if src.endswith("-latest.json") and dst.endswith("/latest.json") else ["--immutable"]
-        self.call("moveto", *flags, self.path(src), self.path(dst))
-
-    def delete(self, uri: str) -> None:
-        self.call("deletefile", self.path(uri))
-
-    def tree(self, root: str) -> list[ObjectMeta]:
-        rows = json.loads(self.call("lsjson", "-R", "--files-only", self.path(root)))
-        return [ObjectMeta(join_uri(root, *row["Path"].split("/")), row["Size"]) for row in rows]
+    root_id = "root"
 
 
-class GDriveAdapter:
-    storage_id = "gdrive"
-    _publish = tuple(threading.Lock() for _ in range(64))
+class GDriveAdapter(Service):
+    driver = "gdrive"
 
     def __init__(
         self,
-        transport: DriveTransport | None = None,
+        transport: RcloneTransport | None = None,
         readonly_roots: Iterable[str] = (),
         *,
+        storage_id: str = "gdrive",
+        root: str = "",
+        remote: str = "",
+        reachable_from: Iterable[str] = ("internet",),
         command: tuple[str, ...] = ("rclone",),
-        metadata_timeout_s: float = 300.0,
+        metadata_timeout_s: float = 300,
         extra_args: tuple[str, ...] = (),
+        api_base: str = DRIVE,
     ):
-        self.transport = (
-            transport
-            if transport is not None
-            else RcloneTransport(command, metadata_timeout_s, extra_args)
+        super().__init__(
+            storage_id,
+            root or ("gdrive://" + remote + "/" if remote else ""),
+            reachable_from,
+            readonly_roots,
         )
-        self.readonly = tuple(map(canonical, readonly_roots))
+        self.transport = transport or RcloneTransport(command, metadata_timeout_s, extra_args)
+        self.remote = urlsplit(self.root).netloc
+        self.api = api_base.rstrip("/")
+        self._token = ""
+        self._until = 0.0
 
-    def guard(self, ns: str) -> str:
-        path = canonical(ns)
-        if (
-            not isinstance(path, str)
-            or not path.startswith("gdrive://")
-            or any(overlaps(path, r) for r in self.readonly)
-        ):
-            raise ReadOnlyViolationError(ns)
+    def path(self, uri: str, write: bool = False) -> str:
+        path = self.transport.path(self.check(uri, write))
+        remote = path.partition(":")[0]
+        if self.remote and remote != self.remote:
+            raise ReadOnlyViolationError(uri)
+        self.remote = remote
         return path
 
-    def get(self, uri: str) -> Iterator[bytes]:
-        path = canonical(uri)
-        if isinstance(path, str):
-            return self.transport.read(path)
-        return LocalFSStorage().get(str(path))
+    def refresh_token(self) -> str:
+        self._token = self.transport.token(self.remote)
+        self._until = time.time() + 180
+        return self._token
 
-    def latest(self, namespace: str) -> dict[str, str | int]:
-        try:
-            return dict(json.loads(b"".join(self.get(join_uri(namespace, "latest.json")))))
-        except FileNotFoundError:
-            return {}
+    def token(self) -> str:
+        return self._token if time.time() < self._until else self.refresh_token()
 
-    def put(
-        self,
-        namespace: str,
-        kind: str,
-        seq: int,
-        name: str,
-        stream: Iterable[bytes],
-        size_bytes: int | None = None,
-        on_ack: Ack | None = None,
-    ) -> PutResult:
-        if seq < 1:
-            raise ValueError("invalid sequence")
-        ns = self.guard(namespace)
-        dst = join_uri(ns, component(kind), str(seq), component(name))
-        tmp = join_uri(ns, ".part-" + secrets.token_hex(12))
-        digest = hashlib.sha256()
-        size = 0
-
-        def chunks() -> Iterator[bytes]:
-            nonlocal size
-            for block in stream:
-                digest.update(block)
-                size += len(block)
-                yield block
-
-        guard = staging.get() or (on_ack if isinstance(on_ack, UploadGuard) else None)
-
-        def write(uri: str, data: Iterable[bytes], progress: Ack | None) -> None:
-            if guard:
-                guard.check()
-                self.transport.write(uri, data, progress, cancel=guard.cancel)
-                guard.check()
-            else:
-                self.transport.write(uri, data, progress)
-
-        context = publishing.set(guard.cancel if guard else None)
-        moved = staged = False
-        try:
-            write(tmp, chunks(), on_ack)
-            if size_bytes is not None and size != size_bytes:
-                raise ValueError("length mismatch")
-            result = PutResult(dst, size, digest.hexdigest())
-            # Do not queue receipts behind checkpoint publication.
-            if kind == "checkpoint":
-
-                def install() -> None:
-                    nonlocal moved
-                    with self._publish[hash(ns) % len(self._publish)]:
-                        moved = self.install(tmp, result, guard)
-
-                def discard() -> None:
-                    if not moved:
-                        self.transport.delete(tmp)
-
-                def publish() -> None:
-                    with self._publish[hash(ns) % len(self._publish)]:
-                        if int(self.latest(ns).get("seq", 0)) >= seq:
-                            return
-                        payload = json.dumps(result.ref(kind) | {"seq": seq}).encode()
-                        pointer = tmp + "-latest.json"
-                        try:
-                            write(pointer, [payload], None)
-                            if guard:
-                                guard.check()
-                            self.transport.move(pointer, join_uri(ns, "latest.json"))
-                        except Exception:
-                            with suppress(OSError):
-                                self.transport.delete(pointer)
-                            raise
-
-                if stage := staging.get():
-                    stage.install, stage.publish, stage.discard = install, publish, discard
-                    staged = True
-                else:
-                    install()
-                    publish()
-            else:
-                moved = self.install(tmp, result, guard)
-            return result
-        finally:
-            publishing.reset(context)
-            if not staged and not moved:
-                with suppress(OSError):
-                    self.transport.delete(tmp)
-
-    def install(self, tmp: str, result: PutResult, guard: UploadGuard | None) -> bool:
-        if guard:
-            guard.check()
-        existing = hashlib.sha256()
-        try:
-            for block in self.get(result.uri):
-                existing.update(block)
-        except FileNotFoundError:
-            if guard:
-                guard.check()
-            self.transport.move(tmp, result.uri)
-            return True
-        if existing.hexdigest() != result.sha256:
-            raise ValueError("immutable object")
-        return False
-
-    def list_tree(self, root_uri: str) -> list[ObjectMeta]:
-        root = canonical(root_uri)
-        if not isinstance(root, str):
-            return LocalFSStorage().list_tree(str(root))
-        return sorted(
-            (
-                m
-                for m in self.transport.tree(root)
-                if "/.part-" not in m.uri and within(canonical(m.uri), root)
-            ),
-            key=lambda m: m.uri,
+    def stat(self, uri: str) -> ObjectMeta:
+        row = json.loads(self.transport.call("lsjson", "--stat", "--hash", self.path(uri)))
+        hashes = {k.lower().replace("-", ""): v.lower() for k, v in row.get("Hashes", {}).items()}
+        return ObjectMeta(
+            uri, int(row["Size"]), hashes.get("sha256", ""), hashes.get("md5", ""), row["ID"]
         )
 
-    def list(
-        self, namespace: str, kind: str | None = None, cursor: str | None = None, limit: int = 100
-    ) -> ListPage:
-        items = [
-            m
-            for m in self.list_tree(join_uri(namespace, kind) if kind else namespace)
-            if m.uri > (cursor or "") and m.uri != join_uri(namespace, "latest.json")
+    def list_tree(self, root_uri: str) -> list[ObjectMeta]:
+        rows = json.loads(self.transport.call("lsjson", "-R", "--files-only", self.path(root_uri)))
+        return [
+            ObjectMeta(join_uri(root_uri, *r["Path"].split("/")), int(r["Size"]), file_id=r["ID"])
+            for r in rows
         ]
-        return ListPage(items[:limit], items[limit - 1].uri if 0 < limit < len(items) else None)
 
-    def prune(self, namespace: str, keep_uris: frozenset[str]) -> int:
-        ns = self.guard(namespace)
-        with self._publish[hash(ns) % len(self._publish)]:
-            keep = {canonical(u) for u in keep_uris}
-            keep.add(join_uri(ns, "latest.json"))
-            if latest := self.latest(ns).get("uri"):
-                keep.add(canonical(str(latest)))
-            remove = [m.uri for m in self.list_tree(ns) if canonical(m.uri) not in keep]
-            for uri in remove:
-                self.transport.delete(self.guard(uri))
-            return len(remove)
+    def folder(self, ns: str) -> str:
+        path = self.path(ns, True).partition(":")[2]
+        token = self.token()
+        parent = self.transport.root_id
+        url = self.api + "/drive/v3/files"
+        mime = "application/vnd.google-apps.folder"
+        for name in filter(None, path.split("/")):
+            escaped = name.replace("\\", "\\\\").replace("'", "\\'")
+            q = f"'{parent}' in parents and name='{escaped}' and trashed=false and mimeType='{mime}'"
+            with request("GET", url + "?" + urlencode({"q": q, "fields": "files(id)"}), token, 15) as r:
+                rows = json.load(r)["files"]
+            if len(rows) > 1:
+                raise ValueError("ambiguous Drive folder")
+            if rows:
+                parent = rows[0]["id"]
+            else:
+                data = json.dumps({"name": name, "parents": [parent], "mimeType": mime}).encode()
+                with request("POST", url, token, 15, data, {"Content-Type": "application/json"}) as r:
+                    parent = json.load(r)["id"]
+        return parent
+
+    def bind(
+        self,
+        task_lease_id: str,
+        read_items: list[Json],
+        write_namespace: str | None,
+        expires_at: float,
+        compute_caps: ComputeCapabilities,
+    ) -> Json:
+        plan = super().bind(task_lease_id, read_items, write_namespace, expires_at, compute_caps)
+        for item in read_items:
+            self.path(item["uri"])
+            if not item.get("file_id"):
+                item["file_id"] = self.stat(item["uri"]).file_id
+        folder = self.folder(write_namespace) if write_namespace else None
+        return plan | {"access_token": self.token(), "api_base": self.api, "write_folder_id": folder}
+
+    def read_small(self, uri: str) -> bytes:
+        m = self.stat(uri)
+        if m.size_bytes >= SMALL:
+            raise ValueError("oversized control object")
+        with request(
+            "GET", self.api + "/drive/v3/files/" + m.file_id + "?alt=media", self.token(), 15
+        ) as response:
+            return small(response.read(SMALL))
+
+    def put_small(self, uri: str, data: bytes) -> None:
+        self.path(uri, True)
+        parent, _, name = uri.rpartition("/")
+        ids = {}
+        try:
+            ids[unquote(name)] = self.stat(uri).file_id
+        except FileNotFoundError:
+            pass
+        plan = {
+            "api_base": self.api,
+            "write_folder_id": self.folder(parent),
+            "access_token": self.token(),
+            "ids": ids,
+        }
+        drive_put(plan, unquote(name), BytesIO(small(data)), len(data), 15)
+
+    def delete(self, uri: str) -> None:
+        self.path(uri, True)
+        with request("DELETE", self.api + "/drive/v3/files/" + self.stat(uri).file_id, self.token(), 15):
+            pass

@@ -1,24 +1,23 @@
 """Shared command boundary. No shell, no task tokens on the command line or in lease metadata."""
 
 import errno
+import inspect
 import json
+import os
 import re
 import shlex
 import subprocess
-import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from queue import Empty, Queue
 from tempfile import NamedTemporaryFile
 from typing import Protocol
-from urllib.parse import urlsplit
 
 from ..agent.node_agent import lock_agent
-from ..types import MAX_RECEIPT_GRACE_S, CapacityUnavailable, EnsureSpec, PendingVerify
-from .compute_local import AGENT
+from ..types import CapacityUnavailable, EnsureSpec, Json, PendingVerify
+from .compute_local import AGENT, control
 
 
 @dataclass(frozen=True)
@@ -26,7 +25,6 @@ class RemoteConfig:
     remote_root: str = "~/.ml-orch-v2"
     python: str = "python3"
     connect_timeout_s: int = 20
-    forward_timeout_s: int = 60
     keepalive_interval_s: int = 30
     keepalive_count: int = 4
     control_timeout_s: float = 60.0
@@ -39,7 +37,7 @@ class RemoteConfig:
                 type(v) is not int or v < 0
                 for v in (self.connect_timeout_s, self.keepalive_interval_s, self.keepalive_count)
             )
-            or min(self.connect_timeout_s, self.forward_timeout_s, self.control_timeout_s) <= 0
+            or min(self.connect_timeout_s, self.control_timeout_s) <= 0
         ):
             raise ValueError("invalid remote configuration")
 
@@ -73,6 +71,23 @@ def run(
     argv: list[str], *, input: str | None = None, timeout: float | None
 ) -> subprocess.CompletedProcess[str]:
     try:
+        if isinstance(input, BatchScript):
+            if not hasattr(os, "memfd_create"):
+                raise ValueError("Slurm submission requires a Linux submit host")
+            # Keep the launch payload out of argv and the submitted batch script.
+            with os.fdopen(os.memfd_create("assignment"), "w+b") as fd:
+                fd.write(b"ORCH_INIT=" + input.assignment.encode() + b"\0")
+                fd.seek(0)
+                return subprocess.run(
+                    [*argv, f"--export-file={fd.fileno()}"],
+                    input=str(input),
+                    text=True,
+                    encoding="utf8",
+                    capture_output=True,
+                    timeout=timeout,
+                    pass_fds=(fd.fileno(),),
+                    check=False,
+                )
         return subprocess.run(
             argv,
             input=input,
@@ -180,28 +195,42 @@ def mark(slot: Path, ref: str) -> None:
     (slot / "pending").unlink(missing_ok=True)
 
 
+def assignment(spec: EnsureSpec, stop_by: float, gpus: tuple[int, ...] = ()) -> str:
+    config: Json = asdict(spec) | {"stop_by": stop_by}
+    for key in ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES"):
+        config["task"]["env"].pop(key, None)
+        if gpus:
+            config["task"]["env"][key] = ",".join(map(str, gpus))
+    return json.dumps(config)
+
+
+class BatchScript(str):
+    assignment: str
+
+
+def batch_script(slot: Path, spec: EnsureSpec, stop_by: float, remote: RemoteConfig) -> BatchScript:
+    # The trusted scheduler delivers the launch field. Remove it before starting the agent.
+    script = BatchScript(f"""#!/bin/sh
+exec {shlex.quote(remote.python)} -I - <<'ML_ORCH_AGENT'
+import os,sys,subprocess
+data=os.environ.pop('ORCH_INIT').encode()
+agent=[sys.executable,'-I','-c',{AGENT.read_text(encoding="utf8")!r}]
+sys.exit(subprocess.run(agent,cwd={str(slot.resolve())!r},input=data).returncode)
+ML_ORCH_AGENT
+""")
+    script.assignment = assignment(spec, stop_by)
+    return script
+
+
 def bootstrap(
     slot: Path,
     spec: EnsureSpec,
     stop_by: float,
     gpus: tuple[int, ...] = (),
     *,
-    forward: bool = False,
     remote_root: str = "~/.ml-orch-v2",
 ) -> str:
-    config = asdict(spec)
-    config["stop_by"] = stop_by
-    for name in ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES"):
-        config["task"]["env"].pop(name, None)
-        if gpus:
-            config["task"]["env"][name] = ",".join(map(str, gpus))
-    # Agent takes stdin as JSON. Transfer both source and config over the protected channel.
-    redirect = ""
-    if forward:
-        redirect = """cfg=json.load(sys.stdin)
-cfg['proxy_url']="http://127.0.0.1:"+os.environ['ML_FORWARD_PORT']
-sys.stdin=io.StringIO(json.dumps(cfg))"""
-    return f"""import os,sys,io,time,fcntl,json
+    return f"""import os,sys,time,fcntl,subprocess
 from pathlib import Path
 os.umask(0o077)
 root=Path({remote_root!r}).expanduser().resolve()/{slot.parent.name!r}
@@ -213,133 +242,86 @@ for gpu in {gpus!r}:
     lock_dir.mkdir(exist_ok=True)
     locks.append((lock_dir/f'gpu-{{gpu}}').open('a'))
     fcntl.flock(locks[-1],fcntl.LOCK_EX|fcntl.LOCK_NB)
-os.chdir(slot)
-if os.getpgrp()!=os.getpid(): os.setpgid(0,0)
-Path('pid').write_text(str(os.getpid()))
 if (root/'release').exists() or time.time()>={stop_by!r}: sys.exit(1)
-sys.stdin=io.StringIO({json.dumps(config)!r})
-{redirect}
-{AGENT.read_text(encoding="utf8")}
-if not Path('clean').exists(): sys.exit(1)
+r,w=os.pipe()
+null=subprocess.DEVNULL
+child=subprocess.Popen([sys.executable,'-I','-c',{AGENT.read_text(encoding="utf8")!r},str(r)],
+    cwd=slot,start_new_session=True,stdin=null,stdout=null,stderr=null,
+    pass_fds=(r,*(f.fileno() for f in locks)))
+os.close(r)
+(slot/'pid').write_text(str(child.pid))
+(slot/'birth').write_text(Path(f'/proc/{{child.pid}}/stat').read_text().rsplit(')',1)[1].split()[19])
+with os.fdopen(w,'w') as out:
+    out.write({assignment(spec, stop_by, gpus)!r})
+for _ in range(200):
+    if (slot/'alive').exists(): break
+    if child.poll() is not None: sys.exit(1)
+    time.sleep(.05)
+else: sys.exit(1)
 """
 
 
-class TunnelLease:
+def control_source(path: str, payload: Json) -> str:
+    return f"""import os,json,time
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from multiprocessing.connection import Client
+Json=dict
+{inspect.getsource(control)}
+control(Path({path!r}).expanduser().resolve(),{payload!r})
+"""
+
+
+class DetachedLease:
     root: Path
+    runner: Runner
+    remote: RemoteConfig
 
-    def set_deadline(self, did: str, generation: int, stop_by: float) -> None:
-        slot = lease(self.root, did) / str(generation)
-        write_marker(slot / "stop_by", str(stop_by))
+    def connection(self, did: str) -> tuple[list[str], str]:
+        raise NotImplementedError
 
+    def execute(self, did: str, source: str) -> str:
+        ssh, host = self.connection(did)
+        command = [
+            *ssh,
+            *self.remote.keepalive(),
+            "--",
+            host,
+            shlex.quote(self.remote.python),
+            "-I",
+            "-",
+        ]
+        reply = self.runner(command, input=source, timeout=self.remote.control_timeout_s)
+        if reply.returncode:
+            raise OSError("remote control unavailable")
+        return reply.stdout.strip()
 
-def run_forward(
-    command: list[str],
-    slot: Path,
-    spec: EnsureSpec,
-    stop_by: float,
-    gpus: tuple[int, ...],
-    remote: RemoteConfig = RemoteConfig(),
-) -> None:
-    """OpenSSH reports the port assigned by sshd on stderr before remote Python reads stdin."""
-    ports: Queue[int] = Queue()
-    with subprocess.Popen(
-        command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
-    ) as child:
-        assert child.stdin and child.stderr
+    def start(self, slot: Path, spec: EnsureSpec, stop_by: float, gpus: tuple[int, ...] = ()) -> None:
+        self.execute(
+            slot.parent.name, bootstrap(slot, spec, stop_by, gpus, remote_root=self.remote.remote_root)
+        )
 
-        def drain() -> None:
-            assert child.stderr
-            for line in child.stderr:
-                match = re.search(rb"Allocated port (\d+) for remote forward", line)
-                if match:
-                    ports.put(int(match[1]))
-            ports.put(0)
+    def send_control(self, did: str, gen: int, payload: Json) -> None:
+        lease(self.root, did)
+        self.execute(did, control_source(f"{self.remote.remote_root}/{did}/{gen}", payload))
 
-        reader = threading.Thread(target=drain, daemon=True)
-        reader.start()
-        try:
-            try:
-                port = ports.get(timeout=max(0.01, min(remote.forward_timeout_s, stop_by - time.time())))
-            except Empty as exc:
-                raise TimeoutError("remote port allocation") from exc
-            if not 0 < port <= 65535 or (slot.parent / "release").exists():
-                raise OSError("reverse forwarding failed")
-            url = urlsplit(spec.proxy_url)._replace(netloc=f"127.0.0.1:{port}")
-            with child.stdin:
-                child.stdin.write(
-                    bootstrap(
-                        slot,
-                        replace(spec, proxy_url=url.geturl()),
-                        stop_by,
-                        gpus,
-                        remote_root=remote.remote_root,
-                    ).encode()
-                )
-            while child.poll() is None:
-                deadline = slot / "stop_by"
-                if deadline.exists():
-                    stop_by = float(deadline.read_text())
-                if time.time() >= stop_by + min(MAX_RECEIPT_GRACE_S, spec.task.receipt_grace_s):
-                    raise TimeoutError("tunnel deadline")
-                time.sleep(0.2)
-            if child.returncode:
-                raise OSError("SSH session failed")
-        finally:
-            if child.poll() is None:
-                child.kill()
-            child.wait()
-            reader.join()
-
-
-def tunnel(
-    runner: Runner,
-    ssh: list[str],
-    host: str,
-    slot: Path,
-    spec: EnsureSpec,
-    stop_by: float,
-    gpus: tuple[int, ...] = (),
-    *,
-    remote: RemoteConfig = RemoteConfig(),
-) -> None:
-    port = urlsplit(spec.proxy_url).port
-    if not port:
-        raise ValueError("missing local proxy port")
-    command = [
-        *ssh,
-        *remote.keepalive(),
-        "-o",
-        "ExitOnForwardFailure=yes",
-        "-R",
-        f"127.0.0.1:0:127.0.0.1:{port}",
-        "--",
-        host,
-        shlex.quote(remote.python),
-        "-I",
-        "-",
-    ]
-
-    def supervise() -> None:
-        state = "lost"
-        try:
-            if runner is run:
-                run_forward(command, slot, spec, stop_by, gpus, remote)
-            else:
-                checked(
-                    runner(
-                        command,
-                        input=bootstrap(slot, spec, stop_by, gpus, remote_root=remote.remote_root),
-                        timeout=None,
-                    )
-                )
-            state = "finished"
-        except (OSError, subprocess.SubprocessError):
-            pass
-        finally:
-            (slot / state).touch()
-
-    threading.Thread(target=supervise, daemon=True).start()
-
-
-def state(slot: Path) -> str:
-    return next((s for s in ("lost", "finished") if (slot / s).exists()), "running")
+    def state(self, slot: Path) -> str:
+        did = slot.parent.name
+        result = self.execute(
+            did,
+            f"""from pathlib import Path
+import fcntl
+slot=Path({self.remote.remote_root!r}).expanduser()/{did!r}/{slot.name!r}
+if (slot/'clean').exists():
+    print('finished')
+elif (slot/'alive').exists():
+    with (slot/'alive').open('rb') as f:
+        try: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError: print('running')
+        else: print('lost')
+else: print('lost')
+""",
+        )
+        if result not in ("running", "finished", "lost"):
+            raise OSError("missing remote process state")
+        return result

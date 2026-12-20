@@ -1,140 +1,49 @@
 import hashlib
-import json
-import os
-import tempfile
-import threading
-from collections.abc import Iterable, Iterator
-from pathlib import Path
+from collections.abc import Iterable
+from io import BytesIO
 
-from ..protocols import Ack, component, local_path, staging
-from ..types import ListPage, ObjectMeta, PutResult, ReadOnlyViolationError
-
-CHUNK = 256 * 1024
+from ..agent.node_agent import atomic_copy
+from ..protocols import SMALL, Service, local_path, small
+from ..types import ComputeCapabilities, ObjectMeta
 
 
-def checkpoint_pointer(root: Path) -> Path:
-    path = root / "latest.json"
-    if path.resolve() != path:
-        raise ReadOnlyViolationError(str(path))
-    return path
+class LocalFSStorage(Service):
+    driver = "posix"
 
-
-class LocalFSStorage:
-    storage_id = "local"
-    # One proxy owns each task namespace. Never hold the lock during streaming.
-    commit = threading.Lock()
-
-    def get(self, uri: str) -> Iterator[bytes]:
-        with local_path(uri).open("rb") as f:
-            while block := f.read(CHUNK):
-                yield block
-
-    def put(
+    def __init__(
         self,
-        namespace: str,
-        kind: str,
-        seq: int,
-        name: str,
-        stream: Iterable[bytes],
-        size_bytes: int | None = None,
-        on_ack: Ack | None = None,
-    ) -> PutResult:
-        if seq < 1:
-            raise ValueError("invalid sequence")
-        root = local_path(namespace)
-        target = root / component(kind) / str(seq) / component(name)
-        if target.resolve() != target:
-            raise ReadOnlyViolationError(name)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        digest = hashlib.sha256()
-        total = 0
-        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False, prefix=".part-") as f:
-            temp = Path(f.name)
-        staged = False
-        try:
-            with temp.open("wb") as out:
-                for data in stream:
-                    total += out.write(data)
-                    digest.update(data)
-                    if on_ack and total != size_bytes:
-                        on_ack(total)
-                out.flush()
-                os.fsync(out.fileno())
-            if size_bytes is not None and total != size_bytes:
-                raise ValueError("length mismatch")
-            result = PutResult(str(target), total, digest.hexdigest())
-            if on_ack and size_bytes is not None:
-                # Acknowledge the final block only once it is durable.
-                on_ack(total)
-            guard = staging.get() if kind == "checkpoint" else None
+        storage_id: str = "local",
+        root: str = "",
+        reachable_from: Iterable[str] = ("local",),
+        volume_id: str = "local",
+        readonly_roots: Iterable[str] = (),
+    ):
+        super().__init__(storage_id, root, reachable_from, readonly_roots)
+        self.volume_id = volume_id
 
-            def install() -> None:
-                with self.commit:
-                    if target.resolve() != target:
-                        raise ReadOnlyViolationError(name)
-                    if target.exists():
-                        with target.open("rb") as existing:
-                            if hashlib.file_digest(existing, "sha256").digest() != digest.digest():
-                                raise ValueError("immutable object")
-                    else:
-                        temp.replace(target)
+    def compatible(self, caps: ComputeCapabilities) -> bool:
+        return super().compatible(caps) and self.volume_id in caps.mounted_volumes
 
-            def publish() -> None:
-                with self.commit:
-                    path = checkpoint_pointer(root)
-                    if path.exists() and json.loads(path.read_bytes())["seq"] >= seq:
-                        return
-                    temp.unlink(missing_ok=True)
-                    with temp.open("x", encoding="utf8") as pointer:
-                        json.dump(result.ref(kind) | {"seq": seq}, pointer)
-                        pointer.flush()
-                        os.fsync(pointer.fileno())
-                    if guard:
-                        guard.check()
-                    temp.replace(path)
+    def stat(self, uri: str) -> ObjectMeta:
+        path = local_path(self.check(uri))
+        with path.open("rb") as f:
+            digest = hashlib.file_digest(f, "sha256").hexdigest()
+        return ObjectMeta(str(path), path.stat().st_size, digest)
 
-            if kind == "checkpoint":
-                checkpoint_pointer(root)
-            if guard:
-                guard.install, guard.publish = install, publish
-                guard.discard = lambda: temp.unlink(missing_ok=True)
-                staged = True
-            else:
-                install()
-                if kind == "checkpoint":
-                    publish()
-            return result
-        finally:
-            if not staged:
-                temp.unlink(missing_ok=True)
+    def read_small(self, uri: str) -> bytes:
+        with local_path(self.check(uri)).open("rb") as f:
+            return small(f.read(SMALL))
+
+    def put_small(self, uri: str, data: bytes) -> None:
+        atomic_copy(local_path(self.check(uri, True)), BytesIO(small(data)))
 
     def list_tree(self, root_uri: str) -> list[ObjectMeta]:
-        root = local_path(root_uri)
+        root = local_path(self.check(root_uri))
         return [
             ObjectMeta(str(p), p.stat().st_size)
             for p in sorted(root.rglob("*"))
-            if p.is_file() and not p.name.startswith(".part-") and p.resolve().is_relative_to(root)
+            if p.is_file() and p.resolve() == p
         ]
 
-    def list(
-        self, namespace: str, kind: str | None = None, cursor: str | None = None, limit: int = 100
-    ) -> ListPage:
-        root = local_path(namespace)
-        items = [
-            m
-            for m in self.list_tree(str(root / component(kind) if kind else root))
-            if m.uri > (cursor or "") and Path(m.uri) != root / "latest.json"
-        ]
-        return ListPage(items[:limit], items[limit - 1].uri if 0 < limit < len(items) else None)
-
-    def prune(self, namespace: str, keep_uris: frozenset[str]) -> int:
-        root = local_path(namespace)
-        with self.commit:
-            latest = checkpoint_pointer(root)
-            keep = {latest, *map(local_path, keep_uris)}
-            if latest.exists():
-                keep.add(Path(json.loads(latest.read_bytes())["uri"]))
-            remove = [Path(m.uri) for m in self.list_tree(namespace) if Path(m.uri) not in keep]
-            for path in remove:
-                path.unlink()
-            return len(remove)
+    def delete(self, uri: str) -> None:
+        local_path(self.check(uri, True)).unlink(missing_ok=True)

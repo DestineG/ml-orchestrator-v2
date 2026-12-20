@@ -51,6 +51,10 @@ class MockCloudCompute(LocalProcessCompute):
             return EnsureResult(device_lease_id, spec.offer)
         return super().ensure(device_lease_id, spec, create_by, stop_by, reuse_device)
 
+    def send_control(self, did: str, gen: int, payload: dict[str, object]) -> None:
+        if did not in self.allocations:
+            super().send_control(did, gen, payload)
+
     def late_create(self, device: str) -> None:
         self.pending.pop(device)
         self.allocations[device] = "running"
