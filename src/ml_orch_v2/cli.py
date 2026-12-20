@@ -24,7 +24,7 @@ def read(value: str | Json) -> Json:
 
 def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
     cmd, key = args.cmd, args.id
-    if cmd in ("submit", "resume", "wf_tick") and args.interval is not None:
+    if cmd in ("submit", "resume", "wf_tick", "wf_watch") and args.interval is not None:
         m.poll_delay(args.interval)  # Reject invalid intervals before dispatch.
     if cmd.startswith("wf_"):
         engine = WorkflowEngine(m)

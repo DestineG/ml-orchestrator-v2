@@ -273,7 +273,7 @@ class WorkflowEngine:
             if n["status"] != "running" or not n["active_task_lease_id"]:
                 continue
             run = self.master.status(n["active_run_id"])
-            if run["phase"] != "ended":
+            if run["phase"] != "ended" or run.get("recovery_pending"):
                 continue
             outputs = run["outputs"].copy()
             if run["checkpoint"]:
@@ -310,6 +310,8 @@ class WorkflowEngine:
         return self.show(workflow_id)
 
     def tick(self, workflow_id: str, *, wait: bool = False, interval: float | None = None) -> Json:
+        if interval is not None:
+            self.master.poll_delay(interval)
         wf = self.refresh(workflow_id)
         blocked: OrchError | None = None
         if wf["status"] == "active":
@@ -342,8 +344,7 @@ class WorkflowEngine:
     def watch(
         self, workflow_id: str, *, interval: float = 1, sleep: Callable[[float], None] = time.sleep
     ) -> Json:
-        if interval < 0:
-            raise OrchError("invalid watch interval")
+        self.master.poll_delay(interval)
         delay = 1.0
         while True:
             try:
@@ -365,10 +366,10 @@ class WorkflowEngine:
                     and getattr(exc, "winerror", None) not in drops
                 ):
                     raise
-                sleep(delay)
+                sleep(self.master.poll_delay(delay))
                 delay = min(delay * 2, 30)
                 continue
             if wf["status"] != "active":
                 return wf
             delay = 1
-            sleep(interval)
+            sleep(self.master.poll_delay(interval))

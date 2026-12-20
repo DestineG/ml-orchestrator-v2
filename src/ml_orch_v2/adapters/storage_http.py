@@ -136,7 +136,10 @@ class HTTPStorageAdapter(Service):
     def stat(self, uri: str) -> ObjectMeta:
         h, _ = self.call("HEAD", uri)
         sha = h.get("x-checksum-sha256", "")
-        if encoded := h.get("x-amz-checksum-sha256") or h.get("digest", "").removeprefix("sha-256="):
+        digest = h.get("digest", "")
+        if encoded := h.get("x-amz-checksum-sha256") or (
+            digest[8:] if digest.lower().startswith("sha-256=") else ""
+        ):
             sha = base64.b64decode(encoded).hex()
         etag = h.get("etag", "")
         md5 = base64.b64decode(h["content-md5"]).hex() if "content-md5" in h else ""

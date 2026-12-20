@@ -13,7 +13,7 @@ from typing import BinaryIO, cast
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .adapters.storage_local import LocalFSStorage
-from .agent.node_agent import CHUNK, atomic_copy
+from .agent.node_agent import CHUNK, atomic_copy, replace_file
 from .http_scope import authorized
 from .protocols import SMALL, component
 from .types import ReadOnlyViolationError
@@ -103,7 +103,7 @@ def server(root: Path, host: str = "127.0.0.1", port: int = 0, token: str = "") 
                             temp.unlink()
                             raise ValueError()
                         path.parent.mkdir(parents=True, exist_ok=True)
-                        os.replace(temp, path)
+                        replace_file(temp, path)
                     self.send_response(201)
                     self.send_header("X-Checksum-Sha256", sha)
                 else:

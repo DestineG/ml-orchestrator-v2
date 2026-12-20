@@ -3,6 +3,7 @@
 import hashlib
 import http.client
 import json
+import math
 import os
 import re
 import shutil
@@ -70,7 +71,9 @@ def note_retry(op: str, size: int = 0) -> None:
 class Checkpoints:
     """One consumer. Newer sequences supersede the single pending item."""
 
-    def __init__(self, send: Callable[[int, Path], None]):
+    def __init__(self, send: Callable[[int, Path], None], release: Path | None = None):
+        self.release = release
+        self.cancelled = threading.Event()
         self.send = send
         self.pending: tuple[int, Path] | None = None
         self.high = self.superseded = 0
@@ -79,23 +82,33 @@ class Checkpoints:
         self.worker = threading.Thread(target=self.consume, daemon=True)
         self.worker.start()
 
+    def stopped(self) -> bool:
+        if (self.release and self.release.exists()) or (
+            self.deadline is not None and time.time() >= self.deadline
+        ):
+            self.cancelled.set()
+        return self.cancelled.is_set()
+
     def offer(self, seq: int, file: Path) -> None:
         with self.cv:
-            if seq > self.high:
+            if seq > self.high and self.deadline is None and not self.stopped():
                 self.superseded += int(self.pending is not None)
                 self.high, self.pending = seq, (seq, file)
                 self.cv.notify()
 
     def consume(self) -> None:
+        _local.queue = self
         while True:
             with self.cv:
                 self.cv.wait_for(lambda: self.deadline is not None or self.pending is not None)
                 item, self.pending = self.pending, None
-                if not item:
+                if not item or self.stopped():
                     return
             try:
                 self.send(*item)
             except ERRORS as exc:
+                if self.stopped():
+                    return
                 if a := getattr(_local, "agent", None):
                     a.ckpt["max_stall_ms"] = max(a.ckpt["max_stall_ms"], elapsed(a.upload_start))
                     a.box.append({"op": "checkpoint", "error_code": "IO"})
@@ -104,7 +117,7 @@ class Checkpoints:
                     permanent = isinstance(exc, (ValueError, FileNotFoundError))
                     if permanent or getattr(exc, "errno", 0) in (400, 403):
                         continue
-                    retry = self.deadline is None or time.time() + 0.25 < self.deadline
+                    retry = self.deadline is None or time.time() + 0.25 < self.deadline < math.inf
                     if not self.pending and retry:
                         note_retry("checkpoint", getattr(_local, "size", 0))
                         self.pending = item
@@ -112,14 +125,22 @@ class Checkpoints:
 
     def finish(self, deadline: float | None = None, release: Path | None = None) -> None:
         with self.cv:
-            self.deadline = deadline or time.time()
+            self.release = release or self.release
+            self.deadline = deadline if deadline is not None else math.inf
             self.cv.notify()
-        if deadline is None:
-            self.worker.join()
-        while self.worker.is_alive() and deadline is not None and (left := deadline - time.time()) > 0:
-            if release and release.exists():
-                return
-            self.worker.join(min(left, 0.05))
+        while self.worker.is_alive():
+            if self.stopped():
+                with self.cv:
+                    self.pending = None
+                    self.cv.notify()
+                break
+            self.worker.join(min(0.05, max(0, self.deadline - time.time())))
+
+
+def check_checkpoint() -> None:
+    # Only the checkpoint worker is cancellable. Receipt delivery stays independent.
+    if (queue := getattr(_local, "queue", None)) and queue.stopped():
+        raise TimeoutError("checkpoint cancelled")
 
 
 def training_env(extra: dict[str, str]) -> dict[str, str]:
@@ -221,6 +242,7 @@ def request(
     body: bytes | BinaryIO | None = None,
     headers: dict[str, str] | None = None,
 ) -> Iterator[http.client.HTTPResponse]:
+    check_checkpoint()
     u = urlsplit(url)
     if u.scheme not in ("http", "https"):
         raise ValueError("invalid storage URL")
@@ -255,6 +277,18 @@ def request(
 _COMMITS = tuple(threading.Lock() for _ in range(64))
 
 
+def replace_file(temp: Path | str, path: Path) -> None:
+    for retry in range(40):
+        check_checkpoint()
+        try:
+            os.replace(temp, path)
+            return
+        except PermissionError:
+            if retry == 39 or os.name != "nt":
+                raise
+            time.sleep(0.01)
+
+
 def atomic_copy(path: Path, src: BinaryIO, size: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.parent.resolve() != path.parent or path.is_symlink():
@@ -263,6 +297,7 @@ def atomic_copy(path: Path, src: BinaryIO, size: int | None = None) -> None:
     try:
         with os.fdopen(fd, "wb") as tmp:
             while size is None or size > 0:
+                check_checkpoint()
                 block = src.read(min(size or BLOCK, BLOCK))
                 if not block:
                     if size:
@@ -275,14 +310,7 @@ def atomic_copy(path: Path, src: BinaryIO, size: int | None = None) -> None:
             os.fsync(tmp.fileno())
             evict(tmp.fileno(), tmp.tell())
         with _COMMITS[hash(path) % 64]:
-            for retry in range(40):
-                try:
-                    os.replace(temp, path)
-                    return
-                except PermissionError:
-                    if retry == 39 or os.name != "nt":
-                        raise
-                    time.sleep(0.01)
+            replace_file(temp, path)
     finally:
         Path(temp).unlink(missing_ok=True)
 
@@ -310,6 +338,7 @@ def drive_put(plan: Json, name: str, src: BinaryIO, size: int, timeout: float) -
     ids = plan.setdefault("ids", {})
     api = plan.get("api_base", DRIVE)
     for attempt in range(4):
+        check_checkpoint()
         token = plan["access_token"]
         try:
             file = ids.get(name) or drive_find(api, token, plan["write_folder_id"], name, api_timeout)
@@ -346,6 +375,7 @@ def drive_session(
     probe = False
     last = time.monotonic()
     while True:
+        check_checkpoint()
         src.seek(offset)
         block = b"" if probe else src.read(CHUNK)
         span = f"{offset}-{offset + len(block) - 1}" if block else "*"
@@ -385,6 +415,7 @@ def backoff() -> tuple[float | None, ...]:
 
 
 def remaining(timeout: float) -> float:
+    check_checkpoint()
     if agent := getattr(_local, "agent", None):
         timeout = min(timeout, agent.stop_by - time.time())
         if timeout <= 0 or agent.release.exists():
@@ -496,6 +527,7 @@ def http_put(url: str, token: str, src: BinaryIO, size: int, sha: str, timeout: 
     offset, probe = 0, True
     delays = iter(backoff())
     while True:
+        check_checkpoint()
         src.seek(offset)
         block = b"" if probe else src.read(CHUNK)
         if not block and not probe:
@@ -668,39 +700,55 @@ class InputCache:
         with self.locks.setdefault(key, threading.Lock()):
             digest = sha or self.keys.get(key)
             cached = self.root / (digest or key)
-            hit = False
-            if digest and not cached.is_symlink() and cached.is_file() and cached.stat().st_size == size:
+
+            def valid() -> bool:
+                if (
+                    not digest
+                    or cached.is_symlink()
+                    or not cached.is_file()
+                    or cached.stat().st_size != size
+                ):
+                    return False
                 with cached.open("rb") as f:
-                    hit = hashlib.file_digest(f, "sha256").hexdigest() == digest
-                    if hit and not sha and item.get("md5"):
+                    if hashlib.file_digest(f, "sha256").hexdigest() != digest:
+                        return False
+                    if not sha and item.get("md5"):
                         f.seek(0)
-                        hit = hashlib.file_digest(f, "md5").hexdigest() == item["md5"]
-            if hit:
-                if agent := getattr(_local, "agent", None):
-                    agent.transfer["cache_hits"] += 1
-                    agent.transfer["cache_hit_bytes"] += size
-            else:
-                temp = self.root / (key + ".tmp")
-                discard(temp)
+                        return bool(hashlib.file_digest(f, "md5").hexdigest() == item["md5"])
+                    return True
+
+            def link() -> None:
+                cached.chmod(0o444)
                 try:
-                    download(plan, item, temp, timeout)
-                    if not sha:
-                        with temp.open("rb") as f:
-                            digest = hashlib.file_digest(f, "sha256").hexdigest()
-                        cached = self.root / digest
-                        self.keys[key] = digest
-                    with self.commit:
-                        if cached.is_symlink() or (os.name == "nt" and cached.exists()):
-                            discard(cached)
-                        os.replace(temp, cached)
-                finally:
-                    discard(temp)
-            cached.chmod(0o444)
+                    os.link(cached, path)
+                except OSError:
+                    shutil.copyfile(cached, path)
+                    path.chmod(0o444)
+
+            with self.commit:
+                if valid():
+                    link()
+                    if agent := getattr(_local, "agent", None):
+                        agent.transfer["cache_hits"] += 1
+                        agent.transfer["cache_hit_bytes"] += size
+                    return
+            temp = self.root / (key + ".tmp")
+            discard(temp)
             try:
-                os.link(cached, path)
-            except OSError:
-                shutil.copyfile(cached, path)
-                path.chmod(0o444)
+                download(plan, item, temp, timeout)
+                if not sha:
+                    with temp.open("rb") as f:
+                        digest = hashlib.file_digest(f, "sha256").hexdigest()
+                    cached = self.root / digest
+                with self.commit:
+                    # Different object keys may resolve to the very same content.
+                    if not valid():
+                        os.replace(temp, cached)
+                    link()
+                    if not sha and digest:
+                        self.keys[key] = digest
+            finally:
+                discard(temp)
 
     def prune(self, *, final: bool = False) -> None:
         if not self.enabled or not self.root.is_dir() or self.root.resolve() != self.root:
@@ -768,6 +816,17 @@ class Agent:
             data["black_box"] = list(self.box)
         return data
 
+    def apply_refresh(self, msg: Json) -> None:
+        token = msg["access_token"]
+        expiry = msg.get("expires_at", 0)
+        if not isinstance(token, str) or not token or not math.isfinite(expiry):
+            return
+        for plan in self.stores:
+            if msg["storage_id"] == plan["storage_id"]:
+                old = plan.get("token_expires_at") or 0
+                if expiry > old or (not old and "expires_at" not in msg):
+                    plan.update(access_token=token, token_expires_at=expiry)
+
     def refresh(self) -> None:
         address = None if os.name == "nt" else str(self.slot / "refresh")
         with Listener(address, family="AF_PIPE" if os.name == "nt" else "AF_UNIX") as listener:
@@ -776,12 +835,7 @@ class Agent:
             while True:
                 try:
                     with listener.accept() as conn:
-                        msg = json.loads(conn.recv_bytes())
-                        token = msg["access_token"]
-                        if isinstance(token, str) and token:
-                            for plan in self.stores:
-                                if msg["storage_id"] == plan["storage_id"]:
-                                    plan["access_token"] = token
+                        self.apply_refresh(json.loads(conn.recv_bytes()))
                 except (OSError, EOFError, ValueError, KeyError, TypeError):
                     continue
 
@@ -856,6 +910,7 @@ class Agent:
         self.upload_start = time.monotonic()
         meta = upload(self.target, f"ckpt-{seq}", file, self.timeout) | {"seq": seq, "name": file.name}
         pointer = json.dumps(meta | {"fence": self.fence}).encode()
+        check_checkpoint()
         upload(self.target, "latest.json", pointer, self.timeout)
         self.ckpt["committed"] += 1
         duration = elapsed(self.upload_start)
@@ -903,7 +958,7 @@ class Agent:
         if any(p.get("access_token") for p in self.stores):
             threading.Thread(target=self.refresh, daemon=True).start()
         code, gap = -1, False
-        queue = Checkpoints(self.checkpoint)
+        queue = Checkpoints(self.checkpoint, self.release)
 
         def scan() -> None:
             for file in (self.root / "ckpt/ready").iterdir():
@@ -973,7 +1028,7 @@ class Agent:
                 self.done.set()
                 return
             except ERRORS:
-                if time.monotonic() >= end:
+                if self.release.exists() or time.monotonic() >= end:
                     return
                 time.sleep(0.2)
 

@@ -148,6 +148,9 @@ class GDriveAdapter(Service):
         return path
 
     def refresh_token(self, remote: str = "") -> str:
+        return self.refresh_credentials(remote)[0]
+
+    def refresh_credentials(self, remote: str) -> tuple[str, float]:
         remote = remote or self.remote
         if not remote or (self.remote and remote != self.remote):
             raise ValueError("missing or inconsistent Drive remote")
@@ -155,7 +158,7 @@ class GDriveAdapter(Service):
         with self._lock:
             if expiry >= self.expiry(remote):
                 self._tokens[remote] = token, expiry
-            return self._tokens[remote][0]
+            return self._tokens[remote]
 
     def expiry(self, remote: str) -> float:
         with self._lock:

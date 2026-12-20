@@ -178,7 +178,7 @@ for slot in root.iterdir():
             os.chmod(directory,0o700)
     shutil.rmtree(slot)
 cache=root/'_cache'
-if cache.is_dir(): shutil.rmtree(cache)
+if cache.is_dir() and not cache.is_symlink() and cache.resolve() == cache: shutil.rmtree(cache)
 """
         checked(
             invoke(

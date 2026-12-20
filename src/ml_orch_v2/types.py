@@ -280,6 +280,7 @@ class ReleaseResult:
     actual_cost: float | None = None
     balance: float | None = None
     warning: str | None = None
+    never_created: bool = False
 
 
 @dataclass(frozen=True)

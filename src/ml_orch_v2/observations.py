@@ -1,10 +1,13 @@
 """Import immutable task evidence. Never trust an agent-supplied storage path."""
 
 import hashlib
+import http.client
 import json
 import math
+import sqlite3
 import threading
 import time
+from concurrent.futures import Future
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -12,7 +15,7 @@ from .adapters.registry import StorageRegistry
 from .agent.node_agent import redact
 from .db import Database
 from .diagnostics import GROUPS, Diagnostics
-from .protocols import GuardedStorage, component, join_uri
+from .protocols import SMALL, GuardedStorage, component, join_uri
 from .types import Json
 
 TASK = """SELECT t.*,d.stop_by,g.managed_output_prefix,g.readonly_roots_json FROM task_leases t
@@ -28,28 +31,87 @@ AND NOT t.stop_requested AND t.token_revoked AND g.status!='revoked'"""
 )
 
 
+PROBE_SECONDS = 12.0
+PROBE_WINDOW = 60.0
+PROBE_ATTEMPTS = 3
+
+
+def recovery_pending(t: Json) -> bool:
+    if t["reason_code"] != "DEADLINE" or t["task_result"] != "lost" or t["stop_requested"]:
+        return False
+    status = json.loads(t["status_json"] or "{}")
+    return not status.get("deadline_probe") and time.time() < status.get(
+        "probe_expires", t["ended_at"] + PROBE_WINDOW
+    )
+
+
+def classify(t: sqlite3.Row | Json, state: str, outputs: Json) -> tuple[str, str | None]:
+    memory = json.loads(t["telemetry_json"] or "{}")
+    kills = memory.get("oom_kill") if isinstance(memory, dict) else None
+    if t["exit_code"] in (-9, 137) and type(kills) is int and kills > (t["oom_kill_baseline"] or 0):
+        return "failed", "OOM"
+    if state in ("lost", "oom") or not t["receipt_ref"]:
+        return "lost", "OOM" if state == "oom" else "AGENT_LOST"
+    if t["stop_requested"]:
+        return "stopped", "STOP"
+    if t["exit_code"] != 0:
+        return "failed", "EXIT_NONZERO"
+    if set(json.loads(t["spec_json"])["required_outputs"]) - outputs.keys():
+        return "failed", "MISSING_OUTPUT"
+    return "succeeded", None
+
+
 def recover_deadlines(db: Database, stores: StorageRegistry, diag: Diagnostics) -> None:
-    # Claim once across concurrent controllers and restarts, after provider release.
+    # A claim expires even if its controller dies. Only a definitive outcome or
+    # exhausted retry window seals the probe. Storage I/O is outside SQLite.
     pending = DEADLINE + " AND json_extract(t.status_json,'$.deadline_probe') IS NULL"
-    end = time.monotonic() + 3
     for task in db.rows(pending):
-        if time.monotonic() >= end:
-            break
         key = task["device_lease_id"], task["generation"]
+        tid = task["task_lease_id"]
         with db.transaction() as c:
             live = c.execute(pending + FENCE, key).fetchone()
-            if not live or live["task_lease_id"] != task["task_lease_id"]:
+            if not live or live["task_lease_id"] != tid:
                 continue
+            status = json.loads(live["status_json"] or "{}")
+            now = time.time()
+            if status.get("probe_until", 0) > now:
+                continue
+            attempt = status.get("probe_count", 0) + 1
+            expires = status.setdefault("probe_expires", now + PROBE_WINDOW)
+            budget = min(PROBE_SECONDS, expires - now)
+            if attempt > PROBE_ATTEMPTS or budget <= 0:
+                c.execute(
+                    "UPDATE task_leases SET status_json=json_set(status_json,'$.deadline_probe',1) WHERE task_lease_id=?",
+                    (tid,),
+                )
+                continue
+            status.update(probe_count=attempt, probe_until=now + budget + 1)
             c.execute(
-                """UPDATE task_leases SET status_json=json_set(coalesce(status_json,'{}'),'$.deadline_probe',1)
-                       WHERE task_lease_id=?""",
-                (task["task_lease_id"],),
+                "UPDATE task_leases SET status_json=? WHERE task_lease_id=?", (json.dumps(status), tid)
             )
-        db.event("deadline_probe", task)
+        db.event("deadline_probe", task, attempt=attempt)
+        retry = False
         try:
-            sync(db, stores, task, diag, recover_by=end)
-        except Exception as exc:  # noqa: BLE001 - never undo a confirmed release
+            if sync(db, stores, task, diag, recover_by=time.monotonic() + budget):
+                continue
+        except Exception as exc:  # noqa: BLE001 - never undo confirmed release
+            retry = isinstance(
+                exc, (OSError, http.client.HTTPException, sqlite3.OperationalError)
+            ) and not isinstance(exc, FileNotFoundError)
             db.event("deadline_probe_error", task, error=type(exc).__name__)
+        with db.transaction() as c:
+            live = c.execute(pending + FENCE, key).fetchone()
+            if not live or live["task_lease_id"] != tid:
+                continue
+            status = json.loads(live["status_json"])
+            if status.get("probe_count") != attempt:
+                continue
+            status.pop("probe_until", None)
+            if not retry or attempt >= PROBE_ATTEMPTS or time.time() >= expires:
+                status["deadline_probe"] = 1
+            c.execute(
+                "UPDATE task_leases SET status_json=? WHERE task_lease_id=?", (json.dumps(status), tid)
+            )
 
 
 def sync(
@@ -85,6 +147,19 @@ def sync(
             return {}, b""
         return doc, data
 
+    def checkpoint(doc: Json) -> Json:
+        latest: Json = doc.get("latest_ckpt") or {}
+        try:
+            pointer, _ = read("latest")
+        except (OSError, ValueError, http.client.HTTPException):
+            if "exit_code" not in doc:
+                raise
+            return latest
+        seq = pointer.get("seq")
+        if type(seq) is int and seq > latest.get("seq", 0):
+            return pointer
+        return latest
+
     if recover_by is None:
         doc, body = read("terminal")
     else:
@@ -92,65 +167,73 @@ def sync(
             return False
         # Only the caller can commit. A slow storage read can never mutate the
         # ledger after the bounded collection window.
-        verified: list[tuple[Json, bytes]] = []
+        verified: Future[tuple[Json, bytes, Json] | None] = Future()
+
+        def collect() -> tuple[Json, bytes, Json] | None:
+            receipt, raw = read("terminal")
+            if (
+                not receipt
+                or type(receipt.get("exit_code")) is not int
+                or not (t["created_at"] <= float(receipt["ts"]) <= t["stop_by"])
+                or receipt.get("phase", "ended") != "ended"
+            ):
+                return None
+            sha = hashlib.sha256(raw).hexdigest()
+            if (
+                t["receipt_ref"]
+                and t["receipt_ref"]
+                != "ref:" + hashlib.sha256(f"{fence}/receipt/1/{sha}".encode()).hexdigest()
+            ):
+                return None
+            objects: list[tuple[str, Json]] = []
+            if service.driver == "posix":
+                objects.append(("terminal.json", {"size_bytes": len(raw), "sha256": sha}))
+            for output in receipt.get("outputs", []):
+                objects.append(("out-" + component(output["name"]), output))
+            if time.monotonic() >= recover_by:
+                raise TimeoutError()
+            last = checkpoint(receipt)
+            if last:
+                objects.append((f"ckpt-{int(last['seq'])}", last))
+            for filename, item in objects:
+                if time.monotonic() >= recover_by:
+                    raise TimeoutError()
+                uri = guard.writable(join_uri(ns, filename))
+                meta = service.stat(uri)
+                if meta.size_bytes != item["size_bytes"] or (
+                    item.get("file_id") and meta.file_id != item["file_id"]
+                ):
+                    return None
+                if service.driver == "posix" and Path(uri).stat().st_mtime > t["stop_by"]:
+                    return None
+                digest = meta.sha256
+                if not digest:
+                    if not 0 <= meta.size_bytes <= SMALL:
+                        return None
+                    if time.monotonic() >= recover_by:
+                        raise TimeoutError()
+                    with TemporaryDirectory() as temp:
+                        digest = service.download_to(uri, Path(temp) / "object")
+                if digest != item["sha256"]:
+                    return None
+            return receipt, raw, last
 
         def verify() -> None:
             try:
-                receipt, raw = read("terminal")
-                if (
-                    not receipt
-                    or type(receipt.get("exit_code")) is not int
-                    or not (t["created_at"] <= float(receipt["ts"]) <= t["stop_by"])
-                    or receipt.get("phase", "ended") != "ended"
-                ):
-                    return
-                sha = hashlib.sha256(raw).hexdigest()
-                if (
-                    t["receipt_ref"]
-                    and t["receipt_ref"]
-                    != "ref:" + hashlib.sha256(f"{fence}/receipt/1/{sha}".encode()).hexdigest()
-                ):
-                    return
-                objects = [("terminal.json", {"size_bytes": len(raw), "sha256": sha})]
-                for output in receipt.get("outputs", []):
-                    objects.append(("out-" + component(output["name"]), output))
-                if last := receipt.get("latest_ckpt"):
-                    objects.append((f"ckpt-{int(last['seq'])}", last))
-                for filename, item in objects:
-                    if time.monotonic() >= recover_by:
-                        return
-                    uri = guard.writable(join_uri(ns, filename))
-                    meta = service.stat(uri)
-                    if meta.size_bytes != item["size_bytes"] or (
-                        item.get("file_id") and meta.file_id != item["file_id"]
-                    ):
-                        return
-                    if service.driver == "posix" and Path(uri).stat().st_mtime > t["stop_by"]:
-                        return
-                    digest = meta.sha256
-                    if not digest:
-                        with TemporaryDirectory() as temp:
-                            digest = service.download_to(uri, Path(temp) / "object")
-                    if digest != item["sha256"]:
-                        return
-                verified.append((receipt, raw))
-            except Exception:  # noqa: BLE001 - missing or invalid evidence cannot change the outcome
-                return
+                verified.set_result(collect())
+            except Exception as exc:  # noqa: BLE001 - propagate to waiting controller
+                verified.set_exception(exc)
 
-        worker = threading.Thread(target=verify, daemon=True)
-        worker.start()
-        worker.join(max(0, recover_by - time.monotonic()))
-        if not verified or time.monotonic() >= recover_by:
+        threading.Thread(target=verify, daemon=True).start()
+        result = verified.result(timeout=max(0, recover_by - time.monotonic()))
+        if not result:
             return False
-        doc, body = verified[0]
+        doc, body, latest = result
     terminal = bool(doc)
     if not terminal:
         doc, _ = read("status")
-    latest = doc.get("latest_ckpt") or {}
-    if not terminal:
-        pointer, _ = read("latest")
-        if pointer.get("seq", 0) > latest.get("seq", 0):
-            latest = pointer
+    if recover_by is None:
+        latest = checkpoint(doc)
     if not doc and not latest:
         return False
     spec = json.loads(t["spec_json"])
@@ -158,11 +241,16 @@ def sync(
     obsolete = []
     sample: Json = {}
     with db.transaction() as c:
+        if recover_by is not None and time.monotonic() >= recover_by:
+            raise TimeoutError()
         live = c.execute(query, key).fetchone()
         if not live or live["task_lease_id"] != tid:
             return False
-        if live["receipt_ref"] and recover_by is None:
-            return True
+        c.execute(
+            """UPDATE device_leases SET creation_state='OBSERVED'
+                    WHERE device_lease_id=? AND generation=? AND creation_state!='OBSERVED'""",
+            key,
+        )
 
         def record(kind: str, seq: int, filename: str, item: Json) -> str:
             uri = join_uri(prefix, tid, filename)
@@ -171,7 +259,7 @@ def sync(
                 raise ValueError("invalid digest")
             ref = "ref:" + hashlib.sha256(f"{fence}/{kind}/{seq}/{sha}".encode()).hexdigest()
             meta = {k: item[k] for k in ("name", "file_id") if k in item}
-            if live["receipt_ref"]:
+            if live["receipt_ref"] and kind != "checkpoint":
                 if not c.execute(
                     "SELECT 1 FROM artifacts WHERE artifact_ref=? AND producer_task_lease_id=?",
                     (ref, tid),
@@ -216,6 +304,8 @@ def sync(
                     if not row["pinned"]:
                         c.execute("DELETE FROM artifacts WHERE artifact_ref=?", (row["artifact_ref"],))
                         obsolete.append(row["uri"])
+        if live["receipt_ref"] and recover_by is None:
+            return True
         if doc:
             ts = float(doc["ts"])
             if not math.isfinite(ts):
@@ -258,8 +348,11 @@ def sync(
                 {"sha256": hashlib.sha256(body).hexdigest(), "size_bytes": len(body)},
             )
             if recover_by is not None:
-                missing = set(spec["required_outputs"]) - outputs.keys()
-                reason = "EXIT_NONZERO" if doc["exit_code"] else "MISSING_OUTPUT" if missing else None
+                current = dict(
+                    c.execute("SELECT * FROM task_leases WHERE task_lease_id=?", (tid,)).fetchone()
+                )
+                current.update(receipt_ref=receipt, exit_code=doc["exit_code"])
+                result_code, reason = classify(current, "finished", outputs)
                 c.execute(
                     """UPDATE task_leases SET receipt_ref=?,exit_code=?,log_gap=?,task_result=?,
                     reason_code=?,outputs_json=? WHERE task_lease_id=?""",
@@ -267,11 +360,19 @@ def sync(
                         receipt,
                         doc["exit_code"],
                         bool(doc.get("log_gap", True)),
-                        "failed" if reason else "succeeded",
+                        result_code,
                         reason,
                         json.dumps(outputs),
                         tid,
                     ),
+                )
+                resolved = outputs.copy()
+                if current["latest_ckpt_ref"]:
+                    resolved["checkpoint"] = current["latest_ckpt_ref"]
+                c.execute(
+                    """UPDATE workflow_nodes SET status=?,resolved_outputs_json=?,updated_at=?
+                    WHERE active_task_lease_id=? AND active_run_id=? AND status IN ('running','failed')""",
+                    (result_code, json.dumps(resolved), now, tid, t["run_id"]),
                 )
             else:
                 c.execute(

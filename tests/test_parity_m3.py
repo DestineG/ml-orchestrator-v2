@@ -165,7 +165,8 @@ def test_all_paid_deadlines_release_before_any_probe_and_import_once(tmp_path):
             write_terminal(tmp_path, t)
         m.reconcile(time.time() + 61)
         m.reconcile()
-        assert len(reads) == 2 and all(n == 2 and uri.endswith("terminal.json") for n, uri in reads)
+        assert len(reads) == 4 and all(n == 2 for n, _ in reads)
+        assert sum(uri.endswith("terminal.json") for _, uri in reads) == 2
         assert not m.leases()
         for task in tasks:
             status = m.status(task["run"])
@@ -464,7 +465,8 @@ def test_cli_interval_events_and_cached_reuse_headroom(tmp_path):
         assert tool(m, "events", run=t["run"], limit=1) == rows
 
 
-def test_blocked_probe_is_bounded_and_cannot_commit_later(tmp_path):
+def test_blocked_probe_is_bounded_and_cannot_commit_later(tmp_path, monkeypatch):
+    monkeypatch.setattr("ml_orch_v2.observations.PROBE_SECONDS", 0.25)
     dev = Device(tmp_path / "slots")
     started, unblock, returned = threading.Event(), threading.Event(), threading.Event()
 
@@ -490,9 +492,10 @@ def test_blocked_probe_is_bounded_and_cannot_commit_later(tmp_path):
         finally:
             unblock.set()
         assert returned.wait(2)
-        m.reconcile()
         assert m.status(t["run"])["task_result"] == "lost"
         assert not m.db.rows("SELECT * FROM artifacts")
+        m.reconcile()
+        assert m.status(t["run"])["task_result"] == "succeeded"
 
 
 def test_drive_configured_refresh_lead_survives_controller_restart(tmp_path):
@@ -537,4 +540,5 @@ def test_parallel_controllers_probe_once(tmp_path):
 
         with ThreadPoolExecutor(4) as pool:
             list(pool.map(recover, range(4)))
-        assert len(reads) == 1 and m.status(t["run"])["task_result"] == "succeeded"
+        assert len(reads) == 2 and sum(uri.endswith("terminal.json") for uri in reads) == 1
+        assert m.status(t["run"])["task_result"] == "succeeded"

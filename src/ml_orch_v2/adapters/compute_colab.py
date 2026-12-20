@@ -315,7 +315,10 @@ class ColabAdapter(DetachedLease):
                     (slot / "lost").touch()
                 status = "lost"
             elif did in sessions:
-                status = self.state(slot)
+                try:
+                    status = self.state(slot)
+                except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
+                    status = "unknown"
             else:
                 if not (slot / "active").exists():
                     continue

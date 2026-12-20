@@ -67,6 +67,11 @@ class MockCloudCompute(LocalProcessCompute):
     def release(self, device_lease_id: str, backend_ref: str | None = None) -> ReleaseResult:
         if time.time() < self.pending.get(device_lease_id, 0):
             return ReleaseResult(False)
+        absent = device_lease_id in self.pending and device_lease_id not in self.allocations
         self.pending.pop(device_lease_id, None)
         self.allocations.pop(device_lease_id, None)
-        return replace(super().release(device_lease_id, backend_ref), actual_cost=self.actual_cost)
+        return replace(
+            super().release(device_lease_id, backend_ref),
+            actual_cost=self.actual_cost,
+            never_created=absent,
+        )

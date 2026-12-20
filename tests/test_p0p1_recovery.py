@@ -133,7 +133,11 @@ def test_drive_expiry_survives_restart_without_remote(tmp_path):
         peer.reconcile(expiry + 100)
         assert calls == ["lab"] * 3
         assert device.messages == [
-            (t["device_lease"], 1, {"storage_id": "gdrive", "access_token": "access-3"})
+            (
+                t["device_lease"],
+                1,
+                {"storage_id": "gdrive", "access_token": "access-3", "expires_at": now + 5000},
+            )
         ]
         row = peer.db.one(TASK, t["run"])
         assert json.loads(row["token_expiries_json"])["gdrive"] == now + 5000
