@@ -25,3 +25,10 @@
 
 ### 4. 大卡场景下缩短默认断点发布间隔（业务/模板建议）
 - **实测数据**：457.8 MB 断点直传 Drive 仅需 **15.95 秒**（0 重试），而 `repro_v3_mlorch_wrapper.py` 默认 `MLR_CKPT_MIN_INTERVAL_S = 900`（15 分钟）。在高速卡上可将业务断点间隔调至 **5–8 分钟**，大幅降低突发故障回退损失。
+
+### 5. `compute_colab.py` 在 503 后核验 `sessions()` 遇瞬时网络抖动无重试，误将干净 503 升级为 `CREATE_EXPIRED` 并消耗重试额度
+- **现场现象**：第 3 轮抢 `G4` 返回干净 503 后，紧随其后的 `colab sessions` 核验遭遇一次 4.3 秒的瞬时网络/代理抖动（`rc=1`），`ensure()` 直接抛出 `IO` → 进入 `PendingVerify` → 420 秒后 `CREATE_EXPIRED`（0 CU），白白消耗了 1 次 `max_retries_per_run` 额度并导致整条工作流撞 `retry limit` 停机。
+- **目标修复**：503 拒配后调用 `self.sessions()` 做残留核验时，增加有界短重试（如 2–3 次、间隔 2s），过滤瞬时网络/代理抖动，避免将干净 503 误升级为 `PendingVerify / CREATE_EXPIRED`。
+
+### 6. 实盘已现场修复记录（2026-12-20）
+- **`bd4c31f`**：修复 `compute_colab.py:255` 使用整段 `re.fullmatch` 导致真实多行 `[colab]` 503 拒配输出被误判为 `PendingVerify → CREATE_EXPIRED` 的问题（保留对混合输出与 `"503 ms"` 的严格拦截）。
