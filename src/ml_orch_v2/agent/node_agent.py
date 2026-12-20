@@ -20,6 +20,7 @@ from subprocess import DEVNULL, PIPE, STDOUT, Popen
 from tempfile import mkstemp
 from typing import Any, BinaryIO, TypedDict
 from urllib.parse import quote, urlencode, urljoin, urlsplit
+from urllib.request import getproxies
 
 type Json = dict[str, Any]
 Streams = TypedDict("Streams", {"stdin": int, "stdout": int, "stderr": int})
@@ -197,12 +198,21 @@ def request(
     u = urlsplit(url)
     if u.scheme not in ("http", "https"):
         raise ValueError("invalid storage URL")
+    proxy = None if u.hostname in ("127.0.0.1", "localhost", "::1") else getproxies().get(u.scheme)
     client = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
     auth = {"Authorization": "Bearer " + token} if token else {}
-    with closing(client(u.netloc, timeout=max(0.01, timeout))) as conn:
-        conn.request(
-            method, (u.path or "/") + ("?" + u.query if u.query else ""), body, auth | (headers or {})
-        )
+    target = (u.path or "/") + ("?" + u.query if u.query else "")
+    if proxy:
+        pu = urlsplit(proxy if "://" in proxy else "http://" + proxy)
+        conn = client(pu.netloc, timeout=max(0.01, timeout))
+        if u.scheme == "https":
+            conn.set_tunnel(u.hostname or "", u.port or 443)
+        else:
+            target = url
+    else:
+        conn = client(u.netloc, timeout=max(0.01, timeout))
+    with closing(conn):
+        conn.request(method, target, body, auth | (headers or {}))
         with conn.getresponse() as r:
             if r.status == 404:
                 raise FileNotFoundError("object not found")
