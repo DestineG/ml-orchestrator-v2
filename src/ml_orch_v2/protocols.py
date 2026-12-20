@@ -8,6 +8,7 @@ from typing import BinaryIO, Protocol
 from urllib.parse import quote, unquote, urlsplit
 from urllib.request import url2pathname
 
+from .agent.node_agent import resolve_path
 from .types import (
     ComputeCapabilities,
     EnsureResult,
@@ -143,8 +144,7 @@ class Service:
 
     def seal(self, uri: str) -> ObjectMeta:
         meta = self.stat(uri)
-        if meta.size_bytes < 0 or not (meta.sha256 or meta.md5 or meta.etag):
-            raise ValueError("object has no verifiable metadata")
+        verify_metadata(meta)
         return meta
 
     def list_tree(self, root_uri: str) -> list[ObjectMeta]:
@@ -177,12 +177,12 @@ class Service:
 
 def canonical(uri: str) -> Path | str:
     if not re.match(r"^[a-zA-Z][\w+.-]+://", uri):
-        return Path(uri).resolve()
+        return resolve_path(Path(uri))
     parts = urlsplit(uri)
     authority = parts.netloc.lower()
     if parts.scheme == "file":
         host = "" if authority in ("", "localhost") else "//" + authority
-        return Path(url2pathname(host + parts.path)).resolve()
+        return resolve_path(Path(url2pathname(host + parts.path)))
     if parts.username is not None or parts.query or parts.fragment or "\\" in parts.netloc:
         raise ReadOnlyViolationError(uri)
     path = posixpath.normpath("/" + unquote(parts.path).replace("\\", "/").lstrip("/"))
@@ -218,6 +218,30 @@ def join_uri(prefix: str, *parts: str) -> str:
     if isinstance(root, Path):
         return str(root.joinpath(*parts))
     return root.removesuffix("/") + "/" + "/".join(quote(component(p), safe="") for p in parts)
+
+
+def verify_metadata(meta: ObjectMeta) -> None:
+    if meta.size_bytes < 0 or not (meta.sha256 or meta.md5 or meta.etag):
+        raise ValueError("object has no verifiable metadata")
+
+
+def tree_parts(root: str, uri: str) -> tuple[str, ...]:
+    """Check the original listing before canonicalization can hide unsafe segments."""
+    base = canonical(root)
+    if isinstance(base, Path):
+        prefix = str(base).rstrip("/\\")
+        raw = uri[len(prefix) + 1 :]
+        if not uri.startswith((prefix + "/", prefix + "\\")):
+            raise ReadOnlyViolationError(uri)
+        parts = raw.replace("\\", "/").split("/") if base.drive else raw.split("/")
+    else:
+        prefix = base.rstrip("/") + "/"
+        if not uri.startswith(prefix):
+            raise ReadOnlyViolationError(uri)
+        parts = [unquote(p) for p in uri[len(prefix) :].split("/")]
+    if not within(canonical(uri), base):
+        raise ReadOnlyViolationError(uri)
+    return tuple(component(p) for p in parts)
 
 
 def component(name: str) -> str:

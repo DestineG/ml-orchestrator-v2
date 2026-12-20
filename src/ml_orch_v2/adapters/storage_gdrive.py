@@ -141,17 +141,20 @@ class GDriveAdapter(Service):
 
     def stat(self, uri: str) -> ObjectMeta:
         row = json.loads(self.transport.call("lsjson", "--stat", "--hash", self.path(uri)))
+        return self.metadata(uri, row)
+
+    @staticmethod
+    def metadata(uri: str, row: Json) -> ObjectMeta:
         hashes = {k.lower().replace("-", ""): v.lower() for k, v in row.get("Hashes", {}).items()}
         return ObjectMeta(
             uri, int(row["Size"]), hashes.get("sha256", ""), hashes.get("md5", ""), row["ID"]
         )
 
     def list_tree(self, root_uri: str) -> list[ObjectMeta]:
-        rows = json.loads(self.transport.call("lsjson", "-R", "--files-only", self.path(root_uri)))
-        return [
-            ObjectMeta(join_uri(root_uri, *r["Path"].split("/")), int(r["Size"]), file_id=r["ID"])
-            for r in rows
-        ]
+        rows = json.loads(
+            self.transport.call("lsjson", "-R", "--files-only", "--hash", self.path(root_uri))
+        )
+        return [self.metadata(join_uri(root_uri, *r["Path"].split("/")), r) for r in rows]
 
     def folder(self, ns: str) -> str:
         path = self.path(ns, True).partition(":")[2]

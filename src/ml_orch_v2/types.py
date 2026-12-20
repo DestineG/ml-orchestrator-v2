@@ -108,6 +108,7 @@ class TaskSpec:
     input_stall_s: float = 120.0
     heartbeat_interval_s: float = 15.0
     checkpoint_keep: int = 3
+    input_roots: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.checkpoint_keep) is not int or self.checkpoint_keep < 1:
@@ -133,6 +134,7 @@ class TaskSpec:
     def parse(cls, data: Json) -> Self:
         cls.validate_fields(data)
         values = data.copy()
+        values["input_roots"] = tuple(data.get("input_roots", ()))
         values["needs"] = HardwareNeeds(**data.get("needs", {}))
         return cls(**values)
 

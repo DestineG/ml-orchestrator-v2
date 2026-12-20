@@ -383,7 +383,7 @@ def test_old_request_key_preserves_identity_with_default_controls(tmp_path):
     provider = CapturingCloud(tmp_path / "slots", {"H100": "running"})
     spec = TaskSpec(("train",))
     old = asdict(spec)
-    for name in ("checkpoint_keep", "heartbeat_interval_s", "input_stall_s"):
+    for name in ("checkpoint_keep", "heartbeat_interval_s", "input_stall_s", "input_roots"):
         del old[name]
     raw = json.dumps(old, sort_keys=True)
     legacy = hashlib.sha256(json.dumps([raw, None, None]).encode()).hexdigest()

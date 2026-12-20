@@ -10,8 +10,8 @@ from http.client import HTTPException
 
 from .agent.node_agent import training_env
 from .master import GRANT, LocalMaster
-from .protocols import TreeCache, component, within
-from .types import BudgetExceeded, CapacityUnavailable, Json, OrchError, ReadOnlyViolationError, TaskSpec
+from .protocols import canonical, component
+from .types import BudgetExceeded, CapacityUnavailable, Json, OrchError, TaskSpec
 
 WF = "SELECT * FROM workflows WHERE workflow_id=?"
 NODES = "SELECT * FROM workflow_nodes WHERE workflow_id=? ORDER BY node_id"
@@ -46,9 +46,12 @@ class WorkflowEngine:
         self.master, self.db = master, master.db
 
     def plan(self, grant_id: str, nodes: Json) -> Json:
-        grant = self.db.one(GRANT, grant_id)
-        allowed = [self.master.storage.resolve(r) for r in json.loads(grant["readonly_roots_json"])]
-        cache = TreeCache(self.master.storage)
+        result = self._templates(nodes)
+        self._freeze_trees(grant_id, result)
+        return result
+
+    @staticmethod
+    def _templates(nodes: Json) -> Json:
         result = {}
         for name, template in nodes.items():
             if not isinstance(template, dict):
@@ -57,15 +60,22 @@ class WorkflowEngine:
             spec = template.copy()
             if "env" in spec:
                 spec["env"] = training_env(spec["env"])
-            inputs = list(spec.get("inputs", []))
-            for root in spec.pop("input_roots", []):
-                if not any(within(self.master.storage.resolve(root), r) for r in allowed):
-                    raise ReadOnlyViolationError(root)
-                inputs.extend(obj.uri for obj in cache.list_tree(root))
-            spec["inputs"] = list(dict.fromkeys(inputs))
+            spec["inputs"] = list(dict.fromkeys(spec.get("inputs", ())))
+            if "input_roots" in spec:
+                spec["input_roots"] = list(dict.fromkeys(str(canonical(r)) for r in spec["input_roots"]))
             result[name] = spec
         validate(result)
         return result
+
+    def _freeze_trees(self, grant_id: str, result: Json) -> None:
+        # Freeze the shared trees once, independently of late-bound upstream inputs.
+        trees = self.master.seal_trees(
+            [r for n in result.values() for r in n.get("input_roots", ())], grant_id
+        )
+        for node in result.values():
+            node.pop("tree_refs", None)
+            if node.get("input_roots"):
+                node["tree_refs"] = [ref for r in node["input_roots"] for ref in trees[r]]
 
     def create(self, workflow_id: str, grant_id: str, nodes: Json) -> Json:
         nodes = self.plan(grant_id, nodes)
@@ -124,10 +134,14 @@ class WorkflowEngine:
                 ]
             if count > grant["max_retries_per_run"]:
                 raise OrchError("retry limit")
-        plans = self.plan(
-            wf["grant_id"], {k: update if k == node_id else v["spec"] for k, v in wf["nodes"].items()}
+        plans = self._templates(
+            {k: update if k == node_id else v["spec"] for k, v in wf["nodes"].items()}
         )
         spec = plans[node_id]
+        if "tree_refs" in changes:
+            raise OrchError("tree_refs are generated from input_roots")
+        if "input_roots" in changes:
+            self._freeze_trees(wf["grant_id"], {node_id: spec})
         now = time.time()
         with self.db.transaction() as c:
             if c.execute(WF, (workflow_id,)).fetchone()["updated_at"] != wf["updated_at"]:

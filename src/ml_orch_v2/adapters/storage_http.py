@@ -109,5 +109,12 @@ class HTTPStorageAdapter(Service):
     def list_tree(self, root_uri: str) -> list[ObjectMeta]:
         rows = json.loads(self.call("GET", root_uri, query="?list=1")[1])
         return [
-            ObjectMeta(join_uri(root_uri, *row["path"].split("/")), int(row["size"])) for row in rows
+            ObjectMeta(
+                join_uri(root_uri, *row["path"].split("/")),
+                int(row["size"]),
+                (row.get("sha256") or "").lower(),
+                (row.get("md5") or "").lower(),
+                etag=row.get("etag") or "",
+            )
+            for row in rows
         ]

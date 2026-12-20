@@ -28,7 +28,10 @@ class LocalFSStorage(Service):
         return super().compatible(caps) and self.volume_id in caps.mounted_volumes
 
     def stat(self, uri: str) -> ObjectMeta:
-        path = local_path(self.check(uri))
+        return self._metadata(local_path(self.check(uri)))
+
+    @staticmethod
+    def _metadata(path: Path) -> ObjectMeta:
         with path.open("rb") as f:
             digest = hashlib.file_digest(f, "sha256").hexdigest()
         return ObjectMeta(str(path), path.stat().st_size, digest)
@@ -54,11 +57,7 @@ class LocalFSStorage(Service):
 
     def list_tree(self, root_uri: str) -> list[ObjectMeta]:
         root = local_path(self.check(root_uri))
-        return [
-            ObjectMeta(str(p), p.stat().st_size)
-            for p in sorted(root.rglob("*"))
-            if p.is_file() and p.resolve() == p
-        ]
+        return [self._metadata(p) for p in sorted(root.rglob("*")) if p.is_file() and p.resolve() == p]
 
     def delete(self, uri: str) -> None:
         local_path(self.check(uri, True)).unlink(missing_ok=True)

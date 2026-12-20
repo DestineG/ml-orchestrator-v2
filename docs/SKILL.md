@@ -24,7 +24,19 @@ uv run --project . ml-orch-v2 --json run submit demo '{"command":["python","-c",
 
 ## Task and workflow files
 
-A task needs an argv array in `command`. Optional `code`, `inputs` and `resume_from` take sealed refs or files inside the grant's `readonly_roots`. Stage distinct basenames. Read from `ML_CODE_DIR`, `ML_INPUT_DIR` and `ML_RESUME_DIR`. Write temporary files under `ML_WORK_DIR`, rename complete checkpoint files to `ML_CKPT_DIR/ready/<positive-sequence>`, poll `ML_STOP_FILE`, and place every `required_outputs` file under `ML_OUTPUT_DIR` before exiting 0.
+A task needs an argv array in `command`. Optional `code`, `inputs` and `resume_from` take sealed refs or files inside the grant's `readonly_roots`. Single files in `inputs` keep their basenames. Read from `ML_CODE_DIR`, `ML_INPUT_DIR` and `ML_RESUME_DIR`. Write temporary files under `ML_WORK_DIR`, rename complete checkpoint files to `ML_CKPT_DIR/ready/<positive-sequence>`, poll `ML_STOP_FILE`, and place every `required_outputs` file under `ML_OUTPUT_DIR` before exiting 0.
+
+Use `input_roots` on a task or workflow node to stage read-only directory trees. Each directory must be inside a grant's `readonly_roots`. For example, with a configured `data` store and access to `store://data/research`, submit this task.
+
+```json
+{
+  "input_roots": ["store://data/research/dataset"],
+  "inputs": ["store://data/research/config.json"],
+  "command": ["python", "-c", "import os, pathlib; root = pathlib.Path(os.environ['ML_INPUT_DIR']); print((root / 'dataset/a/manifest.json').read_text())"]
+}
+```
+
+The agent stages `dataset/a/manifest.json`, `dataset/b/manifest.json` and `config.json` under `ML_INPUT_DIR`. Paths must be unique ignoring case. Empty directories are omitted. The controller seals the listing in one transaction. HTTP listings need a size and SHA-256, MD5 or ETag for each file. Drive uses a single recursive metadata query per root. Keep the source files unchanged until the agent has verified them. Windows read-only attributes do not provide filesystem access control.
 
 The input stall timeout defaults to 120 seconds (`input_stall_s`), with up to five attempts and exponential backoff and a fresh digest check on each download. Heartbeats default to every 15 seconds (`heartbeat_interval_s`). Keep `heartbeat_timeout_s` comfortably above that interval. Set `checkpoint_keep` to a positive integer to retain the newest checkpoints (default 3). Pinned inputs are preserved. Receipt grace is capped at 120 seconds. Paid leases still end at `stop_by`.
 
@@ -45,7 +57,7 @@ Save this example as `flow.json`.
 ```
 
 1. Run `wf plan demo @flow.json`, then `wf create experiment demo @flow.json`. Each operation lists each distinct node `input_roots` directory once. Output bindings `@node/name` and `@node/checkpoint` resolve on dispatch.
-2. Use `wf show experiment` and `wf patch experiment train @changes.json` for pending nodes. Patches replace supplied top-level fields including `deps` or `needs`.
+2. Use `wf show experiment` and `wf patch experiment train @changes.json` for pending nodes. Patches replace supplied top-level fields including `deps` or `needs`. Supply `input_roots` again to refresh a tree snapshot. Other patches preserve the sealed references.
 3. `wf tick experiment` runs one ready wave to completion. `wf watch experiment` advances the DAG and backs off on transient disconnects.
 4. After failure, use `wf patch experiment train @changes.json --resume` for the failed node's checkpoint or `--retry` to rerun its template. Watch again. Successful upstream nodes retain their outputs.
 

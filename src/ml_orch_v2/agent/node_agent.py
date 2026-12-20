@@ -415,6 +415,46 @@ def upload(plan: Json, name: str, data: Path | bytes, timeout: float) -> Json:
     return meta
 
 
+INPUT_DIRS = ("code", "inputs", "resume")
+
+
+def resolve_path(path: Path) -> Path:
+    resolved = path.resolve()
+    # On Windows a concurrent mkdir can change ERROR_PATH_NOT_FOUND to
+    # ERROR_FILE_NOT_FOUND mid-resolve, leaving an extended prefix on a normal path.
+    if os.name == "nt" and resolved.drive.startswith("\\\\?\\") and not path.drive.startswith("\\\\?\\"):
+        return path.resolve()
+    return resolved
+
+
+def input_path(root: Path, item: Json) -> Path:
+    folder: str = item["dir"]
+    if folder not in INPUT_DIRS:
+        raise ValueError("unsafe input folder")
+    relative = item.get("relpath", item.get("name"))
+    if not isinstance(relative, str) or not relative:
+        raise ValueError("invalid input path")
+    parts = relative.split("/")
+    if any(p in ("", ".", "..") or re.search(r"[\\:\x00]", p) for p in parts):
+        raise ValueError("unsafe input path")
+    base = root / folder
+    path = base.joinpath(*parts)
+    resolved = resolve_path(path)
+    if not resolved.is_relative_to(base) or resolved != path:
+        raise ValueError("unsafe input path")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def input_modes(root: Path, mode: int) -> None:
+    for folder in INPUT_DIRS:
+        base = root / folder
+        if base.is_dir() and base.resolve() == base:
+            for directory, children, _ in base.walk():
+                children[:] = [p for p in children if not (directory / p).is_junction()]
+                directory.chmod(mode)
+
+
 class Agent:
     def __init__(self, config: Json, slot: Path):
         self.slot, self.root = slot, slot / "sandbox"
@@ -562,14 +602,13 @@ class Agent:
 
         def stage(pair: tuple[Json, Json]) -> None:
             plan, item = pair
-            path = self.root / item["dir"] / item["name"]
+            path = input_path(self.root, item)
             download(plan, item, path, self.spec.get("input_stall_s", 120))
 
         try:
             with ThreadPoolExecutor(4) as pool:
                 list(pool.map(stage, ((p, i) for p in self.stores for i in p["reads"])))
-            for folder in ("code", "inputs", "resume"):
-                (self.root / folder).chmod(0o555)
+            input_modes(self.root, 0o555)
             released = (self.slot.parent / "release").exists()
             if released or self.stop.is_set() or time.time() >= self.stop_by:
                 raise ValueError("stopped")
@@ -655,8 +694,7 @@ if __name__ == "__main__":
             os.chmod(path, 0o700)
             fn(path)
 
-        for folder in ("code", "inputs", "resume"):
-            with suppress(OSError):
-                (root / folder).chmod(0o755)
+        with suppress(OSError):
+            input_modes(root, 0o755)
         shutil.rmtree(root, onexc=retry)
         (slot / "clean").touch()

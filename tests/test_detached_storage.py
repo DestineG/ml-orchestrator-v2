@@ -342,7 +342,8 @@ elif cmd=="lsjson":
         if not path.is_file(): sys.exit(4)
         print(json.dumps({"Size":path.stat().st_size,"ID":name,"Hashes":{"md5":hashlib.md5(path.read_bytes()).hexdigest()}}))
     else:
-        print(json.dumps([{"Path":"dataset","Size":6,"ID":"dataset"}]))
+        assert args[:3]==["-R","--files-only","--hash"]
+        print(json.dumps([{"Path":"dataset","Size":6,"ID":"dataset","Hashes":{"MD5":hashlib.md5(b"sample").hexdigest()}}]))
 else:
     sys.exit(9)
 """
@@ -413,7 +414,7 @@ def test_real_rclone_metadata_and_detached_drive_rest(tmp_path, http_root, drive
             )
             script = """import os,pathlib
 assert not any(('short'+'-lived') in v for v in os.environ.values())
-assert (pathlib.Path(os.environ['ML_INPUT_DIR'])/'dataset').read_bytes()==b'sample'
+assert (pathlib.Path(os.environ['ML_INPUT_DIR'])/'input/dataset').read_bytes()==b'sample'
 (pathlib.Path(os.environ['ML_OUTPUT_DIR'])/'answer').write_bytes(b'42')
 (pathlib.Path(os.environ['ML_CKPT_DIR'])/'ready/3').write_bytes(b'checkpoint')
 """
@@ -422,7 +423,7 @@ assert (pathlib.Path(os.environ['ML_INPUT_DIR'])/'dataset').read_bytes()==b'samp
             task = TaskSpec.parse(master.prepare(planned["first"], "g"))
             assert not calls
             log = (tmp_path / "calls").read_text()
-            assert log.count("lsjson -R") == 1 and "--hash" in log
+            assert log.count("lsjson") == 1 and "lsjson -R --files-only --hash" in log
             t = master.submit("g", task)
             until(
                 lambda: (

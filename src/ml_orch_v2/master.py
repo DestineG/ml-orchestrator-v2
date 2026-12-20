@@ -25,6 +25,8 @@ from .protocols import (
     canonical,
     component,
     join_uri,
+    tree_parts,
+    verify_metadata,
     within,
 )
 from .types import (
@@ -41,6 +43,7 @@ from .types import (
     InspectResult,
     Json,
     NoCompatibleAccess,
+    ObjectMeta,
     Offer,
     OrchError,
     PendingVerify,
@@ -48,6 +51,8 @@ from .types import (
     StaleLease,
     TaskSpec,
 )
+
+type ArtifactRow = tuple[str, str, str, str, str, int, str, float]
 
 DEV = "SELECT * FROM device_leases WHERE device_lease_id=?"
 TASK = "SELECT * FROM task_leases WHERE run_id=? ORDER BY attempt_no DESC LIMIT 1"
@@ -198,54 +203,102 @@ class LocalMaster:
             return self.seal(value, kind)
 
         spec = data.copy()
+        tree_roots = spec.pop("input_roots", ())
+        tree_refs = spec.pop("tree_refs", None)
+        if tree_refs is None:
+            trees = self.seal_trees(tree_roots, grant_id) if tree_roots else {}
+            tree_refs = [r for refs in trees.values() for r in refs]
+        elif (
+            not tree_roots
+            or not isinstance(tree_refs, list)
+            or not all(isinstance(r, str) and r.startswith("ref:") for r in tree_refs)
+        ):
+            raise OrchError("invalid tree references")
+        elif any(not any(within(self.storage.resolve(p), r) for r in roots) for p in tree_roots):
+            raise ReadOnlyViolationError("input_roots")
         for key, kind in (("code", "code"), ("resume_from", "checkpoint")):
             if spec.get(key) is not None:
                 spec[key] = resolve(spec[key], kind)
-        if "inputs" in spec:
-            spec["inputs"] = [resolve(r, "dataset") for r in spec["inputs"]]
+        if "inputs" in spec or tree_roots:
+            spec["inputs"] = [resolve(r, "dataset") for r in spec.get("inputs", ())]
+            spec["inputs"].extend(tree_refs)
         return spec
 
+    def seal_trees(self, paths: list[str] | tuple[str, ...], grant_id: str) -> dict[str, list[str]]:
+        grant = self.db.one(GRANT, grant_id)
+        allowed = [self.storage.resolve(r) for r in json.loads(grant["readonly_roots_json"])]
+        roots = dict.fromkeys(str(canonical(path)) for path in paths)
+        for root in roots:
+            resolved = self.storage.resolve(root)
+            if not any(within(resolved, r) for r in allowed):
+                raise ReadOnlyViolationError(root)
+
+        rows: list[ArtifactRow] = []
+        result: dict[str, list[str]] = {}
+        for root in roots:
+            service, _ = self.storage.locate(root)
+            name = component(artifact_name(root) or urlsplit(root).netloc)
+            refs = result[root] = []
+            for meta in sorted(self.storage.list_tree(root), key=lambda m: m.uri):
+                relpath = "/".join((name, *tree_parts(root, meta.uri)))
+                row = self._artifact_row(service.storage_id, meta.uri, "dataset", meta, relpath)
+                rows.append(row)
+                refs.append(row[0])
+        self._insert_artifacts(rows)
+        return result
+
+    @staticmethod
+    def _artifact_row(
+        storage_id: str, uri: str, kind: str, meta: ObjectMeta, relpath: str = ""
+    ) -> ArtifactRow:
+        verify_metadata(meta)
+        if kind not in ("code", "dataset", "env", "checkpoint", "receipt", "output"):
+            raise OrchError("invalid artifact kind")
+        details = asdict(meta)
+        if relpath:
+            details["relpath"] = relpath
+        info = json.dumps(details, sort_keys=True)
+        identity = json.dumps([storage_id, uri, kind, info]).encode()
+        ref = "ref:" + hashlib.sha256(identity).hexdigest()
+        return ref, storage_id, uri, kind, meta.sha256, meta.size_bytes, info, time.time()
+
+    def _insert_artifacts(self, rows: list[ArtifactRow]) -> None:
+        if rows:
+            with self.db.transaction() as c:
+                c.executemany(
+                    """INSERT OR IGNORE INTO artifacts(artifact_ref,storage_id,uri,kind,sha256,size_bytes,meta_json,created_at)
+                       VALUES(?,?,?,?,?,?,?,?)""",
+                    rows,
+                )
+
     def seal(self, path: Path | str, kind: str) -> str:
-        path = canonical(str(path))
-        service, uri = self.storage.locate(str(path))
-        meta = service.seal(uri)
-        info = json.dumps(asdict(meta), sort_keys=True)
-        ref = (
-            "ref:"
-            + hashlib.sha256(
-                json.dumps([service.storage_id, str(path), kind, info]).encode()
-            ).hexdigest()
-        )
-        with self.db.transaction() as c:
-            c.execute(
-                """INSERT INTO artifacts(artifact_ref,storage_id,uri,kind,sha256,size_bytes,meta_json,created_at)
-                      VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(artifact_ref) DO NOTHING""",
-                (
-                    ref,
-                    service.storage_id,
-                    str(path),
-                    kind,
-                    meta.sha256,
-                    meta.size_bytes,
-                    info,
-                    time.time(),
-                ),
-            )
-        return ref
+        path = str(canonical(str(path)))
+        service, uri = self.storage.locate(path)
+        row = self._artifact_row(service.storage_id, path, kind, service.seal(uri))
+        self._insert_artifacts([row])
+        return row[0]
 
     def files(self, grant: Json, spec: TaskSpec) -> tuple[Json, ...]:
         roots = [self.storage.resolve(r) for r in json.loads(grant["readonly_roots_json"])]
         managed = self.storage.resolve(grant["managed_output_prefix"])
         files = []
         names: set[tuple[str, str]] = set()
-        for folder, ref in [
+        directories: set[tuple[str, str]] = set()
+        destinations = [
             ("code", spec.code),
             ("resume", spec.resume_from),
             *(("inputs", r) for r in spec.inputs),
-        ]:
+        ]
+        refs = [ref for _, ref in destinations if ref]
+        query = "SELECT * FROM artifacts WHERE artifact_ref IN (SELECT value FROM json_each(?))"
+        rows = self.db.rows(query, json.dumps(refs)) if refs else []
+        artifacts = {row["artifact_ref"]: row for row in rows}
+        for folder, ref in destinations:
             if not ref:
                 continue
-            item = self.db.one("SELECT * FROM artifacts WHERE artifact_ref=?", ref)
+            if ref not in artifacts:
+                raise OrchError("Unknown id")
+            item = artifacts[ref]
             path = self.storage.resolve(item["uri"])
             own = within(path, managed) and self.db.rows(
                 "SELECT 1 FROM task_leases WHERE task_lease_id=? AND grant_id=?",
@@ -260,10 +313,17 @@ class LocalMaster:
                 raise OrchError("expected checkpoint")
             meta = json.loads(item["meta_json"] or "{}")
             name = component(meta.get("name") or artifact_name(item["uri"]))
-            key = folder, name.casefold()
-            if key in names:
-                raise OrchError(f"duplicate input basename: {name}")
+            relpath = "/".join(component(p) for p in meta.get("relpath", name).split("/"))
+            key = folder, relpath.casefold()
+            if key in names or key in directories:
+                raise OrchError(f"duplicate input path: {relpath}")
             names.add(key)
+            parent = key[1].rpartition("/")[0]
+            while parent:
+                if (folder, parent) in names:
+                    raise OrchError(f"input file shadows directory: {parent}")
+                directories.add((folder, parent))
+                parent = parent.rpartition("/")[0]
             files.append(
                 {
                     **meta,
@@ -272,6 +332,7 @@ class LocalMaster:
                     "size_bytes": item["size_bytes"],
                     "dir": folder,
                     "name": name,
+                    "relpath": relpath,
                     "ref": ref,
                     "sha256": item["sha256"],
                 }
@@ -356,11 +417,18 @@ class LocalMaster:
             component(name)
         if len(set(spec.required_outputs)) != len(spec.required_outputs):
             raise OrchError("duplicate required output")
+        if spec.input_roots:
+            trees = self.seal_trees(spec.input_roots, grant_id)
+            spec = replace(
+                spec,
+                inputs=(*spec.inputs, *(r for refs in trees.values() for r in refs)),
+                input_roots=(),
+            )
         spec = replace(spec, env=training_env(spec.env))
         fields = asdict(spec)
         raw = json.dumps(fields, sort_keys=True, allow_nan=False)
         # Default controls must not invalidate request keys sealed by older masters.
-        for name in ("input_stall_s", "heartbeat_interval_s", "checkpoint_keep"):
+        for name in ("input_stall_s", "heartbeat_interval_s", "checkpoint_keep", "input_roots"):
             if fields[name] == getattr(TaskSpec, name):
                 del fields[name]
         identity = json.dumps(fields, sort_keys=True)

@@ -55,7 +55,11 @@ def server(root: Path, host: str = "127.0.0.1", port: int = 0, token: str = "") 
                 elif url.query == "list=1":
                     data = json.dumps(
                         [
-                            {"path": Path(m.uri).relative_to(path).as_posix(), "size": m.size_bytes}
+                            {
+                                "path": Path(m.uri).relative_to(path).as_posix(),
+                                "size": m.size_bytes,
+                                "sha256": m.sha256,
+                            }
                             for m in storage.list_tree(str(path))
                         ]
                     ).encode()

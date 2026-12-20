@@ -12,6 +12,7 @@ from ..protocols import (
     canonical,
     component,
     join_uri,
+    tree_parts,
     within,
 )
 from ..types import Json, ObjectMeta, ReadOnlyViolationError
@@ -132,14 +133,8 @@ class StorageRegistry:
         service, base = self.locate(root_uri)
         result = []
         for obj in service.list_tree(base):
-            if not within(canonical(obj.uri), canonical(base)):
-                raise ReadOnlyViolationError(obj.uri)
+            parts = tree_parts(base, obj.uri)
             if root_uri.startswith("store://"):
-                relative = (
-                    Path(obj.uri).relative_to(base).as_posix()
-                    if service.driver == "posix"
-                    else unquote(obj.uri[len(base) :].lstrip("/"))
-                )
-                obj = replace(obj, uri=join_uri(root_uri, *relative.split("/")))
+                obj = replace(obj, uri=join_uri(root_uri, *parts))
             result.append(obj)
         return result
