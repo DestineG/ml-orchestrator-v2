@@ -59,5 +59,9 @@ class LocalFSStorage(Service):
         root = local_path(self.check(root_uri))
         return [self._metadata(p) for p in sorted(root.rglob("*")) if p.is_file() and p.resolve() == p]
 
+    def checkpoint_names(self, namespace: str) -> list[str]:
+        root = local_path(self.check(namespace, True))
+        return [p.name for p in root.glob("ckpt-*") if p.is_file() and p.resolve() == p]
+
     def delete(self, uri: str) -> None:
         local_path(self.check(uri, True)).unlink(missing_ok=True)

@@ -7,6 +7,8 @@ import os
 import re
 import shutil
 import threading
+import time
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import BinaryIO, cast
@@ -19,7 +21,9 @@ from .protocols import SMALL, component
 from .types import ReadOnlyViolationError
 
 
-def server(root: Path, host: str = "127.0.0.1", port: int = 0, token: str = "") -> ThreadingHTTPServer:
+def server(
+    root: Path, host: str = "127.0.0.1", port: int = 0, token: str = "", *, partial_ttl_s: float = 86400
+) -> ThreadingHTTPServer:
     root = root.resolve()
     root.mkdir(parents=True, exist_ok=True)
     storage = LocalFSStorage(root=str(root))
@@ -27,24 +31,53 @@ def server(root: Path, host: str = "127.0.0.1", port: int = 0, token: str = "") 
     partials = root / ".orch-uploads"
     locks = [threading.Lock() for _ in range(64)]
 
+    class ObjectServer(ThreadingHTTPServer):
+        next_sweep = 0.0
+
+        def service_actions(self) -> None:
+            super().service_actions()
+            if time.monotonic() < self.next_sweep:
+                return
+            self.next_sweep = time.monotonic() + min(60, partial_ttl_s)
+            with suppress(OSError):
+                if not partials.is_dir() or partials.resolve() != partials:
+                    return
+                for temp in partials.iterdir():
+                    key = temp.name.removesuffix(".part")
+                    if not re.fullmatch("[0-9a-f]{64}", key):
+                        continue
+                    lock = locks[hash(key) % len(locks)]
+                    if not lock.acquire(blocking=False):
+                        continue
+                    try:
+                        with suppress(OSError):
+                            if (
+                                temp.is_file()
+                                and not temp.is_symlink()
+                                and time.time() - temp.stat().st_mtime > partial_ttl_s
+                            ):
+                                temp.unlink()
+                    finally:
+                        lock.release()
+
     class Handler(BaseHTTPRequestHandler):
-        def listing(self, path: Path, cursor: int) -> None:
+        def listing(self, path: Path, cursor: int, checkpoints: bool) -> None:
             if cursor < 0 or not path.is_dir():
                 raise ValueError()
             files = sorted(
                 p
-                for p in path.rglob("*")
+                for p in (path.glob("ckpt-*") if checkpoints else path.rglob("*"))
                 if partials not in p.parents and p.is_file() and p.resolve() == p
             )
             rows: list[bytes] = []
             length = 2
             for p in files[cursor:]:
-                meta = storage.stat(str(p))
+                meta = None if checkpoints else storage.stat(str(p))
                 row = json.dumps(
                     {
                         "path": p.relative_to(path).as_posix(),
-                        "size": meta.size_bytes,
-                        "sha256": meta.sha256,
+                        "size": meta.size_bytes if meta else p.stat().st_size,
+                        "sha256": meta.sha256 if meta else "",
                     }
                 ).encode()
                 if length + len(row) + 1 >= SMALL:
@@ -74,11 +107,11 @@ def server(root: Path, host: str = "127.0.0.1", port: int = 0, token: str = "") 
                 raise ValueError()
             key = hashlib.sha256(f"{path}/{sha}/{total}".encode()).hexdigest()
             partials.mkdir(mode=0o700, exist_ok=True)
-            temp = partials / key
+            temp = partials / (key + ".part")
             data = self.rfile.read(length)
             if len(data) != length or temp.resolve() != temp:
                 raise ValueError()
-            with locks[hash(path) % len(locks)]:
+            with locks[hash(key) % len(locks)]:
                 offset = temp.stat().st_size if temp.exists() else 0
                 if (
                     not length
@@ -151,7 +184,9 @@ def server(root: Path, host: str = "127.0.0.1", port: int = 0, token: str = "") 
                     storage.delete(str(path))
                     self.send_response(204)
                 elif listing:
-                    self.listing(path, int(params.get("cursor", ["0"])[0]))
+                    self.listing(
+                        path, int(params.get("cursor", ["0"])[0]), params.get("checkpoints") == ["1"]
+                    )
                     return
                 else:
                     meta = storage.stat(str(path))
@@ -186,7 +221,7 @@ def server(root: Path, host: str = "127.0.0.1", port: int = 0, token: str = "") 
 
         do_GET = do_HEAD = do_PUT = do_DELETE = do_OPTIONS = handle_object
 
-    return ThreadingHTTPServer((host, port), Handler)
+    return ObjectServer((host, port), Handler)
 
 
 if __name__ == "__main__":

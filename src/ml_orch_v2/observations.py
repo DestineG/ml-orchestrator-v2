@@ -4,6 +4,7 @@ import hashlib
 import http.client
 import json
 import math
+import re
 import sqlite3
 import threading
 import time
@@ -15,7 +16,7 @@ from .adapters.registry import StorageRegistry
 from .agent.node_agent import redact
 from .db import Database
 from .diagnostics import GROUPS, Diagnostics
-from .protocols import SMALL, GuardedStorage, component, join_uri
+from .protocols import SMALL, GuardedStorage, component, join_uri, tree_parts
 from .types import Json
 
 TASK = """SELECT t.*,d.stop_by,g.managed_output_prefix,g.readonly_roots_json FROM task_leases t
@@ -238,7 +239,6 @@ def sync(
         return False
     spec = json.loads(t["spec_json"])
     now = time.time()
-    obsolete = []
     sample: Json = {}
     with db.transaction() as c:
         if recover_by is not None and time.monotonic() >= recover_by:
@@ -294,16 +294,11 @@ def sync(
             ).fetchone()[0]
             if seq > highest:
                 ref = record("checkpoint", seq, f"ckpt-{seq}", latest)
-                c.execute("UPDATE task_leases SET latest_ckpt_ref=? WHERE task_lease_id=?", (ref, tid))
-                old = c.execute(
-                    """SELECT * FROM artifacts WHERE producer_task_lease_id=? AND kind='checkpoint'
-                     ORDER BY seq DESC LIMIT -1 OFFSET ?""",
-                    (tid, spec.get("checkpoint_keep", 3)),
-                ).fetchall()
-                for row in old:
-                    if not row["pinned"]:
-                        c.execute("DELETE FROM artifacts WHERE artifact_ref=?", (row["artifact_ref"],))
-                        obsolete.append(row["uri"])
+                c.execute(
+                    """UPDATE task_leases SET latest_ckpt_ref=?,checkpoint_gc_seq=?
+                              WHERE task_lease_id=?""",
+                    (ref, seq, tid),
+                )
         if live["receipt_ref"] and recover_by is None:
             return True
         if doc:
@@ -395,6 +390,66 @@ def sync(
             task=tid,
             **sample,
         )
-    for uri in obsolete if recover_by is None else ():
-        service.delete(guard.writable(str(stores.resolve(uri))))
     return terminal
+
+
+def prune_checkpoints(db: Database, stores: StorageRegistry) -> None:
+    # The watermark is a durable work item. It survives crashes, failed listings
+    # and partial deletes, and cannot acknowledge a newer checkpoint by mistake.
+    for task in db.rows("""SELECT t.*,g.managed_output_prefix,g.readonly_roots_json
+        FROM task_leases t JOIN grants g USING(grant_id) WHERE checkpoint_gc_seq IS NOT NULL"""):
+        try:
+            _prune_task(db, stores, task)
+        except Exception as exc:  # noqa: BLE001 - retry independently on next reconcile
+            db.event("checkpoint_cleanup_pending", task, error=type(exc).__name__)
+
+
+def _prune_task(db: Database, stores: StorageRegistry, task: Json) -> None:
+    tid, high = task["task_lease_id"], task["checkpoint_gc_seq"]
+    keep = json.loads(task["spec_json"]).get("checkpoint_keep", 3)
+    service, base = stores.locate(task["managed_output_prefix"])
+    roots = [str(stores.resolve(r)) for r in json.loads(task["readonly_roots_json"])]
+    guard = GuardedStorage(service, base, roots)
+    ns = guard.writable(join_uri(base, tid))
+    sequences = {high}
+    if high > keep:
+        # Never expand range(1, high): the queue can supersede arbitrary sequences.
+        if names := getattr(service, "checkpoint_names", None):
+            files = names(ns)
+        else:
+            files = ("/".join(tree_parts(ns, obj.uri)) for obj in service.list_tree(ns))
+        for filename in files:
+            if re.fullmatch(r"ckpt-[1-9][0-9]{0,18}", filename) and (seq := int(filename[5:])) <= high:
+                sequences.add(seq)
+    with db.transaction() as c:
+        rows = c.execute(
+            """SELECT seq,pinned FROM artifacts WHERE producer_task_lease_id=?
+                        AND kind='checkpoint' AND seq<=?""",
+            (tid, high),
+        ).fetchall()
+        sequences.update(row["seq"] for row in rows)
+        protected = {row["seq"] for row in rows if row["pinned"]}
+        retire = set(sorted(sequences, reverse=True)[keep:]) - protected
+        # Serialize retirement with dispatch pinning. A consumer can no longer
+        # acquire these references once storage deletion becomes possible.
+        c.executemany(
+            """DELETE FROM artifacts WHERE producer_task_lease_id=? AND kind='checkpoint'
+            AND seq=? AND NOT pinned""",
+            [(tid, seq) for seq in retire],
+        )
+    failure = None
+    for seq in sorted(retire):
+        try:
+            service.delete(guard.writable(join_uri(ns, f"ckpt-{seq}")))
+        except FileNotFoundError:
+            pass
+        except (OSError, http.client.HTTPException) as exc:
+            failure = exc
+    if failure:
+        raise failure
+    with db.transaction() as c:
+        c.execute(
+            """UPDATE task_leases SET checkpoint_gc_seq=NULL
+            WHERE task_lease_id=? AND checkpoint_gc_seq=?""",
+            (tid, high),
+        )

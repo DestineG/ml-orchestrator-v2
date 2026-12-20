@@ -83,6 +83,16 @@ class SlurmAdapter:
             raise ValueError("gpu_count must be non-negative")
         self.bootstrap_output = bootstrap_output
         self.gpu_count, self.sbatch_args = gpu_count, tuple(sbatch_args)
+        self.cluster = ""
+        for i, arg in enumerate(self.sbatch_args):
+            if arg in ("-M", "--clusters"):
+                if i + 1 >= len(self.sbatch_args):
+                    raise ValueError("missing Slurm cluster")
+                self.cluster = self.sbatch_args[i + 1]
+            elif arg.startswith(("--clusters=", "-M=")):
+                self.cluster = arg.partition("=")[2]
+            elif arg.startswith("-M"):
+                self.cluster = arg[2:]
         self.offer = Offer(
             provider_id,
             hardware,
@@ -142,7 +152,12 @@ class SlurmAdapter:
                 & {"--gres", "--gpus", "-G", "--gpus-per-node", "--gpus-per-task", "--gpus-per-socket"}
             ):
                 cmd.append(f"--gres=gpu:{self.offer.hardware}:{self.gpu_count}")
-            script = batch_script(slot, spec, stop_by, self.remote, reusable=self.offer.reusable)
+            try:
+                script = batch_script(slot, spec, stop_by, self.remote, reusable=self.offer.reusable)
+            except CapacityUnavailable:
+                (slot / "rejected").touch()
+                (slot / "pending").unlink(missing_ok=True)
+                raise
             try:
                 result = invoke(
                     "sbatch",
@@ -171,7 +186,7 @@ class SlurmAdapter:
                 (slot / "uncertain").touch()
                 raise PendingVerify(did)
             with slot_lock(slot.parent):
-                write_marker(slot / "cluster", cluster)
+                write_marker(slot / "cluster", cluster or self.cluster)
                 (slot / "absent").unlink(missing_ok=True)
                 mark(slot, job)
                 late = (slot.parent / "release").exists() or time.time() >= stop_by
@@ -205,7 +220,7 @@ with Client(Path('handoff').read_text()) as conn:
                 invoke(
                     "srun",
                     self.runner,
-                    ["srun", "--overlap", "--jobid=" + job, "-N1", "-n1", self.remote.python, "-I", "-"],
+                    self._step(cluster, job),
                     input=source,
                     timeout=self.control_timeout_s,
                 )
@@ -221,12 +236,12 @@ with Client(Path('handoff').read_text()) as conn:
         if "access_token" in payload:
             from .remote import control_source
 
-            job = (slot / "active").read_text()
+            cluster, job = self._identity(slot.parent / "1")
             checked(
                 invoke(
                     "srun",
                     self.runner,
-                    ["srun", "--overlap", "--jobid=" + job, "-N1", "-n1", self.remote.python, "-I", "-"],
+                    self._step(cluster, job),
                     input=control_source(str(slot), payload),
                     timeout=self.control_timeout_s,
                 )
@@ -234,7 +249,24 @@ with Client(Path('handoff').read_text()) as conn:
         else:
             control(slot, payload)
 
+    def _step(self, cluster: str, job: str) -> list[str]:
+        if not job.isdecimal():
+            raise OSError("missing Slurm allocation")
+        scope = ["--clusters=" + cluster] if cluster else []
+        return [
+            "srun",
+            *scope,
+            "--overlap",
+            "--jobid=" + job,
+            "-N1",
+            "-n1",
+            self.remote.python,
+            "-I",
+            "-",
+        ]
+
     def queue(self, cluster: str = "") -> dict[tuple[str, str], tuple[str, str]]:
+        cluster = cluster or self.cluster
         scope = ["--clusters=" + cluster] if cluster else []
         text = checked(
             invoke(
@@ -251,12 +283,11 @@ with Client(Path('handoff').read_text()) as conn:
                 jobs[cluster, match[1]] = (match[2], match[3])
         return jobs
 
-    @staticmethod
-    def _identity(slot: Path) -> tuple[str, str]:
+    def _identity(self, slot: Path) -> tuple[str, str]:
         cluster = slot / "cluster"
         active = slot / "active"
         return (
-            cluster.read_text() if cluster.exists() else "",
+            (cluster.read_text() if cluster.exists() else "") or self.cluster,
             active.read_text() if active.exists() else "",
         )
 

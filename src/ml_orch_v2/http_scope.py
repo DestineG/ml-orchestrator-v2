@@ -7,12 +7,20 @@ import time
 from urllib.parse import unquote, urlsplit
 
 
-def sign_scope(key: str, reads: set[str], namespace: str | None, expires_at: float) -> str:
+def sign_scope(
+    key: str,
+    reads: set[str],
+    namespace: str | None,
+    expires_at: float,
+    *,
+    read_prefixes: set[str] | None = None,
+) -> str:
     def path(uri: str) -> str:
         return unquote(urlsplit(uri).path).rstrip("/")
 
     claims = {
         "reads": sorted(path(u) for u in reads),
+        "read_prefixes": sorted({path(u) for u in read_prefixes or ()}),
         "write_namespace": path(namespace) if namespace else None,
         "exp": expires_at,
     }
@@ -39,4 +47,11 @@ def authorized(key: str, header: str, path: str, method: str, listing: bool = Fa
     ns = claims["write_namespace"]
     if ns and (path == ns or path.startswith(ns + "/")):
         return True
-    return method in ("GET", "HEAD") and not listing and path in claims["reads"]
+    return (
+        method in ("GET", "HEAD")
+        and not listing
+        and (
+            path in claims["reads"]
+            or any(path.startswith(prefix + "/") for prefix in claims.get("read_prefixes", ()))
+        )
+    )

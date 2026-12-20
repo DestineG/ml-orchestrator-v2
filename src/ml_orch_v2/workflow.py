@@ -9,7 +9,7 @@ from graphlib import TopologicalSorter
 from http.client import HTTPException
 
 from .agent.node_agent import training_env
-from .master import GRANT, LocalMaster
+from .master import GRANT, LocalMaster, retry_root
 from .protocols import canonical, component
 from .types import BudgetExceeded, CapacityUnavailable, Json, OrchError, TaskSpec, WarmDeviceUnavailable
 
@@ -21,6 +21,16 @@ NODES = "SELECT * FROM workflow_nodes WHERE workflow_id=? ORDER BY node_id"
 class SkippedDependency(OrchError):
     code = "SKIPPED_DEPENDENCY"
     hint = "Patch the consumer to remove the reference or skip it too."
+
+
+class DependencyError(OrchError):
+    code = "DEPENDENCY_FAILED"
+
+
+def check_kind(field: str, kind: str) -> None:
+    expected = {"code": "code", "resume_from": "checkpoint"}.get(field)
+    if expected and kind != expected:
+        raise DependencyError(f"{field} requires {expected}, got {kind}")
 
 
 def validate(nodes: Json) -> None:
@@ -35,7 +45,12 @@ def validate(nodes: Json) -> None:
         if "checkpoint" in node.get("required_outputs", ()):
             raise OrchError("checkpoint is reserved for the workflow checkpoint reference")
         graph[name] = deps
-        for value in [*node.get("inputs", []), node.get("code"), node.get("resume_from")]:
+        refs = [("inputs", value) for value in node.get("inputs", [])]
+        for field, value in [
+            *refs,
+            ("code", node.get("code")),
+            ("resume_from", node.get("resume_from")),
+        ]:
             if value and value.startswith("@"):
                 source, sep, artifact = value[1:].partition("/")
                 if source not in deps or not sep or not artifact:
@@ -44,6 +59,7 @@ def validate(nodes: Json) -> None:
                     "required_outputs", ()
                 ):
                     raise OrchError(f"undeclared output {value}")
+                check_kind(field, "checkpoint" if artifact == "checkpoint" else "output")
     tuple(TopologicalSorter(graph).static_order())
 
 
@@ -56,14 +72,19 @@ class WorkflowEngine:
         self._freeze_trees(grant_id, result)
         return result
 
-    @staticmethod
-    def _templates(nodes: Json) -> Json:
+    def _templates(self, nodes: Json) -> Json:
         result = {}
         for name, template in nodes.items():
             if not isinstance(template, dict):
                 raise OrchError("expected node template")
             TaskSpec.validate_fields(template)
             spec = template.copy()
+            for field in ("code", "resume_from"):
+                if (ref := spec.get(field)) and ref.startswith("ref:"):
+                    check_kind(
+                        field,
+                        self.db.one("SELECT kind FROM artifacts WHERE artifact_ref=?", ref)["kind"],
+                    )
             if spec.get("code_root"):
                 spec["code_root"] = str(canonical(spec["code_root"]))
             if spec.get("reuse_policy", "never") not in ("never", "prefer", "require"):
@@ -150,17 +171,6 @@ class WorkflowEngine:
             update["resume_from"] = self.master.status(node["run"])["checkpoint"]
             if not update["resume_from"]:
                 raise OrchError("missing checkpoint")
-        if retry or resume:
-            grant = self.db.one(GRANT, wf["grant_id"])
-            parent = node["run"]
-            count = 0
-            while parent:
-                count += 1
-                parent = self.db.one("SELECT parent_run_id FROM task_leases WHERE run_id=?", parent)[
-                    "parent_run_id"
-                ]
-            if count > grant["max_retries_per_run"]:
-                raise OrchError("retry limit")
         plans = self._templates(
             {k: update if k == node_id else v["spec"] for k, v in wf["nodes"].items()}
         )
@@ -172,6 +182,8 @@ class WorkflowEngine:
         with self.db.transaction() as c:
             if c.execute(WF, (workflow_id,)).fetchone()["updated_at"] != wf["updated_at"]:
                 raise OrchError("workflow changed")
+            if (retry or resume) and node["run"]:
+                retry_root(c, c.execute(GRANT, (wf["grant_id"],)).fetchone(), node["run"])
             changed = c.execute(
                 """UPDATE workflow_nodes SET deps_json=?,spec_template_json=?,status=?,
                 active_task_lease_id=NULL,resolved_outputs_json=NULL,updated_at=?
@@ -204,19 +216,25 @@ class WorkflowEngine:
         if any(wf["nodes"][dep]["status"] not in COMPLETE for dep in template.pop("deps")):
             return
 
-        def resolve(ref: str) -> str:
+        def resolve(ref: str, field: str = "inputs") -> str:
             if not ref.startswith("@"):
                 return ref
             dep, key = ref[1:].split("/", 1)
             if wf["nodes"][dep]["status"] == "skipped":
                 raise SkippedDependency(f"cannot resolve {ref} from skipped node {dep}")
-            return str(wf["nodes"][dep]["outputs"][key])
+            if not (resolved := wf["nodes"][dep]["outputs"].get(key)):
+                raise DependencyError(f"missing upstream artifact {ref}")
+            rows = self.db.rows("SELECT kind FROM artifacts WHERE artifact_ref=?", resolved)
+            if not rows:
+                raise DependencyError(f"missing upstream artifact {ref}")
+            check_kind(field, rows[0]["kind"])
+            return str(resolved)
 
         saved = "SELECT request_key,resolved_spec_json FROM workflow_dispatches WHERE workflow_id=? AND node_id=?"
         if not self.db.rows(saved, workflow_id, name):
             for field in ("code", "resume_from"):
                 if template.get(field):
-                    template[field] = resolve(template[field])
+                    template[field] = resolve(template[field], field)
             template["inputs"] = [resolve(r) for r in template["inputs"]]
             template = self.master.prepare(template, wf["grant_id"])
             TaskSpec.parse(template)
@@ -291,6 +309,9 @@ class WorkflowEngine:
                         n["active_task_lease_id"],
                     ),
                 )
+        return self._summarize(workflow_id)
+
+    def _summarize(self, workflow_id: str) -> Json:
         with self.db.transaction() as c:
             rows = c.execute(NODES, (workflow_id,)).fetchall()
             states = {n["status"] for n in rows}
@@ -321,6 +342,18 @@ class WorkflowEngine:
                 ):
                     try:
                         self.dispatch(wf, name, node)
+                    except DependencyError as exc:
+                        with self.db.transaction() as c:
+                            changed = c.execute(
+                                """UPDATE workflow_nodes SET status='failed',updated_at=?
+                                WHERE workflow_id=? AND node_id=? AND status='pending'
+                                AND EXISTS(SELECT 1 FROM workflows WHERE workflow_id=? AND updated_at=?)""",
+                                (time.time(), workflow_id, name, workflow_id, wf["updated_at"]),
+                            )
+                        if changed.rowcount:
+                            self.db.event(
+                                "dependency_failed", wf, workflow=workflow_id, node=name, reason=str(exc)
+                            )
                     except (WarmDeviceUnavailable, SkippedDependency) as exc:
                         # A bad reference must not starve independent ready siblings.
                         blocked = blocked or exc
@@ -333,7 +366,7 @@ class WorkflowEngine:
                             reason=type(exc).__name__,
                         )
                         continue
-        result = self.show(workflow_id)
+        result = self._summarize(workflow_id)
         while wait and any(n["status"] == "running" for n in result["nodes"].values()):
             time.sleep(self.master.poll_delay(interval))
             result = self.refresh(workflow_id)

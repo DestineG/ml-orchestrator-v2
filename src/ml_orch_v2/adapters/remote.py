@@ -1,6 +1,7 @@
 """Shared command boundary. No shell, no task tokens on the command line or in lease metadata."""
 
 import errno
+import hashlib
 import inspect
 import json
 import os
@@ -14,6 +15,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Protocol
+from urllib.parse import urlsplit
 
 from ..agent.node_agent import lock_agent
 from ..diagnostics import span
@@ -223,19 +225,67 @@ class BatchScript(str):
     assignment: str
 
 
+def batch_assignment(slot: Path, spec: EnsureSpec, stop_by: float) -> str:
+    """Keep credentials in the scheduler export, never in the shared manifest."""
+    raw = assignment(spec, stop_by)
+    if len(raw.encode()) <= 16 * 1024:
+        return raw
+    config = json.loads(raw)
+    # The supervisor stages from bound reads, not these redundant artifact IDs.
+    for name in ("inputs", "code_refs"):
+        config["task"].pop(name, None)
+    reads = []
+    fields = {
+        "uri",
+        "file_id",
+        "dir",
+        "name",
+        "relpath",
+        "size_bytes",
+        "sha256",
+        "md5",
+        "etag",
+        "ref",
+        "storage_id",
+    }
+    for plan in config["access_plan"]["stores"]:
+        items = plan.pop("reads", [])
+        for item in items:
+            url = urlsplit(item["uri"])
+            if url.username is not None or url.query or url.fragment:
+                raise CapacityUnavailable("unsafe Slurm manifest URI")
+        reads.append([{k: v for k, v in item.items() if k in fields} for item in items])
+    manifest = json.dumps(reads, separators=(",", ":"))
+    config["manifest_sha256"] = hashlib.sha256(manifest.encode()).hexdigest()
+    raw = json.dumps(config, separators=(",", ":"))
+    if len(raw.encode()) > 120 * 1024:
+        raise CapacityUnavailable("Slurm ORCH_INIT exceeds 120 KiB")
+    write_marker(slot / "manifest.json", manifest)
+    return raw
+
+
 def batch_script(
     slot: Path, spec: EnsureSpec, stop_by: float, remote: RemoteConfig, *, reusable: bool = False
 ) -> BatchScript:
     # The trusted scheduler delivers the launch field. Remove it before starting the agent.
     script = BatchScript(f"""#!/bin/sh
 exec {shlex.quote(remote.python)} -I - <<'ML_ORCH_AGENT'
-import os,sys,subprocess,tempfile,json
+import os,sys,subprocess,tempfile,json,hashlib
 data=os.environ.pop('ORCH_INIT').encode()
 os.umask(0o077)
 os.chdir({str(slot.resolve())!r})
 from pathlib import Path
 from multiprocessing.connection import Listener
 slot=Path.cwd()
+init=json.loads(data)
+if digest:=init.pop("manifest_sha256",None):
+    raw=Path("manifest.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=digest: raise SystemExit("invalid manifest")
+    for plan,items in zip(init["access_plan"]["stores"],json.loads(raw),strict=True):
+        plan["reads"]=items
+    data=json.dumps(init).encode()
+    del raw
+del init
 listener=None
 if {reusable!r}:
     listener=Listener()
@@ -258,7 +308,7 @@ with tempfile.NamedTemporaryFile(dir=".",suffix=".py",delete_on_close=False) as 
             conn.send_bytes(b"ok")
 ML_ORCH_AGENT
 """)
-    script.assignment = assignment(spec, stop_by)
+    script.assignment = batch_assignment(slot, spec, stop_by)
     return script
 
 

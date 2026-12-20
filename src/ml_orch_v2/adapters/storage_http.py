@@ -5,14 +5,21 @@ import http.client
 import json
 import math
 import os
+import sys
 from collections.abc import Iterable
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
 from ..agent.node_agent import request
 from ..http_scope import sign_scope
-from ..protocols import SMALL, Service, join_uri, retry_api, small, stream_to
+from ..protocols import SMALL, Service, join_uri, retry_api, small, stream_to, tree_parts
 from ..types import ComputeCapabilities, Json, NoCompatibleAccess, ObjectMeta
+
+
+def checked_token(token: str) -> str:
+    if len(f"Authorization: Bearer {token}\r\n".encode()) > 32 * 1024:
+        raise NoCompatibleAccess("HTTP Authorization exceeds 32 KiB; use input_roots or code_root")
+    return token
 
 
 class HTTPStorageAdapter(Service):
@@ -72,7 +79,26 @@ class HTTPStorageAdapter(Service):
         token = os.environ[self.token_env] if self.token_env else self.bearer_token
         if not token and self.auth_mode in ("scoped", "bearer"):
             raise NoCompatibleAccess("missing HTTP credential")
-        return token
+        return checked_token(token)
+
+    def scoped_token(self, items: list[Json], namespace: str | None, expires_at: float) -> str:
+        reads: set[str] = set()
+        prefixes: set[str] = set()
+        for item in items:
+            if prefix := item.get("read_prefix"):
+                prefix = self.check(prefix)
+                tree_parts(prefix, item["uri"])
+                prefixes.add(prefix)
+            else:
+                reads.add(item["uri"])
+        return checked_token(
+            sign_scope(self.token, reads, namespace, expires_at, read_prefixes=prefixes)
+        )
+
+    def preflight(self, items: list[Json], namespace: str | None) -> None:
+        if self.auth_mode == "scoped":
+            # Reserve enough space for a full precision JSON timestamp.
+            self.scoped_token(items, namespace, sys.float_info.max)
 
     def bind(
         self,
@@ -91,7 +117,7 @@ class HTTPStorageAdapter(Service):
             for uri in reads:
                 urls["GET " + uri] = self.endpoint("GET", uri)[0]
         scoped = self.auth_mode == "scoped"
-        token = sign_scope(self.token, reads, plan["namespace"], expires_at) if scoped else self.token
+        token = self.scoped_token(read_items, plan["namespace"], expires_at) if scoped else self.token
         return plan | {
             "access_token": token,
             "auth_mode": self.auth_mode,
@@ -154,12 +180,15 @@ class HTTPStorageAdapter(Service):
     def delete(self, uri: str) -> None:
         self.call("DELETE", uri)
 
-    def list_tree(self, root_uri: str) -> list[ObjectMeta]:
+    def checkpoint_names(self, namespace: str) -> list[str]:
+        return [row["path"] for row in self._listing(namespace, "&checkpoints=1")]
+
+    def _listing(self, root_uri: str, extra: str = "") -> list[Json]:
         rows = []
         seen = set()
         cursor = ""
         while True:
-            query = "?list=1" + ("&" + urlencode({"cursor": cursor}) if cursor else "")
+            query = "?list=1" + extra + ("&" + urlencode({"cursor": cursor}) if cursor else "")
             headers, body = self.call("GET", root_uri, query=query)
             page = json.loads(body)
             if not isinstance(page, list):
@@ -171,6 +200,9 @@ class HTTPStorageAdapter(Service):
             if cursor in seen or not page:
                 raise ValueError("invalid listing cursor")
             seen.add(cursor)
+        return rows
+
+    def list_tree(self, root_uri: str) -> list[ObjectMeta]:
         return [
             ObjectMeta(
                 join_uri(root_uri, *row["path"].split("/")),
@@ -179,5 +211,5 @@ class HTTPStorageAdapter(Service):
                 (row.get("md5") or "").lower(),
                 etag=row.get("etag") or "",
             )
-            for row in rows
+            for row in self._listing(root_uri)
         ]

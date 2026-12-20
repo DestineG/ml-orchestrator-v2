@@ -29,6 +29,7 @@ from ..types import (
     ReleaseResult,
 )
 
+STARTUP_LIMIT_S = 30.0
 AGENT = Path(__file__).resolve().parents[1] / "agent/node_agent.py"
 
 
@@ -192,7 +193,9 @@ class LocalProcessCompute:
             slot.mkdir()
         except FileExistsError:
             return result
-        if time.time() >= create_by or (device / "release").exists():
+        deadline = min(create_by, stop_by, time.time() + STARTUP_LIMIT_S)
+        (slot / "creating").write_text(str(deadline))
+        if time.time() >= deadline or (device / "release").exists():
             (slot / "clean").touch()
             raise CapacityUnavailable("expired or released")
         try:
@@ -229,6 +232,7 @@ class LocalProcessCompute:
                     for key in ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES"):
                         env[key] = ",".join(map(str, self.gpus))
                 stream.write(json.dumps(config).encode())
+            (slot / "creating").unlink(missing_ok=True)
         except OSError:
             if slot not in self.children:
                 (slot / "clean").touch()
@@ -256,6 +260,14 @@ class LocalProcessCompute:
                     return "running", int(slot.name)
                 if not (slot / "clean").exists():
                     (slot / "lost").touch()
+        elif not (slot / "clean").exists():
+            # A creator can disappear even before writing its marker. Neither
+            # an empty slot nor a partially written timestamp proves liveness.
+            deadline = slot.stat().st_mtime + STARTUP_LIMIT_S
+            with suppress(FileNotFoundError, ValueError):
+                deadline = min(deadline, float((slot / "creating").read_text()))
+            if time.time() >= deadline:
+                (slot / "lost").touch()
         if (slot / "lost").exists():
             return "lost", int(slot.name)
         return ("finished" if (slot / "clean").exists() else "running"), int(slot.name)

@@ -72,6 +72,8 @@ CREATE TABLE IF NOT EXISTS task_leases (
     task_lease_id       TEXT PRIMARY KEY,
     run_id              TEXT NOT NULL,
     parent_run_id       TEXT,
+    root_run_id         TEXT,
+    checkpoint_gc_seq   INTEGER,
     attempt_no          INTEGER NOT NULL DEFAULT 1 CHECK (attempt_no >= 1),
     grant_id            TEXT NOT NULL REFERENCES grants(grant_id),
     request_key         TEXT,
@@ -211,6 +213,22 @@ class Database:
             if "oom_kill_baseline" not in {r[1] for r in conn.execute("PRAGMA table_info(task_leases)")}:
                 conn.execute("ALTER TABLE task_leases ADD COLUMN oom_kill_baseline INTEGER")
             columns = {r[1] for r in conn.execute("PRAGMA table_info(task_leases)")}
+            if "root_run_id" not in columns:
+                conn.execute("ALTER TABLE task_leases ADD COLUMN root_run_id TEXT")
+                conn.execute("""WITH RECURSIVE tree(run,root) AS (
+                    SELECT run_id,run_id FROM task_leases WHERE parent_run_id IS NULL
+                    UNION SELECT t.run_id,tree.root FROM task_leases t JOIN tree ON t.parent_run_id=tree.run
+                ) UPDATE task_leases SET root_run_id=coalesce(
+                    (SELECT root FROM tree WHERE run=task_leases.run_id),run_id)""")
+            conn.execute("""CREATE INDEX IF NOT EXISTS idx_task_root
+                ON task_leases(grant_id,root_run_id,run_id) WHERE attempt_no=1""")
+            if "checkpoint_gc_seq" not in columns:
+                conn.execute("ALTER TABLE task_leases ADD COLUMN checkpoint_gc_seq INTEGER")
+                conn.execute("""UPDATE task_leases SET checkpoint_gc_seq=(
+                    SELECT seq FROM artifacts WHERE artifact_ref=task_leases.latest_ckpt_ref
+                ) WHERE latest_ckpt_ref IS NOT NULL""")
+            conn.execute("""CREATE INDEX IF NOT EXISTS idx_pending_gc
+                ON task_leases(checkpoint_gc_seq) WHERE checkpoint_gc_seq IS NOT NULL""")
             for column, kind in (
                 ("status_json", "TEXT"),
                 ("refreshed_at", "REAL"),

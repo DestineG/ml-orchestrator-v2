@@ -21,7 +21,7 @@ from .adapters.registry import StorageRegistry, settings, storages, targets
 from .agent.node_agent import redact, training_env
 from .db import Database
 from .diagnostics import Diagnostics, scoped, span, trace_id
-from .observations import classify, recover_deadlines, recovery_pending, sync
+from .observations import classify, prune_checkpoints, recover_deadlines, recovery_pending, sync
 from .protocols import (
     ComputeAdapter,
     GuardedStorage,
@@ -103,6 +103,21 @@ def admit(conn: sqlite3.Connection, grant: sqlite3.Row | Json, offer: Offer, sec
         if balance is None or not math.isfinite(balance) or balance - reserved - new < floor:
             raise BalanceBelowFloor(unit)
     return new
+
+
+def retry_root(c: sqlite3.Connection, grant: sqlite3.Row | Json, parent: str) -> str:
+    row = c.execute(TASK, (parent,)).fetchone()
+    if not row or row["grant_id"] != grant["grant_id"]:
+        raise OrchError("invalid parent run")
+    root = str(row["root_run_id"] or parent)
+    count = c.execute(
+        """SELECT count(*) FROM task_leases
+        WHERE grant_id=? AND root_run_id=? AND attempt_no=1 AND run_id!=root_run_id""",
+        (grant["grant_id"], root),
+    ).fetchone()[0]
+    if count >= grant["max_retries_per_run"]:
+        raise OrchError("retry limit")
+    return root
 
 
 def policy(grant: Json | sqlite3.Row) -> GrantPolicy:
@@ -395,6 +410,14 @@ class LocalMaster:
                         raise ReadOnlyViolationError(item["uri"])
                 elif item["kind"] != "code":
                     raise OrchError("expected code")
+            # Derive a prefix only from a sealed tree, never from common ancestors
+            # of individually granted objects. Check the entire subtree against this grant.
+            if "relpath" in meta and isinstance(path, str) and path.startswith(("http://", "https://")):
+                prefix = str(canonical(path.rsplit("/", relpath.count("/"))[0]))
+                if any(within(prefix, root) for root in roots) and tree_parts(prefix, path) == tuple(
+                    relpath.split("/")[1:]
+                ):
+                    meta["read_prefix"] = prefix
             key = folder, relpath.casefold()
             if key in names or key in directories:
                 raise OrchError(f"duplicate input path: {relpath}")
@@ -527,14 +550,22 @@ class LocalMaster:
             offers = [next(groups[o.billing_unit]) for o in offers]
         return offers
 
-    def _sources(self, files: tuple[Json, ...]) -> tuple[StorageService, ...]:
-        sources = []
+    def _sources(self, grant: Json, files: tuple[Json, ...]) -> tuple[StorageService, ...]:
+        target, base = self.storage.locate(grant["managed_output_prefix"])
+        sources: dict[str, StorageService] = {}
+        groups: dict[str, list[Json]] = {target.storage_id: []}
         for item in files:
             service, uri = self.storage.locate(item["uri"])
             if require_read := getattr(service, "require_read", None):
                 require_read(uri)
-            sources.append(service)
-        return tuple(sources)
+            sources[service.storage_id] = service
+            groups.setdefault(service.storage_id, []).append(item | {"uri": uri})
+        for key, items in groups.items():
+            service = sources.get(key, target)
+            if preflight := getattr(service, "preflight", None):
+                namespace = join_uri(base, "t" + "0" * 20) if service is target else None
+                preflight(items, namespace)
+        return tuple(sources.values())
 
     def _candidates(
         self,
@@ -623,7 +654,7 @@ class LocalMaster:
                 False,
             )
         spec = self._task(grant, spec)
-        sources = (*sources, *self._sources(self.files(grant, spec)))
+        sources = (*sources, *self._sources(grant, self.files(grant, spec)))
         offers = self._offers(
             grant,
             spec.needs,
@@ -728,9 +759,14 @@ class LocalMaster:
             return replay(matches[0])
         files = self.files(grant, spec)
         offers = self._offers(
-            grant, spec.needs, spec.prefer, self._sources(files), bool(reuse_device or spec.keep_warm_s)
+            grant,
+            spec.needs,
+            spec.prefer,
+            self._sources(grant, files),
+            bool(reuse_device or spec.keep_warm_s),
         )
         run = "r" + secrets.token_hex(10)
+        root_run = run
         attempt = 1
         rejected: BudgetExceeded | None = None
         for offer, device, inspected in self._candidates(
@@ -751,6 +787,8 @@ class LocalMaster:
                     prior = c.execute(lookup, (grant_id, request_key)).fetchone()
                     if prior:
                         return replay(prior)
+                    if parent is not None:
+                        root_run = retry_root(c, g, parent)
                 elif c.execute(
                     "SELECT 1 FROM task_leases WHERE run_id=? AND stop_requested", (run,)
                 ).fetchone():
@@ -819,13 +857,14 @@ class LocalMaster:
                         ),
                     )
                 c.execute(
-                    """INSERT INTO task_leases(task_lease_id,run_id,parent_run_id,attempt_no,grant_id,
+                    """INSERT INTO task_leases(task_lease_id,run_id,parent_run_id,root_run_id,attempt_no,grant_id,
                     request_key,request_hash,device_lease_id,generation,phase,spec_json,token_hash,created_at)
-                    VALUES(?,?,?,?,?,?,?,?,?,'acquiring',?,?,?)""",
+                    VALUES(?,?,?,?,?,?,?,?,?,?,'acquiring',?,?,?)""",
                     (
                         tid,
                         run,
                         parent,
+                        root_run,
                         attempt,
                         grant_id,
                         request_key,
@@ -972,19 +1011,14 @@ class LocalMaster:
         data.update(changes)
         if not data["resume_from"]:
             raise OrchError("missing checkpoint")
-        parent = run
-        for _ in range(self.db.one(GRANT, t["grant_id"])["max_retries_per_run"]):
-            parent = self.db.one(TASK, parent)["parent_run_id"]
-            if not parent:
-                return self.submit(
-                    t["grant_id"],
-                    TaskSpec.parse(data),
-                    request_key,
-                    reuse_device,
-                    parent=run,
-                    reuse_policy=reuse_policy,
-                )
-        raise OrchError("retry limit")
+        return self.submit(
+            t["grant_id"],
+            TaskSpec.parse(data),
+            request_key,
+            reuse_device,
+            parent=run,
+            reuse_policy=reuse_policy,
+        )
 
     def extend(self, run: str, seconds: float) -> None:
         t = self.db.one(TASK, run)
@@ -1595,6 +1629,7 @@ class LocalMaster:
         # Evidence probes may block on storage. Confirm outstanding paid releases first.
         if not any(d["release_requested"] and paid_deadline(d) for d in self.leases()):
             recover_deadlines(self.db, self.storage, self.diag)
+            prune_checkpoints(self.db, self.storage)
 
     def poll_delay(self, interval: float | None = None) -> float:
         if interval is not None and (interval < 0 or not math.isfinite(interval)):
