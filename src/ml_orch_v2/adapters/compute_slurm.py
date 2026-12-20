@@ -24,6 +24,7 @@ from .remote import (
     batch_script,
     checked,
     claim,
+    invoke,
     lease,
     mark,
     pending,
@@ -119,7 +120,9 @@ class SlurmAdapter:
                 cmd.append(f"--gres=gpu:{self.offer.hardware}:{self.gpu_count}")
             script = batch_script(slot, spec, stop_by, self.remote)
             try:
-                result = self.runner(
+                result = invoke(
+                    "sbatch",
+                    self.runner,
                     cmd,
                     input=script,
                     timeout=min(self.control_timeout_s, max(1, create_by - time.time())),
@@ -162,7 +165,9 @@ class SlurmAdapter:
 
             job = (slot / "active").read_text()
             checked(
-                self.runner(
+                invoke(
+                    "srun",
+                    self.runner,
                     ["srun", "--overlap", "--jobid=" + job, "-N1", "-n1", self.remote.python, "-I", "-"],
                     input=control_source(str(slot), payload),
                     timeout=self.control_timeout_s,
@@ -174,7 +179,9 @@ class SlurmAdapter:
     def queue(self, cluster: str = "") -> dict[tuple[str, str], tuple[str, str]]:
         scope = ["--clusters=" + cluster] if cluster else []
         text = checked(
-            self.runner(
+            invoke(
+                "squeue",
+                self.runner,
                 ["squeue", *scope, "--me", "--noheader", "--format=%i|%j|%T"],
                 timeout=self.control_timeout_s,
             )
@@ -285,7 +292,9 @@ class SlurmAdapter:
                 (device / "released").unlink(missing_ok=True)
                 (slot / "absent").unlink(missing_ok=True)
                 scope = ["--clusters=" + cluster] if cluster else []
-                cancelled = self.runner(["scancel", *scope, job], timeout=self.control_timeout_s)
+                cancelled = invoke(
+                    "scancel", self.runner, ["scancel", *scope, job], timeout=self.control_timeout_s
+                )
                 if cancelled.returncode or (cluster, job) in self.queue(cluster):
                     return ReleaseResult(False)
             elif not (device / "released").exists() and not self._absent(slot):

@@ -139,6 +139,11 @@ Matching `grant.json` and `task.json`:
 - **Self-hosted HTTP & shared POSIX storage**: run `python -m ml_orch_v2.storage_server --root ./objects` (binds loopback by default; set `ML_ORCH_STORAGE_TOKEN` and matching client `token_env` for scoped expiring HMAC tokens; use TLS for external endpoints). Configure `[storage.<name>]` with `type = "http"`, `base_url`, `reachable_from`, `token_env`; or shared POSIX with matching absolute path and `volume_id` on compute and storage. Missing capability intersection returns `NO_COMPATIBLE_ACCESS`.
 - **Controller outage recovery**: run `ml-orch-v2 --root PATH reconcile` with the same targets, then check `run logs` and `run status`. Task objects are `ckpt-SEQ` and `out-NAME`; treat `latest.json` and `terminal.json` as commit markers.
 
+## Troubleshooting
+
+Use `ml-orch-v2 --diag-level DEBUG run submit ...` for one invocation, or set MCP `diag_level`. Defaults come from `ML_ORCH_DIAG_LEVEL`, then `[diagnostics].level` in `targets.toml`, then `INFO`.
+Run `ml-orch-v2 diagnose RUN --min-level WARN --limit 20` or filter by `--op dispatch`. This reads local records only. A true `diagnostic_gap` means the controller has no terminal receipt.
+
 ## MCP
 
 Launch `uv run --project . ml-orch-v2-mcp --root PATH` from a trusted local client. Use newline-delimited JSON-RPC over stdio (`initialize`, `notifications/initialized`, `tools/list`). Pass object-valued `spec` to `run_submit`, `wf_create`, `wf_watch`; read envelopes from `structuredContent` or text content. For MCP `run_fetch`, pass a new bare filename under the state directory's `exports/` folder (existing files and subdirectories are refused). Submission and tick default to non-blocking (`wait: true` to block); reconcile after reconnects.

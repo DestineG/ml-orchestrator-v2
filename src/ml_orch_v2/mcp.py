@@ -35,6 +35,7 @@ TOOLS = {
     "lease_release": "device",
     "lease_handoff": "device window?",
     "events": "after?",
+    "diagnose": "run min_level? op? limit?",
     "reconcile": "",
     "wf_create": "workflow_id grant_id spec",
     "wf_plan": "grant_id spec",
@@ -44,6 +45,9 @@ TOOLS = {
     "wf_watch": "workflow_id interval?",
 }
 DEFAULTS: Json = {
+    "min_level": "DEBUG",
+    "op": None,
+    "limit": 50,
     "spec": {},
     "prefer": "speed",
     "key": None,
@@ -63,6 +67,7 @@ KINDS = {
     "window": "number",
     "interval": "number",
     "after": "integer",
+    "limit": "integer",
     "tail_bytes": "integer",
     "wait": "boolean",
     "keep_device": "boolean",
@@ -72,7 +77,7 @@ KINDS = {
 
 
 def schema(name: str) -> Json:
-    fields = TOOLS[name].split()
+    fields = [*TOOLS[name].split(), "diag_level?"]
     return {
         "type": "object",
         "additionalProperties": False,
@@ -100,7 +105,11 @@ def call(master: LocalMaster, name: str, arguments: Json) -> Json:
         }
         if type(v) not in valid[kind]:
             raise ValueError(f"invalid {k}")
-    values = DEFAULTS | arguments
+    with master.diag.scope(arguments.get("diag_level")):
+        return invoke(master, name, DEFAULTS | arguments)
+
+
+def invoke(master: LocalMaster, name: str, values: Json) -> Json:
     primary = next(iter(TOOLS[name].split()), "")
     cmd = name if name.startswith("wf_") else name.split("_")[-1]
     try:

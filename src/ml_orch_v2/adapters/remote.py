@@ -16,6 +16,7 @@ from tempfile import NamedTemporaryFile
 from typing import Protocol
 
 from ..agent.node_agent import lock_agent
+from ..diagnostics import span
 from ..types import CapacityUnavailable, EnsureSpec, Json, PendingVerify
 from .compute_local import AGENT, control
 
@@ -101,6 +102,19 @@ def run(
         )
     except subprocess.TimeoutExpired as exc:
         raise TimeoutError(argv[0]) from exc
+
+
+def invoke(
+    op: str, runner: Runner, argv: list[str], *, input: str | None = None, timeout: float | None
+) -> subprocess.CompletedProcess[str]:
+    with span(op) as fields:
+        result = (
+            runner(argv, timeout=timeout)
+            if input is None
+            else runner(argv, input=input, timeout=timeout)
+        )
+        fields["rc"] = result.returncode
+        return result
 
 
 def checked(result: subprocess.CompletedProcess[str]) -> str:
@@ -213,10 +227,17 @@ def batch_script(slot: Path, spec: EnsureSpec, stop_by: float, remote: RemoteCon
     # The trusted scheduler delivers the launch field. Remove it before starting the agent.
     script = BatchScript(f"""#!/bin/sh
 exec {shlex.quote(remote.python)} -I - <<'ML_ORCH_AGENT'
-import os,sys,subprocess
+import os,sys,subprocess,tempfile
 data=os.environ.pop('ORCH_INIT').encode()
-agent=[sys.executable,'-I','-c',{AGENT.read_text(encoding="utf8")!r}]
-sys.exit(subprocess.run(agent,cwd={str(slot.resolve())!r},input=data).returncode)
+os.umask(0o077)
+os.chdir({str(slot.resolve())!r})
+try: boot=open("agent_boot.log","ab")
+except OSError: boot=open(os.devnull,"ab")
+with boot, tempfile.NamedTemporaryFile(dir=".",suffix=".py",delete_on_close=False) as source:
+    source.write({AGENT.read_bytes()!r})
+    source.close()
+    flags=getattr(subprocess,"CREATE_NO_WINDOW",0)
+    sys.exit(subprocess.run([sys.executable,"-I",source.name],input=data,stderr=boot,creationflags=flags).returncode)
 ML_ORCH_AGENT
 """)
     script.assignment = assignment(spec, stop_by)
@@ -246,8 +267,11 @@ for gpu in {gpus!r}:
 if (root/'release').exists() or time.time()>={stop_by!r}: sys.exit(1)
 r,w=os.pipe()
 null=subprocess.DEVNULL
-child=subprocess.Popen([sys.executable,'-I','-c',{AGENT.read_text(encoding="utf8")!r},str(r)],
-    cwd=slot,start_new_session=True,stdin=null,stdout=null,stderr=null,
+try: boot=(slot/"agent_boot.log").open("ab")
+except OSError: boot=open(os.devnull,"ab")
+with boot:
+    child=subprocess.Popen([sys.executable,'-I','-c',{AGENT.read_text(encoding="utf8")!r},str(r)],
+    cwd=slot,start_new_session=True,stdin=null,stdout=null,stderr=boot,
     pass_fds=(r,*(f.fileno() for f in locks)))
 os.close(r)
 (slot/'pid').write_text(str(child.pid))
@@ -292,7 +316,7 @@ class DetachedLease:
             "-I",
             "-",
         ]
-        reply = self.runner(command, input=source, timeout=self.remote.control_timeout_s)
+        reply = invoke("ssh", self.runner, command, input=source, timeout=self.remote.control_timeout_s)
         if reply.returncode:
             raise OSError("remote control unavailable")
         return reply.stdout.strip()

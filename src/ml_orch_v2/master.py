@@ -11,12 +11,14 @@ import time
 from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from time import monotonic
 from urllib.parse import unquote, urlsplit
 
 from .adapters.compute_colab import ColabAdapter
 from .adapters.registry import StorageRegistry, settings, storages, targets
 from .agent.node_agent import redact, training_env
 from .db import Database
+from .diagnostics import Diagnostics, scoped, span, trace_id
 from .observations import sync
 from .protocols import (
     ComputeAdapter,
@@ -106,6 +108,7 @@ class LocalMaster:
         storage: StorageService | dict[str, StorageService] | None = None,
         heartbeat_timeout_s: float = 180.0,
         poll_interval_s: float | None = None,
+        diag_level: str | None = None,
     ):
         if heartbeat_timeout_s <= 0 or not math.isfinite(heartbeat_timeout_s):
             raise OrchError("invalid heartbeat timeout")
@@ -113,6 +116,7 @@ class LocalMaster:
         self.root = root.resolve()
         self.db = Database(self.root / "state.db")
         config = settings(self.root)
+        self.diag = Diagnostics(self.root, config.get("diagnostics", {}), diag_level)
         if poll_interval_s is None:
             poll_interval_s = config.get("master", {}).get("poll_interval_s", 5.0)
         if poll_interval_s is None or not math.isfinite(poll_interval_s) or poll_interval_s <= 0:
@@ -188,6 +192,7 @@ class LocalMaster:
             grant_id,
         )
 
+    @scoped
     def prepare(self, data: Json, grant_id: str) -> Json:
         """Resolve CLI paths and workflow inputs to immutable references."""
         g = self.db.one(GRANT, grant_id)
@@ -224,7 +229,9 @@ class LocalMaster:
             spec["inputs"].extend(tree_refs)
         return spec
 
+    @scoped
     def seal_trees(self, paths: list[str] | tuple[str, ...], grant_id: str) -> dict[str, list[str]]:
+        start = monotonic()
         grant = self.db.one(GRANT, grant_id)
         allowed = [self.storage.resolve(r) for r in json.loads(grant["readonly_roots_json"])]
         roots = dict.fromkeys(str(canonical(path)) for path in paths)
@@ -245,6 +252,13 @@ class LocalMaster:
                 rows.append(row)
                 refs.append(row[0])
         self._insert_artifacts(rows)
+        if roots:
+            self.diag.emit(
+                "seal",
+                files=len(rows),
+                bytes=sum(row[5] for row in rows),
+                duration_ms=round((monotonic() - start) * 1000),
+            )
         return result
 
     @staticmethod
@@ -271,11 +285,14 @@ class LocalMaster:
                     rows,
                 )
 
+    @scoped
     def seal(self, path: Path | str, kind: str) -> str:
         path = str(canonical(str(path)))
         service, uri = self.storage.locate(path)
-        row = self._artifact_row(service.storage_id, path, kind, service.seal(uri))
-        self._insert_artifacts([row])
+        with span("seal", files=1) as metrics:
+            row = self._artifact_row(service.storage_id, path, kind, service.seal(uri))
+            self._insert_artifacts([row])
+            metrics["bytes"] = row[5]
         return row[0]
 
     def files(self, grant: Json, spec: TaskSpec) -> tuple[Json, ...]:
@@ -357,6 +374,8 @@ class LocalMaster:
         plans.extend(services[k].bind(tid, items, None, stop, caps) for k, items in groups.items())
         return {"stores": plans}
 
+    @scoped
+    @span("plan")
     def plan(
         self,
         grant_id: str,
@@ -396,6 +415,7 @@ class LocalMaster:
             offers.sort(key=lambda o: o.rate_per_hour)
         return offers
 
+    @scoped
     def submit(
         self,
         grant_id: str,
@@ -451,6 +471,7 @@ class LocalMaster:
         attempt = 1
         rejected: BudgetExceeded | None = None
         for offer in offers:
+            started = monotonic()
             tid = "t" + secrets.token_hex(10)
             with self.db.transaction() as c:
                 now = time.time()
@@ -562,6 +583,8 @@ class LocalMaster:
                         "UPDATE artifacts SET pinned=1 WHERE artifact_ref=?", (file["ref"],)
                     ).rowcount:
                         raise OrchError("expired input")
+            ids = {"run": run, "device": did, "generation": gen, "task": tid, "attempt": attempt}
+            self.diag.emit("admit", duration_ms=round((monotonic() - started) * 1000), **ids)
             try:
                 access = self.access(
                     grant,
@@ -582,13 +605,17 @@ class LocalMaster:
                             (json.dumps(expiries), tid),
                         )
             except Exception:
+                self.diag.emit("dispatch", "ERROR", error_code="IO", **ids)
                 self.release(did, "BIND_FAILED", gen)
                 raise
-            assignment = EnsureSpec(offer, spec, f"{did}:{gen}:{tid}", access)
+            assignment = EnsureSpec(
+                offer, spec, f"{did}:{gen}:{tid}", access, self.diag.capture_level.lower()
+            )
             try:
-                result = self.compute[offer.provider_id].ensure(
-                    did, assignment, deadline, stop, reuse_device
-                )
+                with self.diag.scope(**ids), span("dispatch"):
+                    result = self.compute[offer.provider_id].ensure(
+                        did, assignment, deadline, stop, reuse_device
+                    )
             except CapacityUnavailable:
                 if not self.release(did, "CAPACITY_UNAVAILABLE"):
                     return self.status(run)
@@ -600,7 +627,12 @@ class LocalMaster:
                 self.db.event("pending_verify", self.db.one(TASK, run))
                 return self.status(run)
             self.activate(did, gen, result.backend_ref, asdict(result.offer))
-            self.db.event("dispatch", self.db.one(TASK, run))
+            self.db.event(
+                "dispatch",
+                self.db.one(TASK, run),
+                capture_level=self.diag.capture_level,
+                trace_id=trace_id(),
+            )
             return self.status(run)
         if self.db.rows(TASK, run):
             return self.status(run)
@@ -626,6 +658,11 @@ class LocalMaster:
             )
         if late:
             self.release(did, "LATE_CREATE")
+
+    def diagnose(
+        self, run: str, min_level: str = "DEBUG", op: str | None = None, limit: int = 50
+    ) -> Json:
+        return self.diag.diagnose(self.db, run, min_level, op, limit)
 
     def status(self, run: str) -> Json:
         t = self.db.one(TASK, run)
@@ -793,6 +830,7 @@ class LocalMaster:
             return False
         return self.release(t["device_lease_id"], "STOP", t["generation"])
 
+    @scoped
     def release(
         self,
         did: str,
@@ -829,9 +867,13 @@ class LocalMaster:
                 WHERE device_lease_id=? AND phase!='ended'""",
                 (result, reason, reason, time.time(), did),
             )
+        started = monotonic()
+        ids = {"device": did, "generation": d["generation"]}
         try:
-            proof = self.compute[d["provider_id"]].release(did, late_ref or d["backend_ref"])
+            with self.diag.scope(**ids):
+                proof = self.compute[d["provider_id"]].release(did, late_ref or d["backend_ref"])
         except Exception:  # noqa: BLE001 - adapter failures leave release intent for retry
+            self.diag.emit("release", "ERROR", error_code="IO", **ids)
             return False
         if proof.warning:
             self.db.event("release_unconfirmed", dict(d), warning=redact(proof.warning))
@@ -858,6 +900,11 @@ class LocalMaster:
                     actual_cost=proof.actual_cost,
                     balance_delta=delta,
                 )
+        elapsed = round((monotonic() - started) * 1000)
+        if proof.clean:
+            self.diag.emit("release", release_confirm_ms=elapsed, duration_ms=elapsed, **ids)
+        else:
+            self.diag.emit("release", "WARN", error_code="PENDING_VERIFY", duration_ms=elapsed, **ids)
         return proof.clean
 
     def finish(self, d: Json, state: str, now: float, *, heartbeat_cutoff: float | None = None) -> None:
@@ -950,6 +997,7 @@ class LocalMaster:
         except (OSError, subprocess.SubprocessError) as exc:
             self.db.event("control_pending", row, error=type(exc).__name__)
 
+    @scoped
     def refresh(self, d: Json, now: float) -> None:
         did, gen = d["device_lease_id"], d["generation"]
         t = self.db.one("SELECT * FROM task_leases WHERE device_lease_id=? AND generation=?", did, gen)
@@ -1018,6 +1066,7 @@ class LocalMaster:
                     (now, json.dumps(expiries), tid),
                 )
 
+    @scoped
     def reconcile(self, now: float | None = None) -> None:
         now = time.time() if now is None else now
         inventories: dict[str, dict[str, InspectResult]] = {}
@@ -1045,6 +1094,7 @@ class LocalMaster:
             key=lambda row: (not row["release_requested"], not paid_deadline(row), row["stop_by"]),
         ):
             did, gen = d["device_lease_id"], d["generation"]
+            started = monotonic()
             try:
                 if d["release_requested"]:
                     self.release(did, d["release_reason"] or "RELEASE", gen)
@@ -1055,12 +1105,15 @@ class LocalMaster:
                 if now < d["stop_by"]:
                     self._control(did, gen)
                     try:
-                        self.refresh(d, now)
+                        with self.diag.scope(device=did, generation=gen):
+                            self.refresh(d, now)
                     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
                         self.db.event("refresh_error", d, error=type(exc).__name__)
                 try:
-                    terminal = sync(self.db, self.storage, d)
+                    with self.diag.scope(device=did, generation=gen):
+                        terminal = sync(self.db, self.storage, d, self.diag)
                 except (OSError, ValueError, KeyError, TypeError, OrchError, sqlite3.Error) as exc:
+                    self.diag.emit("reconcile", "WARN", device=did, generation=gen, error_code="IO")
                     self.db.event("storage_error", d, error=type(exc).__name__)
                     if now < d["stop_by"] and d["phase"] != "acquiring":
                         continue
@@ -1172,10 +1225,20 @@ class LocalMaster:
                     self.finish(d, "lost", now, heartbeat_cutoff=now - timeout)
                 else:
                     # A very fast agent can exit between the storage and inventory reads.
-                    self.finish(d, "finished" if sync(self.db, self.storage, d) else item.state, now)
+                    self.finish(
+                        d, "finished" if sync(self.db, self.storage, d, self.diag) else item.state, now
+                    )
             except Exception as exc:  # noqa: BLE001 - isolate each provider failure
+                self.diag.emit("reconcile", "ERROR", device=did, generation=gen, error_code="IO")
                 self.db.event("reconcile_error", d, error=redact(str(exc)))
             finally:
+                self.diag.emit(
+                    "reconcile",
+                    "DEBUG",
+                    device=did,
+                    generation=gen,
+                    duration_ms=round((monotonic() - started) * 1000),
+                )
                 # No cached observation predating this decision is evidence of a late create.
                 inventories.get(d["provider_id"], {}).pop(did, None)
 
@@ -1221,16 +1284,19 @@ class LocalMaster:
                 return status
             time.sleep(self.poll_delay(interval))
 
+    @scoped
     def logs(self, run: str, tail_bytes: int = 65536) -> Json:
         if tail_bytes < 0:
             raise OrchError("tail bytes must be nonnegative")
         t = self.db.one(TASK, run)
         if t["phase"] != "ended":
-            sync(self.db, self.storage, self.db.one(DEV, t["device_lease_id"]))
+            sync(self.db, self.storage, self.db.one(DEV, t["device_lease_id"]), self.diag)
             t = self.db.one(TASK, run)
         data: Json = json.loads(t["status_json"] or "{}")
         if t["receipt_ref"]:
             data = json.loads(self.fetch(run, t["receipt_ref"]))
+        data.pop("diag", None)
+        data.pop("diag_seq", None)
         tail = data.get("tail", "").encode()
         data["tail"] = tail[max(0, len(tail) - tail_bytes) :].decode(errors="ignore")
         data["log_gap"] = bool(t["log_gap"])
@@ -1248,6 +1314,7 @@ class LocalMaster:
             raise ReadOnlyViolationError(uri)
         return service, uri, a["sha256"]
 
+    @scoped
     def fetch_to(self, run: str, ref: str, dest: Path, *, exclusive: bool = False) -> int:
         service, uri, expected = self._artifact(run, ref)
         # Verify in the destination filesystem before publishing. link() is no-clobber.

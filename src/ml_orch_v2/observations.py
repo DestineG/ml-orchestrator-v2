@@ -8,6 +8,7 @@ import time
 from .adapters.registry import StorageRegistry
 from .agent.node_agent import redact
 from .db import Database
+from .diagnostics import GROUPS, Diagnostics
 from .protocols import GuardedStorage, component, join_uri
 from .types import Json
 
@@ -17,7 +18,7 @@ JOIN grants g ON g.grant_id=t.grant_id WHERE t.device_lease_id=? AND t.generatio
 AND NOT d.release_requested AND NOT t.token_revoked AND t.phase!='ended'"""
 
 
-def sync(db: Database, stores: StorageRegistry, d: Json) -> bool:
+def sync(db: Database, stores: StorageRegistry, d: Json, diag: Diagnostics | None = None) -> bool:
     key = d["device_lease_id"], d["generation"]
     rows = db.rows(ACTIVE, *key)
     if not rows:
@@ -56,6 +57,7 @@ def sync(db: Database, stores: StorageRegistry, d: Json) -> bool:
     spec = json.loads(t["spec_json"])
     now = time.time()
     obsolete = []
+    sample: Json = {}
     with db.transaction() as c:
         live = c.execute(ACTIVE, key).fetchone()
         if not live or live["task_lease_id"] != tid:
@@ -113,6 +115,18 @@ def sync(db: Database, stores: StorageRegistry, d: Json) -> bool:
             if not math.isfinite(ts):
                 raise ValueError("invalid heartbeat")
             if terminal or live["remote_ts"] is None or ts > live["remote_ts"]:
+                status = {"tail": redact(doc.get("tail", ""))}
+                previous = json.loads(live["status_json"] or "{}").get("diag_seq", 0)
+                metrics = doc.get("diag")
+                if (
+                    isinstance(metrics, dict)
+                    and type(seq_no := metrics.get("diag_seq")) is int
+                    and previous < seq_no < 2**63
+                ):
+                    previous = seq_no
+                    sample = {k: metrics[k] for k in (*GROUPS, "black_box", "diag_seq") if k in metrics}
+                if previous:
+                    status["diag_seq"] = previous
                 c.execute(
                     """UPDATE task_leases SET last_heartbeat_at=?,remote_ts=?,telemetry_json=?,
                   oom_kill_baseline=coalesce(oom_kill_baseline,?), status_json=? WHERE task_lease_id=?""",
@@ -121,7 +135,7 @@ def sync(db: Database, stores: StorageRegistry, d: Json) -> bool:
                         ts,
                         json.dumps(doc.get("memory", {})),
                         doc.get("oom_kill_baseline", doc.get("memory", {}).get("oom_kill")),
-                        json.dumps({"tail": redact(doc.get("tail", ""))}),
+                        json.dumps(status),
                         tid,
                     ),
                 )
@@ -140,6 +154,22 @@ def sync(db: Database, stores: StorageRegistry, d: Json) -> bool:
                 """UPDATE task_leases SET receipt_ref=?,exit_code=?,log_gap=?,phase='finalizing' WHERE task_lease_id=?""",
                 (receipt, doc["exit_code"], bool(doc.get("log_gap", True)), tid),
             )
+    if sample and diag:
+        failed = terminal and (
+            doc["exit_code"]
+            or doc.get("log_gap")
+            or len(doc.get("outputs", [])) < len(spec["required_outputs"])
+        )
+        severity = "ERROR" if failed else "WARN" if "black_box" in sample else "INFO"
+        diag.emit(
+            "terminal" if terminal else "status",
+            severity,
+            run=t["run_id"],
+            device=key[0],
+            generation=key[1],
+            task=tid,
+            **sample,
+        )
     for uri in obsolete:
         service.delete(guard.writable(str(stores.resolve(uri))))
     return terminal

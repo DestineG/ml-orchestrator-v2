@@ -239,6 +239,7 @@ def test_mcp_pipe_lifecycle_and_error_recovery(rpc, tmp_path):
         key="first",
         wait=True,
     )
+    assert call("diagnose", run=t["run"])["checkpoint"]["committed"] == 1
     assert call("run_logs", run=t["run"])["tail"].strip() == "pipe"
     assert call("run_submit", False, grant_id="g", spec=job(), key="first") == "IDEMPOTENCY_CONFLICT"
     target = tmp_path / "exports" / "fetched"

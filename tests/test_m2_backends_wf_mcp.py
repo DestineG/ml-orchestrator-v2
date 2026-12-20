@@ -364,8 +364,8 @@ def test_mcp_stdio(tmp_path):
     responses = list(map(json.loads, proc.stdout.splitlines()))
     assert [r["id"] for r in responses] == [1, 2, 3, 4, 5, 6, 7, 8, None]
     assert responses[0]["result"]["protocolVersion"] == "2025-06-18"
-    assert len(responses[1]["result"]["tools"]) == 22
-    assert {"run_submit", "wf_patch", "grant_create"} <= {
+    assert len(responses[1]["result"]["tools"]) == 23
+    assert {"run_submit", "wf_patch", "grant_create", "diagnose"} <= {
         t["name"] for t in responses[1]["result"]["tools"]
     }
     assert responses[4]["result"]["structuredContent"]["data"]["status"] == "succeeded"

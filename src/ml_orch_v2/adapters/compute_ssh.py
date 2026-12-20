@@ -19,6 +19,7 @@ from .remote import (
     Runner,
     checked,
     claim,
+    invoke,
     lease,
     mark,
     run,
@@ -158,7 +159,9 @@ for slot in root.iterdir():
     shutil.rmtree(slot)
 """
         checked(
-            self.runner(
+            invoke(
+                "ssh",
+                self.runner,
                 [
                     *self.ssh,
                     *self.remote.keepalive(),

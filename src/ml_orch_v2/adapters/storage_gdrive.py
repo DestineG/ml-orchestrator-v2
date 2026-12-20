@@ -12,6 +12,7 @@ from tempfile import gettempdir
 from urllib.parse import unquote, urlencode, urlsplit
 
 from ..agent.node_agent import DRIVE, drive_find, drive_put, drive_url, request
+from ..diagnostics import span
 from ..protocols import SMALL, Service, canonical, join_uri, small, stream_to
 from ..types import ComputeCapabilities, Json, ObjectMeta, ReadOnlyViolationError
 from .remote import slot_lock
@@ -36,13 +37,15 @@ class RcloneTransport:
 
     def call(self, *args: str) -> bytes:
         try:
-            p = subprocess.run(
-                [*self.command, *args],
-                check=False,
-                capture_output=True,
-                timeout=self.metadata_timeout_s,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
+            with span("rclone") as fields:
+                p = subprocess.run(
+                    [*self.command, *args],
+                    check=False,
+                    capture_output=True,
+                    timeout=self.metadata_timeout_s,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                fields["rc"] = p.returncode
         except subprocess.TimeoutExpired:
             raise TimeoutError("Drive metadata timed out") from None
         if p.returncode in (3, 4):
@@ -73,14 +76,18 @@ class RcloneTransport:
                         "grant_type": "refresh_token",
                     }
                 ).encode()
-                with request(
-                    "POST",
-                    "https://oauth2.googleapis.com/token",
-                    "",
-                    15,
-                    form,
-                    {"Content-Type": "application/x-www-form-urlencoded"},
-                ) as response:
+                with (
+                    span("oauth") as fields,
+                    request(
+                        "POST",
+                        "https://oauth2.googleapis.com/token",
+                        "",
+                        15,
+                        form,
+                        {"Content-Type": "application/x-www-form-urlencoded"},
+                    ) as response,
+                ):
+                    fields["rc"] = 0
                     fresh = json.load(response)
                 return str(fresh["access_token"]), now + int(fresh["expires_in"])
             self.call("about", remote + ":", "--json")

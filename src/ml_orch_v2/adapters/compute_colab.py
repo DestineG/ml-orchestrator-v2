@@ -25,6 +25,7 @@ from .remote import (
     Runner,
     checked,
     claim,
+    invoke,
     lease,
     mark,
     pending,
@@ -112,7 +113,11 @@ class ColabAdapter(DetachedLease):
                     self.shapes[model] = (ram, SHAPES[model][1], rate)
 
     def usage(self) -> float | None:
-        report = clean(checked(self.runner([*self.command, "usage"], timeout=self.control_timeout_s)))
+        report = clean(
+            checked(
+                invoke("colab", self.runner, [*self.command, "usage"], timeout=self.control_timeout_s)
+            )
+        )
         match = re.search(
             r"(?i)(?:balance|remaining|available)(?:\s+compute units)?[^0-9\n-]*(-?[\d,.]+)", report
         )
@@ -136,7 +141,9 @@ class ColabAdapter(DetachedLease):
             return None
 
     def sessions(self) -> set[str]:
-        raw = checked(self.runner([*self.command, "sessions"], timeout=self.control_timeout_s))
+        raw = checked(
+            invoke("colab", self.runner, [*self.command, "sessions"], timeout=self.control_timeout_s)
+        )
         output = clean(raw)
         if raw.strip() and not output.strip():
             raise OSError("missing Colab sessions report")
@@ -193,7 +200,7 @@ class ColabAdapter(DetachedLease):
                 (slot / "pending").unlink(missing_ok=True)
                 raise CapacityUnavailable("deadline expired")
             try:
-                result = self.runner(cmd, timeout=timeout)
+                result = invoke("colab", self.runner, cmd, timeout=timeout)
             except (OSError, subprocess.TimeoutExpired) as exc:
                 (slot / "uncertain").touch()
                 raise PendingVerify(name) from exc
@@ -284,8 +291,11 @@ class ColabAdapter(DetachedLease):
         did = d.name
         (d / "release").touch()
         try:
-            stopped = self.runner(
-                [*self.command, "stop", "-s", "orch-" + did], timeout=self.control_timeout_s
+            stopped = invoke(
+                "colab",
+                self.runner,
+                [*self.command, "stop", "-s", "orch-" + did],
+                timeout=self.control_timeout_s,
             )
             failed = bool(stopped.returncode)
         except (OSError, subprocess.SubprocessError):

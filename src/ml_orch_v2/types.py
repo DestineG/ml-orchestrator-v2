@@ -160,6 +160,7 @@ class EnsureSpec:
     task: TaskSpec
     fence: str
     access_plan: Json = field(default_factory=dict, repr=False)
+    diag_level: str = "info"
 
 
 @dataclass(frozen=True)

@@ -7,6 +7,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from .diagnostics import LEVELS
 from .master import GRANT, TASK, LocalMaster
 from .types import Budget, Grant, HardwareNeeds, Json, OrchError, TaskSpec, envelope
 from .workflow import WorkflowEngine
@@ -95,6 +96,8 @@ def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
         case "reconcile":
             m.reconcile()
             return m.leases()
+        case "diagnose":
+            return m.diagnose(key, args.min_level, args.op, args.limit)
         case "events":
             return m.db.events(args.after)
     raise OrchError(cmd)
@@ -113,6 +116,7 @@ def failure(exc: Exception) -> Json:
 
 def main() -> int:
     parser = argparse.ArgumentParser(prog="ml-orch-v2", description=__doc__)
+    parser.add_argument("--diag-level", type=str.upper, choices=LEVELS)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--root", type=Path, default=Path(".ml-orch-v2"))
     commands = parser.add_subparsers(required=True, dest="cmd")
@@ -121,7 +125,7 @@ def main() -> int:
         "run": "submit resume status logs stop extend fetch",
         "lease": "list handoff release",
         "wf": "create plan show patch tick watch",
-        "": "plan reconcile events",
+        "": "plan reconcile events diagnose",
     }.items():
         sub = commands.add_parser(group).add_subparsers(dest="cmd", required=True) if group else commands
         for name in actions.split():
@@ -174,13 +178,18 @@ def main() -> int:
             if name == "fetch":
                 p.add_argument("ref")
                 p.add_argument("destination", type=Path)
+            if name == "diagnose":
+                p.add_argument("--min-level", type=str.upper, choices=LEVELS, default="DEBUG")
+                p.add_argument("--op")
+                p.add_argument("--limit", type=int, default=50)
             if name == "events":
                 p.add_argument("--after", type=int, default=0)
     args = parser.parse_args()
     try:
-        master = LocalMaster(args.root)
+        master = LocalMaster(args.root, diag_level=args.diag_level)
         try:
-            result = envelope(execute(master, args))
+            with master.diag.scope():
+                result = envelope(execute(master, args))
         finally:
             master.close()
     except (
