@@ -70,8 +70,52 @@ class Budget:
     min_balance: float | None = None
 
 
+type HardwareList = tuple[str, ...] | list[str]
+
+
+@dataclass(frozen=True, kw_only=True)
+class GrantPolicy:
+    allowed_hardware: HardwareList | dict[str, HardwareList] = ()
+    max_duration_s: float | None = None
+    max_handoff_s: float = 900.0
+    allow_reuse: bool = True
+    allow_extension: bool = True
+    default_prefer: str = "speed"
+
+    def __post_init__(self) -> None:
+        allowed = self.allowed_hardware
+        for models in allowed.values() if isinstance(allowed, dict) else (allowed,):
+            if not isinstance(models, (list, tuple)) or not all(
+                isinstance(m, str) and m for m in models
+            ):
+                raise OrchError("invalid hardware allowlist")
+        if (
+            self.default_prefer not in ("speed", "cost")
+            or type(self.allow_reuse) is not bool
+            or type(self.allow_extension) is not bool
+        ):
+            raise OrchError("invalid grant policy")
+        if self.max_duration_s is not None and not 0 < self.max_duration_s < float("inf"):
+            raise OrchError("invalid duration limit")
+        if not 0 <= self.max_handoff_s < float("inf"):
+            raise OrchError("invalid handoff limit")
+
+    def permits(self, provider: str, model: str) -> bool:
+        allowed = self.allowed_hardware
+        models = allowed.get(provider, ()) if isinstance(allowed, dict) else allowed
+        return not models or model in models
+
+    def check_window(self, window: float) -> None:
+        if not 0 <= window <= self.max_handoff_s or (window and not self.allow_reuse):
+            raise OrchError("handoff exceeds grant policy")
+
+    def check_duration(self, seconds: float) -> None:
+        if self.max_duration_s is not None and seconds > self.max_duration_s:
+            raise OrchError("duration exceeds grant policy")
+
+
 @dataclass(frozen=True)
-class Grant:
+class Grant(GrantPolicy):
     grant_id: str
     allowed_compute: tuple[str, ...] = ("local",)
     readonly_roots: tuple[str, ...] = ()
@@ -109,6 +153,7 @@ class TaskSpec:
     heartbeat_interval_s: float = 15.0
     checkpoint_keep: int = 3
     input_roots: tuple[str, ...] = ()
+    prefer: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.checkpoint_keep) is not int or self.checkpoint_keep < 1:
@@ -152,6 +197,8 @@ class Offer:
     reusable: bool = True
     isolation: str = "process_group"
     warnings: tuple[str, ...] = ()
+    billing_account_id: str | None = None
+    speed_rank: float = 0.0
 
 
 @dataclass(frozen=True)

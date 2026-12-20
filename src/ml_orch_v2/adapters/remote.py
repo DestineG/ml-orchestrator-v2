@@ -210,11 +210,11 @@ def mark(slot: Path, ref: str) -> None:
     (slot / "pending").unlink(missing_ok=True)
 
 
-def assignment(spec: EnsureSpec, stop_by: float, gpus: tuple[int, ...] = ()) -> str:
+def assignment(spec: EnsureSpec, stop_by: float, gpus: tuple[int, ...] | None = None) -> str:
     config: Json = asdict(spec) | {"stop_by": stop_by}
     for key in ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES"):
         config["task"]["env"].pop(key, None)
-        if gpus:
+        if gpus is not None:
             config["task"]["env"][key] = ",".join(map(str, gpus))
     return json.dumps(config)
 
@@ -223,21 +223,39 @@ class BatchScript(str):
     assignment: str
 
 
-def batch_script(slot: Path, spec: EnsureSpec, stop_by: float, remote: RemoteConfig) -> BatchScript:
+def batch_script(
+    slot: Path, spec: EnsureSpec, stop_by: float, remote: RemoteConfig, *, reusable: bool = False
+) -> BatchScript:
     # The trusted scheduler delivers the launch field. Remove it before starting the agent.
     script = BatchScript(f"""#!/bin/sh
 exec {shlex.quote(remote.python)} -I - <<'ML_ORCH_AGENT'
-import os,sys,subprocess,tempfile
+import os,sys,subprocess,tempfile,json
 data=os.environ.pop('ORCH_INIT').encode()
 os.umask(0o077)
 os.chdir({str(slot.resolve())!r})
-try: boot=open("agent_boot.log","ab")
-except OSError: boot=open(os.devnull,"ab")
-with boot, tempfile.NamedTemporaryFile(dir=".",suffix=".py",delete_on_close=False) as source:
+from pathlib import Path
+from multiprocessing.connection import Listener
+slot=Path.cwd()
+listener=None
+if {reusable!r}:
+    listener=Listener()
+    Path("handoff").write_text(listener.address)
+with tempfile.NamedTemporaryFile(dir=".",suffix=".py",delete_on_close=False) as source:
     source.write({AGENT.read_bytes()!r})
     source.close()
     flags=getattr(subprocess,"CREATE_NO_WINDOW",0)
-    sys.exit(subprocess.run([sys.executable,"-I",source.name],input=data,stderr=boot,creationflags=flags).returncode)
+    while True:
+        try: boot=(slot/"agent_boot.log").open("ab")
+        except OSError: boot=open(os.devnull,"ab")
+        with boot:
+            rc=subprocess.run([sys.executable,"-I",source.name],cwd=slot,input=data,stderr=boot,creationflags=flags).returncode
+        if rc or not listener or not (slot/"clean").exists(): sys.exit(rc)
+        slot=slot.parent/str(int(slot.name)+1)
+        with listener.accept() as conn:
+            data=conn.recv_bytes()
+            if (slot.parent/"release").exists() or json.loads(data)["fence"]!=(slot/"task").read_text():
+                raise SystemExit(1)
+            conn.send_bytes(b"ok")
 ML_ORCH_AGENT
 """)
     script.assignment = assignment(spec, stop_by)
@@ -248,7 +266,7 @@ def bootstrap(
     slot: Path,
     spec: EnsureSpec,
     stop_by: float,
-    gpus: tuple[int, ...] = (),
+    gpus: tuple[int, ...] | None = None,
     *,
     remote_root: str = "~/.ml-orch-v2",
 ) -> str:
@@ -259,7 +277,7 @@ root=Path({remote_root!r}).expanduser().resolve()/{slot.parent.name!r}
 slot=root/{slot.name!r}
 slot.mkdir(parents=True,exist_ok=True)
 locks=[]
-for gpu in {gpus!r}:
+for gpu in {gpus or ()!r}:
     lock_dir=Path.home()/'.ml-orch-v2'
     lock_dir.mkdir(exist_ok=True)
     locks.append((lock_dir/f'gpu-{{gpu}}').open('a'))
@@ -321,7 +339,9 @@ class DetachedLease:
             raise OSError("remote control unavailable")
         return reply.stdout.strip()
 
-    def start(self, slot: Path, spec: EnsureSpec, stop_by: float, gpus: tuple[int, ...] = ()) -> None:
+    def start(
+        self, slot: Path, spec: EnsureSpec, stop_by: float, gpus: tuple[int, ...] | None = None
+    ) -> None:
         self.execute(
             slot.parent.name, bootstrap(slot, spec, stop_by, gpus, remote_root=self.remote.remote_root)
         )

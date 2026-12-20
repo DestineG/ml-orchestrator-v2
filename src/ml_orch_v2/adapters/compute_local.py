@@ -32,7 +32,7 @@ from ..types import (
 AGENT = Path(__file__).resolve().parents[1] / "agent/node_agent.py"
 
 
-def ram_gb() -> float:
+def system_ram_gb() -> float:
     if sys.platform == "win32":
         status = (ctypes.c_ulonglong * 8)(64)
         ctypes.windll.kernel32.GlobalMemoryStatusEx(status)
@@ -103,20 +103,60 @@ def control(slot: Path, payload: Json) -> None:
 
 
 class LocalProcessCompute:
-    capabilities = ComputeCapabilities(
-        network_zones=frozenset({"local", "internet"}), mounted_volumes=frozenset({"local"})
-    )
+    fast_poll = True
 
     def send_control(self, did: str, gen: int, payload: Json) -> None:
         control(self.root / component(did) / str(gen), payload)
 
-    def __init__(self, root: Path):
+    def __init__(
+        self,
+        root: Path,
+        *,
+        provider_id: str = "local",
+        hardware: str = "cpu",
+        gpus: tuple[int, ...] | None = None,
+        ram_gb: float | None = None,
+        disk_gb: float | None = None,
+        network_zones: tuple[str, ...] = ("local", "internet"),
+        mounted_volumes: tuple[str, ...] = ("local",),
+        reusable: bool = True,
+        billing_unit: str = "NONE",
+        rate_per_hour: float = 0,
+        billing_account_id: str | None = None,
+        account_balance: float | None = None,
+    ):
+        if gpus is not None and (
+            any(type(g) is not int or g < 0 for g in gpus) or len(set(gpus)) != len(gpus)
+        ):
+            raise ValueError("invalid GPU list")
+        self.gpus = None if gpus is None else tuple(gpus)
+        self.capabilities = ComputeCapabilities(
+            network_zones=frozenset(network_zones), mounted_volumes=frozenset(mounted_volumes)
+        )
+        self.provider_id, self.hardware = provider_id, hardware
+        self.ram_gb, self.disk_gb = ram_gb, disk_gb
+        self.reusable, self.billing_unit, self.rate_per_hour = reusable, billing_unit, rate_per_hour
+        self.billing_account_id, self.account_balance = billing_account_id, account_balance
         self.root = root.resolve()
         self.root.mkdir(parents=True, exist_ok=True)
         self.children: dict[Path, subprocess.Popen[bytes]] = {}
 
     def offers(self, needs: HardwareNeeds) -> list[Offer]:
-        return [Offer("local", "cpu", ram_gb(), shutil.disk_usage(self.root).free / 2**30)]
+        ram = system_ram_gb() if self.ram_gb is None else self.ram_gb
+        disk = shutil.disk_usage(self.root).free / 2**30 if self.disk_gb is None else self.disk_gb
+        return [
+            Offer(
+                self.provider_id,
+                self.hardware,
+                ram,
+                disk,
+                self.billing_unit,
+                self.rate_per_hour,
+                self.account_balance,
+                reusable=self.reusable,
+                billing_account_id=self.billing_account_id,
+            )
+        ]
 
     def ensure(
         self,
@@ -126,6 +166,8 @@ class LocalProcessCompute:
         stop_by: float,
         reuse_device: str | None = None,
     ) -> EnsureResult:
+        if reuse_device and (not self.reusable or reuse_device != device_lease_id):
+            raise CapacityUnavailable("reuse disabled")
         device = self.root / component(device_lease_id)
         slot = device / str(int(spec.fence.split(":")[1]))
         device.mkdir(exist_ok=True)
@@ -165,7 +207,12 @@ class LocalProcessCompute:
                 )
             assert child.stdin
             with child.stdin as stream:
-                stream.write(json.dumps(asdict(spec) | {"stop_by": stop_by}).encode())
+                config: Json = asdict(spec) | {"stop_by": stop_by}
+                if self.gpus is not None:
+                    env = config["task"]["env"]
+                    for key in ("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES"):
+                        env[key] = ",".join(map(str, self.gpus))
+                stream.write(json.dumps(config).encode())
         except OSError:
             if slot not in self.children:
                 (slot / "clean").touch()

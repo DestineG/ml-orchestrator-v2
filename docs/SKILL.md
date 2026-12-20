@@ -9,7 +9,7 @@ Use Python 3.12+ and run from the same working directory. Pass `--root PATH` bef
 
 ## Authorization before paid work
 
-Effective execution scope is always **`user authorization ∩ Grant hard limits ∩ task constraints`**. Grants do not enforce a GPU allowlist, and defaults (`Budget.max_total=None`, `min_balance=None`, `max_concurrent_devices=2`, `managed_output_prefix="runs"`) are permissive — never rely on defaults to bound paid work.
+Effective execution scope is always **`user authorization ∩ Grant hard limits ∩ task constraints`**. Set `allowed_hardware` globally or per compute (empty or omitted entries add no restriction), `max_duration_s` including extensions, `max_handoff_s` (default 900), `allow_reuse` and `allow_extension`. Budgets and balance floors default to unlimited. Give targets sharing a balance the same `billing_account_id` and unit.
 
 - **Align once BEFORE creating a paid Grant or dispatching paid work**: establish any unresolved (1) experiment scope, data version, entrypoint and success criteria; (2) total budget per billing unit, `min_balance` safety floor, max concurrent devices and expected `duration_s`; (3) approved `allowed_compute` targets, ordered `needs.preferences` (e.g. `["H100","A100","L4"]`), and speed-vs-cost preference; (4) `readonly_roots` vs disjoint `managed_output_prefix`; and (5) failure/fallback/resume policy (`503` tier fallback, hot-fix + `run resume`). Reuse explicit user instructions and existing Grants; combine remaining questions into one brief prompt. Never infer unlimited spending or unrestricted storage access.
 - **Autonomous within an approved Grant (do not interrupt mid-run)**: plan, select/fall back across authorized hardware, dispatch detached runs (`--no-wait`), reconcile & refresh Drive tokens, inspect logs/status, hot-fix + `run resume` within `max_retries_per_run`, extend within remaining budget/floor, fetch artifacts, and unconditionally stop/release owned devices.
@@ -20,7 +20,7 @@ Effective execution scope is always **`user authorization ∩ Grant hard limits 
   2. Run `reconcile` and `lease list` to confirm zero stale leases.
   3. Check provider & storage health (e.g. `colab usage` + `colab sessions`, `rclone lsd <remote>:` + proxy reachability, or non-interactive `ssh` / `squeue --me`).
   4. Confirm `code`, `inputs`, and `input_roots` reside on storage directly reachable by the target compute (cloud targets cannot read local-only paths).
-  5. Run `plan GRANT @needs.json --prefer speed|cost` and verify no `NO_COMPATIBLE_ACCESS`, disk headroom warning, or balance-floor violation.
+  5. Run `plan GRANT @task.json` to check input access, budget and disk headroom. A hardware-only plan skips budget checks. Plan and submit take `--prefer speed|cost` over task `prefer` and Grant `default_prefer`. Speed follows `needs.preferences` then hardware and RAM. Cost compares rates within each billing unit.
 
 ## Start locally & core CLI lifecycle
 
@@ -34,7 +34,7 @@ uv run --project . ml-orch-v2 --json run submit demo '{"command":["python","-c",
 - Compute and storage are independent. Use `--no-wait` to return after detached dispatch. Reconcile regularly for status, billing cleanup, and **Drive 1h access-token refresh (every 10–15 min for Colab + Drive runs >45 min)**; an offline controller cannot renew expired Drive tokens or confirm cloud release.
 - Inspect via `lease list`, `events`, `run status RUN`, and `run logs RUN --tail-bytes 8192`. Use `run stop RUN` or `lease release D` for unconditional cleanup; repeat `reconcile` until `device_released` is confirmed.
 - Resume via `run resume RUN [--from REF] [--code REF] [@changes.json]` to launch a related run from its latest (or specified) checkpoint with updated command/code. Stream artifacts of any size via `run fetch RUN REF DESTINATION` (SHA-256 verified before publish).
-- **Reusable slot handoff (`reusable=true` targets only — e.g. `ssh`/`local`, NOT Colab)**: set `lease handoff D --window 300` before exit, optionally `run stop RUN --keep-device`, wait for cleanup, then `run submit GRANT @task.json --reuse-device D` (cancel with `lease handoff D --cancel`; does not extend absolute deadline).
+- **Reusable slot handoff (`reusable=true` targets only)**: set `lease handoff D --window 300` before exit, optionally `run stop RUN --keep-device`, wait for cleanup, then `run submit GRANT @task.json --reuse-device D` (cancel with `lease handoff D --cancel`; does not extend absolute deadline).
 
 ## Sandbox & task contract
 
@@ -132,10 +132,11 @@ Matching `grant.json` and `task.json`:
 }
 ```
 
-- **Colab**: disposable named sessions (`reusable=false`), local `colab usage`, OpenSSH via `colab ssh --proxy-mode` (configure a recognized SSH key). H100/G4/L4/CPU/v5e1/v6e1 ignore `high_mem` by default (override via `fixed_ram`). A 503 allows fallback only after release is confirmed. `ram_gb` is host RAM, not VRAM.
+- **Colab**: named sessions (`reusable=true` by default, released immediately unless `keep_warm_s` or handoff is set), local `colab usage`, OpenSSH via `colab ssh --proxy-mode` (configure a recognized SSH key). H100/G4/L4/CPU/v5e1/v6e1 ignore `high_mem` by default (override via `fixed_ram`). A 503 allows fallback only after release is confirmed. `ram_gb` is host RAM, not VRAM.
 - **Google Drive**: requires an authorized local `rclone` remote (on Windows behind a proxy, set `HTTP_PROXY`/`HTTPS_PROXY`). Node reads/writes Drive directly with short-lived access tokens (`refresh_token` stays local). Keep a single writer per task namespace and never mutate storage config while leases/refs are active.
-- **SSH (`type = "ssh"`)**: configure `host`, `gpus = [0]`, `hardware`, `ram_gb`, `disk_gb`, optional `remote_root`, `python`, `ssh_args`, `network_zones`, `billing_unit`, `rate_per_hour`. Reserves configured GPUs together; verify non-interactive login and direct storage access.
-- **Slurm (`type = "slurm"`)**: run on a trusted Linux submit host (`sbatch`/`squeue`/`scancel`) with `partition`, `gpu_count`, `sbatch_args`, and shared slot directory visible at the same path on submit and worker hosts. One job owns one task; no extensions or handoff; Drive token refresh requires `srun --overlap`.
+- **Local**. Set `[compute.workstation]` with `type="local"`, `hardware`, `gpus`, `ram_gb`, `disk_gb`, `network_zones` and `mounted_volumes`. Configured local targets replace the built-in local slot. Use `type="local"` and `root` for named filesystem storage.
+- **SSH (`type = "ssh"`)**: configure `host`, `gpus = [0]` (or `[]` for CPU only), `hardware`, `ram_gb`, `disk_gb`, optional `remote_root`, `python`, `ssh_args`, `network_zones`, `billing_unit`, `rate_per_hour`. Reserves configured GPUs together; verify non-interactive login and direct storage access.
+- **Slurm (`type = "slurm"`)**: run on a trusted Linux submit host (`sbatch`/`squeue`/`scancel`) with `partition`, `gpu_count`, `sbatch_args`, and shared slot directory visible at the same path on submit and worker hosts. Use `gpu_count=0` for CPU jobs and `bootstrap_output` for an optional output path. The wall time is fixed. Drive token refresh and opt-in `reusable=true` handoff require `srun --overlap` on the batch node.
 - **Self-hosted HTTP & shared POSIX storage**: run `python -m ml_orch_v2.storage_server --root ./objects` (binds loopback by default; set `ML_ORCH_STORAGE_TOKEN` and matching client `token_env` for scoped expiring HMAC tokens; use TLS for external endpoints). Configure `[storage.<name>]` with `type = "http"`, `base_url`, `reachable_from`, `token_env`; or shared POSIX with matching absolute path and `volume_id` on compute and storage. Missing capability intersection returns `NO_COMPATIBLE_ACCESS`.
 - **Controller outage recovery**: run `ml-orch-v2 --root PATH reconcile` with the same targets, then check `run logs` and `run status`. Task objects are `ckpt-SEQ` and `out-NAME`; treat `latest.json` and `terminal.json` as commit markers.
 

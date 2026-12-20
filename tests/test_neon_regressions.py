@@ -346,7 +346,12 @@ if cmd=="colab":
 elif cmd=="ssh":
     session=root/sys.argv[sys.argv.index("--")+1].split("@")[1]
     assert session.exists()
-    (root/"remote-source").write_text(sys.stdin.read())
+    source=sys.stdin.read()
+    (root/"remote-source").write_text(source)
+    if "start_new_session=True" in source:
+        (root/("booted-"+session.name)).touch()
+    elif "print('running')" in source:
+        print("running" if (root/("booted-"+session.name)).exists() else "lost")
 elif cmd=="sbatch":
     if (root/"error").exists():
         print((root/"error").read_text(),file=sys.stderr)

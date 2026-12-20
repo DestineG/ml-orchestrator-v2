@@ -21,6 +21,7 @@ from ..types import (
 from .remote import (
     RemoteConfig,
     Runner,
+    assignment,
     batch_script,
     checked,
     claim,
@@ -49,6 +50,10 @@ class SlurmAdapter:
         provider_id: str = "slurm",
         sbatch_args: tuple[str, ...] = (),
         gpu_count: int = 1,
+        bootstrap_output: str | None = None,
+        reusable: bool = False,
+        billing_account_id: str | None = None,
+        account_balance: float | None = None,
         billing_unit: str = "NONE",
         rate_per_hour: float = 0.0,
         network_zones: tuple[str, ...] = ("internet",),
@@ -73,8 +78,9 @@ class SlurmAdapter:
             control_timeout_s,
         )
         self.control_timeout_s = control_timeout_s
-        if type(gpu_count) is not int or gpu_count < 1:
-            raise ValueError("gpu_count must be positive")
+        if type(gpu_count) is not int or gpu_count < 0:
+            raise ValueError("gpu_count must be non-negative")
+        self.bootstrap_output = bootstrap_output
         self.gpu_count, self.sbatch_args = gpu_count, tuple(sbatch_args)
         self.offer = Offer(
             provider_id,
@@ -84,7 +90,9 @@ class SlurmAdapter:
             billing_unit,
             rate_per_hour,
             ownership="ephemeral",
-            reusable=False,
+            reusable=reusable,
+            billing_account_id=billing_account_id,
+            account_balance=account_balance,
         )
         self.root, self.runner, self.partition = root, runner, partition
 
@@ -99,7 +107,15 @@ class SlurmAdapter:
         stop_by: float,
         reuse_device: str | None = None,
     ) -> EnsureResult:
-        if reuse_device or not spec.fence.startswith(f"{device_lease_id}:1:"):
+        if reuse_device is not None:
+            if (
+                not self.offer.reusable
+                or reuse_device != device_lease_id
+                or int(spec.fence.split(":")[1]) < 2
+            ):
+                raise CapacityUnavailable("invalid Slurm handoff")
+            return self._reuse(device_lease_id, spec, create_by, stop_by)
+        if not spec.fence.startswith(f"{device_lease_id}:1:"):
             raise CapacityUnavailable("one job per device")
         did = device_lease_id
         slot, new = claim(self.root, did, spec, create_by, stop_by)
@@ -110,15 +126,22 @@ class SlurmAdapter:
                 *self.sbatch_args,
                 "--parsable",
                 "--no-requeue",
-                "--output=/dev/null",
                 "--job-name=orch-" + did,
                 f"--time={seconds // 60}:{seconds % 60:02}",
             ]
+            flags = {a.partition("=")[0] for a in self.sbatch_args}
+            if self.bootstrap_output is not None:
+                cmd.append("--output=" + self.bootstrap_output)
             if self.partition:
                 cmd.append("--partition=" + self.partition)
-            if self.offer.hardware != "cpu":
+            if (
+                self.gpu_count
+                and self.offer.hardware.lower() != "cpu"
+                and not flags
+                & {"--gres", "--gpus", "-G", "--gpus-per-node", "--gpus-per-task", "--gpus-per-socket"}
+            ):
                 cmd.append(f"--gres=gpu:{self.offer.hardware}:{self.gpu_count}")
-            script = batch_script(slot, spec, stop_by, self.remote)
+            script = batch_script(slot, spec, stop_by, self.remote, reusable=self.offer.reusable)
             try:
                 result = invoke(
                     "sbatch",
@@ -155,6 +178,40 @@ class SlurmAdapter:
                 self.release(did, job)
                 raise PendingVerify(did)
         return EnsureResult((slot / "active").read_text(), self.offer)
+
+    def _reuse(self, did: str, spec: EnsureSpec, create_by: float, stop_by: float) -> EnsureResult:
+        slot, new = claim(self.root, did, spec, create_by, stop_by)
+        base = slot.parent / "1"
+        cluster, job = self._identity(base)
+        if new:
+            previous = slot.parent / str(int(slot.name) - 1)
+            if (
+                not job
+                or not (previous / "clean").exists()
+                or self.queue(cluster).get((cluster, job)) != (did, "RUNNING")
+            ):
+                raise CapacityUnavailable("allocation is not ready")
+            # Only the address lives on shared storage. Deliver credentials via the step's stdin.
+            source = f"""import os
+from multiprocessing.connection import Client
+from pathlib import Path
+os.chdir({str(base.resolve())!r})
+with Client(Path('handoff').read_text()) as conn:
+    conn.send_bytes({assignment(spec, stop_by).encode()!r})
+    if conn.recv_bytes()!=b'ok': raise SystemExit(1)
+"""
+            checked(
+                invoke(
+                    "srun",
+                    self.runner,
+                    ["srun", "--overlap", "--jobid=" + job, "-N1", "-n1", self.remote.python, "-I", "-"],
+                    input=source,
+                    timeout=self.control_timeout_s,
+                )
+            )
+            with slot_lock(slot.parent):
+                mark(slot, job)
+        return EnsureResult(job, self.offer)
 
     def send_control(self, did: str, gen: int, payload: Json) -> None:
         from .compute_local import control
@@ -249,7 +306,20 @@ class SlurmAdapter:
                     continue
                 else:
                     phase = "finished" if self._absent(slot) else "queued"
-                rows.append(InspectResult(did, job, phase, generation=1))
+                generation = 1
+                if self.offer.reusable:
+                    generation = max(int(p.name) for p in device.iterdir() if p.name.isdecimal())
+                    current = device / str(generation)
+                    # A running allocation alone does not prove srun delivered a new task.
+                    if generation > 1 and not (current / "active").exists():
+                        if not (current / "alive").exists() and not (current / "clean").exists():
+                            continue
+                        mark(current, job)
+                    if phase == "running" and (current / "clean").exists():
+                        phase = "finished"
+                    elif phase == "finished":
+                        phase = "lost"
+                rows.append(InspectResult(did, job, phase, generation=generation))
         return rows
 
     def release(self, device_lease_id: str, backend_ref: str | None = None) -> ReleaseResult:

@@ -1,4 +1,4 @@
-"""Named disposable Colab sessions with detached SSH bootstrap."""
+"""Named Colab sessions with detached SSH bootstrap."""
 
 import os
 import re
@@ -73,6 +73,8 @@ class ColabAdapter(DetachedLease):
         high_mem: bool = False,
         timeout: float = 300,
         provider_id: str = "colab",
+        reusable: bool = True,
+        billing_account_id: str | None = None,
         command: tuple[str, ...] = ("colab",),
         absence_grace_s: float = 30.0,
         fixed_ram: tuple[str, ...] | None = None,
@@ -86,7 +88,8 @@ class ColabAdapter(DetachedLease):
         keepalive_count: int = RemoteConfig.keepalive_count,
         control_timeout_s: float = RemoteConfig.control_timeout_s,
     ):
-        self.root, self.runner, self.timeout = root, runner, max(240, timeout)
+        self.root, self.runner, self.timeout = root, runner, timeout
+        self.reusable, self.billing_account_id = reusable, billing_account_id
         self.create_timeout_s = self.timeout
         self.capabilities = ComputeCapabilities(
             frozenset(protocols), frozenset(network_zones), frozenset(mounted_volumes), "agent"
@@ -100,17 +103,21 @@ class ColabAdapter(DetachedLease):
             control_timeout_s,
         )
         self.control_timeout_s = control_timeout_s
-        if not command or absence_grace_s < 0:
-            raise ValueError("invalid Colab command or absence grace")
+        if not command or absence_grace_s < 0 or not 0 < timeout < float("inf"):
+            raise ValueError("invalid Colab command, timeout or absence grace")
         self.provider_id, self.command = provider_id, tuple(command)
         self.absence_grace_s = absence_grace_s
         self.shapes = dict(SHAPES if shapes is None else shapes)
         self.fixed_ram = set(FIXED) if fixed_ram is None else {s.lower() for s in fixed_ram}
         self.high_mem = high_mem
-        if high_mem and shapes is None:
-            for model, ram, rate in (("A100", 167.1, SHAPES["A100"][2]), ("T4", 51, 1.27)):
-                if model.lower() not in self.fixed_ram:
-                    self.shapes[model] = (ram, SHAPES[model][1], rate)
+        if high_mem:
+            for model, (ram, disk, rate) in self.shapes.items():
+                if model.lower() in self.fixed_ram:
+                    continue
+                if model.upper() == "A100":
+                    self.shapes[model] = (max(ram, 167.1), disk, rate)
+                elif model.upper() == "T4":
+                    self.shapes[model] = (max(ram, 51), disk, 1.27 if rate == SHAPES["T4"][2] else rate)
 
     def usage(self) -> float | None:
         report = clean(
@@ -130,7 +137,18 @@ class ColabAdapter(DetachedLease):
             return []
         balance = self.snapshot()
         return [
-            Offer(self.provider_id, model, ram, disk, "CU", rate, balance, "ephemeral", False)
+            Offer(
+                self.provider_id,
+                model,
+                ram,
+                disk,
+                "CU",
+                rate,
+                balance,
+                "ephemeral",
+                self.reusable,
+                billing_account_id=self.billing_account_id,
+            )
             for model, (ram, disk, rate) in self.shapes.items()
         ]
 
@@ -176,9 +194,12 @@ class ColabAdapter(DetachedLease):
         stop_by: float,
         reuse_device: str | None = None,
     ) -> EnsureResult:
-        if reuse_device:
-            raise CapacityUnavailable("disposable session")
         did = device_lease_id
+        gen = int(spec.fence.split(":")[1])
+        if (reuse_device is None and gen != 1) or (
+            reuse_device is not None and (reuse_device != did or gen < 2 or not self.reusable)
+        ):
+            raise CapacityUnavailable("invalid Colab reuse")
         name = "orch-" + did
         slot, new = claim(
             self.root,
@@ -188,7 +209,28 @@ class ColabAdapter(DetachedLease):
             stop_by,
             visibility_until=min(stop_by, time.time() + self.timeout),
         )
-        if new:
+        if new and reuse_device:
+            previous = slot.parent / str(gen - 1)
+            old_endpoint, endpoint = previous / "endpoint", slot / "endpoint"
+            try:
+                if (
+                    not (previous / "active").exists()
+                    or did not in self.sessions()
+                    or (
+                        old_endpoint.exists()
+                        and endpoint.exists()
+                        and old_endpoint.read_text() != endpoint.read_text()
+                    )
+                    or self.state(previous) != "finished"
+                ):
+                    raise CapacityUnavailable("Colab session absent or not clean")
+            except (OSError, subprocess.SubprocessError) as exc:
+                (slot / "pending").unlink(missing_ok=True)
+                raise CapacityUnavailable("cannot verify warm session") from exc
+            except CapacityUnavailable:
+                (slot / "pending").unlink(missing_ok=True)
+                raise
+        elif new:
             model = spec.offer.hardware
             cmd = [*self.command, "new", "-s", name]
             if model.lower() != "cpu":
@@ -211,23 +253,30 @@ class ColabAdapter(DetachedLease):
                     (slot / "pending").unlink(missing_ok=True)
                     raise CapacityUnavailable("503")
                 raise PendingVerify(name)
+        if new:
+            # Keep the pending marker until SSH has had a chance to create the
+            # agent's alive file. A concurrent inventory must not report it lost.
+            failure = None
+            if not (slot.parent / "release").exists() and time.time() < stop_by:
+                try:
+                    self.start(slot, spec, stop_by)
+                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                    failure = exc
             with slot_lock(slot.parent):
                 mark(slot, name)
                 late = (slot.parent / "release").exists() or time.time() >= stop_by
             if late:
                 self.release(did, name)
                 raise PendingVerify(name)
-            try:
-                self.start(slot, spec, stop_by)
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            if failure is not None:
                 # Loss of the SSH acknowledgement does not prove the agent failed.
                 try:
                     state = self.state(slot)
                 except (OSError, subprocess.SubprocessError):
-                    raise PendingVerify(name) from exc
+                    raise PendingVerify(name) from failure
                 if state not in ("running", "finished"):
                     self.release(did, name)
-                    raise PendingVerify(name) from exc
+                    raise PendingVerify(name) from failure
         return EnsureResult(name, spec.offer)
 
     def connection(self, did: str) -> tuple[list[str], str]:
@@ -265,7 +314,9 @@ class ColabAdapter(DetachedLease):
                     mark(slot, "orch-" + did)
                     (slot / "lost").touch()
                 status = "lost"
-            if did not in sessions and status == "running":
+            elif did in sessions:
+                status = self.state(slot)
+            else:
                 if not (slot / "active").exists():
                     continue
                 gone = slot / "absent"

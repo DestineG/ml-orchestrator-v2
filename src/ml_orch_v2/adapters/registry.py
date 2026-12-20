@@ -33,16 +33,17 @@ def settings(root: Path) -> Json:
 
 def targets(root: Path, config: Json | None = None) -> dict[str, ComputeAdapter]:
     result: dict[str, ComputeAdapter] = {
-        "local": LocalProcessCompute(root / "local"),
         "mock": MockCloudCompute(root / "mock"),
     }
     config = config or {}
-    kinds = ("colab", "ssh", "slurm")
+    kinds = ("local", "colab", "ssh", "slurm")
     entries = {kind: {**config[kind], "type": kind} for kind in kinds if kind in config}
     for name, options in [*config.get("targets", {}).items(), *config.get("compute", {}).items()]:
         if name in entries or name in result:
             raise ValueError(f"duplicate target {name}")
-        entries[name] = options
+        entries[name] = {"type": "local", **options} if name == "local" else options
+    if not any(e.get("type") == "local" for e in entries.values()):
+        result["local"] = LocalProcessCompute(root / "local")
     for name, options in entries.items():
         params = dict(options)
         kind = params.pop("type", None)
@@ -50,10 +51,12 @@ def targets(root: Path, config: Json | None = None) -> dict[str, ComputeAdapter]
         if kind == "slurm":
             params.pop("submit_host", None)
             params.pop("proxy_url", None)
-        if kind not in kinds:
+        if kind not in kinds or (name == "local" and kind != "local"):
             raise ValueError(f"unknown target type {kind}")
         slot = root / component(name)
-        if kind == "ssh":
+        if kind == "local":
+            result[name] = LocalProcessCompute(slot, provider_id=name, **params)
+        elif kind == "ssh":
             result[name] = SSHAdapter(root=slot, provider_id=name, **params)
         elif kind == "slurm":
             result[name] = SlurmAdapter(root=slot, provider_id=name, **params)
@@ -72,7 +75,7 @@ def storages(config: Json, root: Path = Path(".")) -> dict[str, StorageService]:
     for name, entry in entries.items():
         params = dict(entry)
         kind = params.pop("type", params.pop("driver", ""))
-        if name in result or name != name.lower():
+        if (name in result and kind not in ("posix", "local")) or name != name.lower():
             raise ValueError(f"invalid or duplicate storage {name}")
         if kind in ("posix", "local"):
             params["root"] = str((root / params["root"]).resolve())

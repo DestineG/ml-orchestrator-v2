@@ -168,7 +168,7 @@ def test_colab_fixed_shapes_banner_and_timeout(tmp_path, model):
     assert offer.account_balance == 1234.5 and adapter.sessions() == set()
     adapter.ensure("d1", assignment(offer), time.time() + 30, time.time() + 600)
     cmd, _, timeout = commands.calls[2]
-    assert timeout >= 240 and "--high-mem" not in cmd
+    assert timeout == 10 and "--high-mem" not in cmd
     assert ("--gpu" if model == "L4" else "--tpu") in cmd
     commands.linger = True
     assert not adapter.release("d1").clean

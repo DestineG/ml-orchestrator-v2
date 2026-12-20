@@ -42,6 +42,9 @@ class SSHAdapter(DetachedLease):
         runner: Runner = run,
         provider_id: str = "ssh",
         ssh_args: tuple[str, ...] = (),
+        reusable: bool = True,
+        billing_account_id: str | None = None,
+        account_balance: float | None = None,
         billing_unit: str = "NONE",
         rate_per_hour: float = 0.0,
         network_zones: tuple[str, ...] = ("internet",),
@@ -57,8 +60,8 @@ class SSHAdapter(DetachedLease):
         if (
             not host
             or host.startswith("-")
-            or not gpus
-            or any(not isinstance(g, int) or g < 0 for g in gpus)
+            or len(set(gpus)) != len(gpus)
+            or any(type(g) is not int or g < 0 for g in gpus)
         ):
             raise ValueError("invalid SSH target")
         self.host, self.gpus, self.root, self.runner = host, tuple(gpus), root, runner
@@ -75,7 +78,17 @@ class SSHAdapter(DetachedLease):
         )
         self.control_timeout_s = control_timeout_s
         self.ssh = self.remote.ssh(*ssh_args)
-        self.offer = Offer(provider_id, hardware, ram_gb, disk_gb, billing_unit, rate_per_hour)
+        self.offer = Offer(
+            provider_id,
+            hardware,
+            ram_gb,
+            disk_gb,
+            billing_unit,
+            rate_per_hour,
+            account_balance,
+            reusable=reusable,
+            billing_account_id=billing_account_id,
+        )
 
     def connection(self, did: str) -> tuple[list[str], str]:
         return self.ssh, self.host
@@ -92,6 +105,8 @@ class SSHAdapter(DetachedLease):
         reuse_device: str | None = None,
     ) -> EnsureResult:
         did = device_lease_id
+        if reuse_device and not self.offer.reusable:
+            raise CapacityUnavailable("reuse disabled")
         slot, new = claim(self.root, did, spec, create_by, stop_by)
         if new:
             with slot_lock(self.root):

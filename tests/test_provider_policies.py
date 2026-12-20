@@ -241,6 +241,7 @@ def test_named_remote_target_and_billing(tmp_path, kind):
 def test_wait_and_tick_choose_interval(tmp_path, monkeypatch, workflow, remote, interval, expected):
     name = "lab" if remote else "mock"
     backend = MockCloudCompute(tmp_path / "slots", {"H100": "running"})
+    backend.fast_poll = not remote
     backend.catalog = [replace(o, provider_id=name) for o in backend.catalog]
     delays = []
     with closing(LocalMaster(tmp_path, {name: backend})) as m:
@@ -304,10 +305,11 @@ def test_task_checkpoint_retention(tmp_path, keep):
 def test_local_supervisor_gets_capped_receipt_window(tmp_path):
     provider = CapturingCloud(tmp_path / "slots", {"H100": "running"})
     provider.catalog = [
-        replace(o, provider_id="local", billing_unit="NONE", rate_per_hour=0) for o in provider.catalog
+        replace(o, provider_id="desktop", ownership="attached", billing_unit="NONE", rate_per_hour=0)
+        for o in provider.catalog
     ]
-    with closing(LocalMaster(tmp_path, {"local": provider})) as m:
-        m.create_grant(Grant("g"))
+    with closing(LocalMaster(tmp_path, {"desktop": provider})) as m:
+        m.create_grant(Grant("g", ("desktop",)))
         task = m.submit("g", TaskSpec(("train",), duration_s=15, receipt_grace_s=200))
         stop_by = m.db.one(DEV, task["device_lease"])["stop_by"]
         m.reconcile(stop_by + 115)
@@ -383,7 +385,7 @@ def test_old_request_key_preserves_identity_with_default_controls(tmp_path):
     provider = CapturingCloud(tmp_path / "slots", {"H100": "running"})
     spec = TaskSpec(("train",))
     old = asdict(spec)
-    for name in ("checkpoint_keep", "heartbeat_interval_s", "input_stall_s", "input_roots"):
+    for name in ("checkpoint_keep", "heartbeat_interval_s", "input_stall_s", "input_roots", "prefer"):
         del old[name]
     raw = json.dumps(old, sort_keys=True)
     legacy = hashlib.sha256(json.dumps([raw, None, None]).encode()).hexdigest()

@@ -8,7 +8,8 @@ import secrets
 import sqlite3
 import subprocess
 import time
-from dataclasses import asdict, replace
+from contextlib import closing
+from dataclasses import asdict, fields, replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import monotonic
@@ -40,6 +41,7 @@ from .types import (
     ConcurrencyLimit,
     EnsureSpec,
     Grant,
+    GrantPolicy,
     HardwareNeeds,
     IdempotencyConflict,
     InspectResult,
@@ -70,13 +72,13 @@ def costs(
         WHEN actual_cost IS NOT NULL OR backend_ref IS NULL THEN 0
         ELSE rate_per_hour/3600 * max(0,min(coalesce(last_seen_at,released_at),stop_by)-created_at) END)
         FROM device_leases WHERE billing_unit=? AND (? IS NULL OR grant_id=?)
-        AND (? IS NULL OR provider_id=?)""",
+        AND (? IS NULL OR coalesce(nullif(json_extract(spec_requested_json,'$.billing_account_id'),''),provider_id)=?)""",
         (unit, grant_id, grant_id, provider, provider),
     ).fetchone()
     return actual, upper
 
 
-def admit(conn: sqlite3.Connection, grant: sqlite3.Row, offer: Offer, seconds: float) -> float:
+def admit(conn: sqlite3.Connection, grant: sqlite3.Row | Json, offer: Offer, seconds: float) -> float:
     unit = offer.billing_unit
     budget = json.loads(grant["budgets_json"]).get(unit)
     if budget is None and unit != "NONE":
@@ -88,11 +90,26 @@ def admit(conn: sqlite3.Connection, grant: sqlite3.Row, offer: Offer, seconds: f
     if limit is not None and actual + upper + new > limit:
         raise BudgetExceeded(unit)
     if unit != "NONE" and floor is not None:
-        _, reserved = costs(conn, None, unit, offer.provider_id)
+        _, reserved = costs(conn, None, unit, offer.billing_account_id or offer.provider_id)
         balance = offer.account_balance
         if balance is None or not math.isfinite(balance) or balance - reserved - new < floor:
             raise BalanceBelowFloor(unit)
     return new
+
+
+def policy(grant: Json | sqlite3.Row) -> GrantPolicy:
+    return GrantPolicy(**json.loads(grant["policy_json"]))
+
+
+def ranked(offer: Offer, needs: HardwareNeeds) -> Offer:
+    # Hardware tier dominates RAM, with a stable order for equal offers.
+    tiers = {"CPU": 0, "T4": 2, "L4": 3, "A100": 4, "G4": 5, "H100": 6}
+    tier = tiers.get(offer.hardware.upper(), 1)
+    rank = offer.speed_rank or tier * 10000 + min(offer.ram_gb, 9999)
+    warnings = offer.warnings
+    if offer.disk_gb < 2 * needs.disk_gb:
+        warnings = (*warnings, "DISK_HEADROOM_BELOW_2X")
+    return replace(offer, speed_rank=rank, warnings=warnings)
 
 
 def artifact_name(uri: str) -> str:
@@ -152,7 +169,7 @@ class LocalMaster:
             c.execute(
                 """INSERT INTO grants(grant_id,name,budgets_json,allowed_compute_json,
                 readonly_roots_json,managed_output_prefix,max_concurrent_devices,max_retries_per_run,
-                created_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                created_at,expires_at,policy_json) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     grant.grant_id,
                     grant.grant_id,
@@ -164,6 +181,9 @@ class LocalMaster:
                     grant.max_retries_per_run,
                     time.time(),
                     grant.expires_at,
+                    json.dumps(
+                        {f.name: getattr(grant, f.name) for f in fields(GrantPolicy)}, allow_nan=False
+                    ),
                 ),
             )
 
@@ -374,18 +394,44 @@ class LocalMaster:
         plans.extend(services[k].bind(tid, items, None, stop, caps) for k, items in groups.items())
         return {"stores": plans}
 
-    @scoped
+    def _task(self, grant: Json, spec: TaskSpec, reuse_device: str | None = None) -> TaskSpec:
+        limits = policy(grant)
+        limits.check_duration(spec.duration_s)
+        limits.check_window(spec.keep_warm_s)
+        if reuse_device is not None and not limits.allow_reuse:
+            raise OrchError("grant forbids reuse")
+        if (
+            not spec.command
+            or min(spec.duration_s, spec.create_timeout_s, spec.stall_timeout_s) <= 0
+            or not math.isfinite(spec.duration_s)
+            or (spec.heartbeat_timeout_s is not None and spec.heartbeat_timeout_s <= 0)
+            or (spec.graceful_stop_s is not None and spec.graceful_stop_s < 0)
+            or spec.receipt_grace_s <= 0
+            or spec.prefer not in (None, "speed", "cost")
+        ):
+            raise OrchError("invalid task")
+        for name in spec.required_outputs:
+            component(name)
+        if len(set(spec.required_outputs)) != len(spec.required_outputs):
+            raise OrchError("duplicate required output")
+        if spec.input_roots or any(
+            r and not r.startswith("ref:") for r in (*spec.inputs, spec.code, spec.resume_from)
+        ):
+            spec = TaskSpec.parse(self.prepare(asdict(spec), grant["grant_id"]))
+        return replace(spec, env=training_env(spec.env))
+
     @span("plan")
-    def plan(
+    def _offers(
         self,
-        grant_id: str,
-        needs: HardwareNeeds | None = None,
-        prefer: str = "speed",
-        *,
-        sources: tuple[StorageService, ...] = (),
+        grant: Json,
+        needs: HardwareNeeds,
+        prefer: str | None,
+        sources: tuple[StorageService, ...],
+        warm: bool,
     ) -> list[Offer]:
-        grant = self.db.one(GRANT, grant_id)
-        needs = needs or HardwareNeeds()
+        limits = policy(grant)
+        if prefer is None:
+            prefer = limits.default_prefer
         if prefer not in ("speed", "cost"):
             raise OrchError("prefer must be speed or cost")
         prefs = needs.preferences
@@ -394,26 +440,98 @@ class LocalMaster:
         providers = [
             name
             for name in allowed
-            if all(service.compatible(self.compute[name].capabilities) for service in (target, *sources))
+            if name in self.compute
+            and all(
+                service.compatible(self.compute[name].capabilities) for service in (target, *sources)
+            )
         ]
         if allowed and not providers:
             raise NoCompatibleAccess("no common input and output access")
         offers = [
-            replace(o, warnings=(*o.warnings, "DISK_HEADROOM_BELOW_2X"))
-            if o.disk_gb < 2 * needs.disk_gb
-            else o
+            ranked(o, needs)
             for provider in providers
             for o in self.compute[provider].offers(needs)
             if o.provider_id == provider
+            and limits.permits(provider, o.hardware)
+            and (not warm or o.reusable)
             and (not prefs or o.hardware in prefs)
             and o.ram_gb >= needs.ram_gb
             and o.disk_gb >= needs.disk_gb
         ]
-        if prefs:
-            offers.sort(key=lambda o: prefs.index(o.hardware))
+        offers.sort(key=lambda o: (prefs.index(o.hardware) if prefs else 0, -o.speed_rank))
         if prefer == "cost":
-            offers.sort(key=lambda o: o.rate_per_hour)
+            # Keep incomparable billing units in their original positions.
+            groups = {
+                unit: iter(
+                    sorted((o for o in offers if o.billing_unit == unit), key=lambda o: o.rate_per_hour)
+                )
+                for unit in {o.billing_unit for o in offers}
+            }
+            offers = [next(groups[o.billing_unit]) for o in offers]
         return offers
+
+    def _sources(self, files: tuple[Json, ...]) -> tuple[StorageService, ...]:
+        return tuple(self.storage.locate(item["uri"])[0] for item in files)
+
+    @scoped
+    def plan(
+        self,
+        grant_id: str,
+        needs: HardwareNeeds | TaskSpec | None = None,
+        prefer: str | None = None,
+        *,
+        spec: TaskSpec | None = None,
+        sources: tuple[StorageService, ...] = (),
+    ) -> list[Offer]:
+        grant = self.db.one(GRANT, grant_id)
+        if isinstance(needs, TaskSpec):
+            spec = needs
+        if spec is None:
+            return self._offers(
+                grant,
+                needs if isinstance(needs, HardwareNeeds) else HardwareNeeds(),
+                prefer,
+                sources,
+                False,
+            )
+        spec = self._task(grant, spec)
+        sources = (*sources, *self._sources(self.files(grant, spec)))
+        offers = self._offers(
+            grant,
+            spec.needs,
+            prefer if prefer is not None else spec.prefer,
+            sources,
+            spec.keep_warm_s > 0,
+        )
+        eligible = []
+        rejected = None
+        with closing(self.db.connect()) as c:
+            c.execute("BEGIN")
+            live = c.execute(GRANT, (grant_id,)).fetchone()
+            self._check_new(c, live, time.time() + spec.duration_s)
+            for offer in offers:
+                try:
+                    admit(c, live, offer, spec.duration_s)
+                except BudgetExceeded as exc:
+                    rejected = exc
+                else:
+                    eligible.append(offer)
+        if not eligible and rejected:
+            raise rejected
+        return eligible
+
+    @staticmethod
+    def _check_new(c: sqlite3.Connection, grant: sqlite3.Row, stop: float) -> None:
+        if grant["status"] != "active" or (
+            grant["expires_at"] is not None and stop > grant["expires_at"]
+        ):
+            raise OrchError("inactive grant or grant expires before stop_by")
+        count = c.execute(
+            "SELECT count(*) FROM device_leases WHERE grant_id=? AND NOT device_released",
+            (grant["grant_id"],),
+        ).fetchone()[0]
+        if count >= grant["max_concurrent_devices"]:
+            raise ConcurrencyLimit("concurrency")
 
     @scoped
     def submit(
@@ -424,31 +542,18 @@ class LocalMaster:
         reuse_device: str | None = None,
         parent: str | None = None,
     ) -> Json:
-        if (
-            not spec.command
-            or min(spec.duration_s, spec.create_timeout_s, spec.stall_timeout_s) <= 0
-            or not 0 <= spec.keep_warm_s <= 900
-            or (spec.heartbeat_timeout_s is not None and spec.heartbeat_timeout_s <= 0)
-            or (spec.graceful_stop_s is not None and spec.graceful_stop_s < 0)
-            or spec.receipt_grace_s <= 0
-        ):
-            raise OrchError("invalid task")
-        for name in spec.required_outputs:
-            component(name)
-        if len(set(spec.required_outputs)) != len(spec.required_outputs):
-            raise OrchError("duplicate required output")
-        if spec.input_roots:
-            trees = self.seal_trees(spec.input_roots, grant_id)
-            spec = replace(
-                spec,
-                inputs=(*spec.inputs, *(r for refs in trees.values() for r in refs)),
-                input_roots=(),
-            )
-        spec = replace(spec, env=training_env(spec.env))
+        grant = self.db.one(GRANT, grant_id)
+        spec = self._task(grant, spec, reuse_device)
         fields = asdict(spec)
         raw = json.dumps(fields, sort_keys=True, allow_nan=False)
         # Default controls must not invalidate request keys sealed by older masters.
-        for name in ("input_stall_s", "heartbeat_interval_s", "checkpoint_keep", "input_roots"):
+        for name in (
+            "input_stall_s",
+            "heartbeat_interval_s",
+            "checkpoint_keep",
+            "input_roots",
+            "prefer",
+        ):
             if fields[name] == getattr(TaskSpec, name):
                 del fields[name]
         identity = json.dumps(fields, sort_keys=True)
@@ -463,10 +568,10 @@ class LocalMaster:
         lookup = "SELECT run_id,request_hash FROM task_leases WHERE grant_id=? AND request_key=? AND attempt_no=1"
         if request_key is not None and (matches := self.db.rows(lookup, grant_id, request_key)):
             return replay(matches[0])
-        grant = self.db.one(GRANT, grant_id)
         files = self.files(grant, spec)
-        sources = tuple(self.storage.locate(item["uri"])[0] for item in files)
-        offers = self.plan(grant_id, spec.needs, sources=sources)
+        offers = self._offers(
+            grant, spec.needs, spec.prefer, self._sources(files), bool(reuse_device or spec.keep_warm_s)
+        )
         run = "r" + secrets.token_hex(10)
         attempt = 1
         rejected: BudgetExceeded | None = None
@@ -513,6 +618,12 @@ class LocalMaster:
                         or offer.hardware != json.loads(old["spec_actual_json"])["hardware"]
                     ):
                         continue
+                    original = Offer(**json.loads(old["spec_actual_json"]))
+                    if (
+                        offer.billing_account_id != original.billing_account_id
+                        or offer.billing_unit != original.billing_unit
+                    ):
+                        raise StaleLease()
                     admit(c, g, offer, 0)
                     gen, stop = old["generation"] + 1, old["stop_by"]
                     deadline = min(deadline, stop)
@@ -524,14 +635,7 @@ class LocalMaster:
                 else:
                     if attempt > g["max_retries_per_run"] + 1:
                         break
-                    count = c.execute(
-                        "SELECT count(*) FROM device_leases WHERE grant_id=? AND NOT device_released",
-                        (grant_id,),
-                    ).fetchone()[0]
-                    if count >= g["max_concurrent_devices"]:
-                        raise ConcurrencyLimit("concurrency")
-                    if g["expires_at"] is not None and stop > g["expires_at"]:
-                        raise OrchError("grant expires before stop_by")
+                    self._check_new(c, g, stop)
                     try:
                         worst = admit(c, g, offer, spec.duration_s)
                     except BudgetExceeded as exc:
@@ -705,6 +809,8 @@ class LocalMaster:
         lease = self.db.one(DEV, t["device_lease_id"])
         if not lease["spec_actual_json"]:
             raise StaleLease()
+        if not policy(self.db.one(GRANT, t["grant_id"])).allow_extension:
+            raise OrchError("grant forbids extension")
         current = Offer(**json.loads(lease["spec_actual_json"]))
         provider = self.compute[current.provider_id]
         if not getattr(provider, "supports_extension", True):
@@ -717,6 +823,7 @@ class LocalMaster:
                 if o.hardware == current.hardware
                 and o.billing_unit == current.billing_unit
                 and o.provider_id == current.provider_id
+                and o.billing_account_id == current.billing_account_id
             ),
             None,
         )
@@ -738,6 +845,7 @@ class LocalMaster:
                 or (g["expires_at"] and d["stop_by"] + seconds > g["expires_at"])
             ):
                 raise StaleLease()
+            policy(g).check_duration(d["stop_by"] + seconds - d["created_at"])
             extra = admit(c, g, replace(current, account_balance=fresh.account_balance), seconds)
             c.execute(
                 "UPDATE device_leases SET stop_by=stop_by+?,worst_case_cost=worst_case_cost+? "
@@ -751,8 +859,8 @@ class LocalMaster:
         self._control(d["device_lease_id"], d["generation"])
 
     def set_handoff(self, did: str, window_s: float | None) -> float | None:
-        if window_s is not None and not 0 < window_s <= 900:
-            raise OrchError("handoff window must be in (0, 900] seconds")
+        if window_s is not None and window_s <= 0:
+            raise OrchError("handoff window must be positive")
         with self.db.transaction() as c:
             d = c.execute(DEV, (did,)).fetchone()
             now = time.time()
@@ -764,6 +872,8 @@ class LocalMaster:
                 or d["stop_by"] <= now
             ):
                 raise StaleLease()
+            limits = policy(c.execute(GRANT, (d["grant_id"],)).fetchone())
+            limits.check_window(window_s or 0)
             gen = d["generation"]
             t = c.execute(
                 "SELECT * FROM task_leases WHERE device_lease_id=? AND generation=?", (did, gen)
@@ -771,7 +881,11 @@ class LocalMaster:
             idle = t["phase"] == "ended"
             if idle and (d["keep_warm_until"] or 0) <= now:
                 raise StaleLease()
-            until = min(d["stop_by"], t["ended_at"] + 900, now + window_s) if idle and window_s else None
+            until = (
+                min(d["stop_by"], t["ended_at"] + limits.max_handoff_s, now + window_s)
+                if idle and window_s
+                else None
+            )
             c.execute("UPDATE device_leases SET keep_warm_until=? WHERE device_lease_id=?", (until, did))
             # A dynamic decision overrides the submission-time window, including cancellation.
             spec = json.loads(t["spec_json"])
@@ -1147,13 +1261,15 @@ class LocalMaster:
                         if now >= min(d["stop_by"], d["keep_warm_until"] or 0):
                             self.release(did, "DEADLINE", gen)
                         continue
-                    # Only the attached local supervisor may drain a receipt after
+                    # An unbilled attached supervisor may drain a receipt after
                     # its independent child-kill deadline. Paid leases stop immediately.
                     grace = (
                         min(
                             MAX_RECEIPT_GRACE_S, json.loads(task["spec_json"]).get("receipt_grace_s", 15)
                         )
-                        if d["provider_id"] == "local" and d["phase"] == "active"
+                        if d["ownership"] == "attached"
+                        and d["billing_unit"] == "NONE"
+                        and d["phase"] == "active"
                         else 0
                     )
                     if now >= d["stop_by"] + grace or (
@@ -1270,7 +1386,7 @@ class LocalMaster:
                 raise OrchError("invalid poll interval")
             return interval
         leases = self.leases()
-        if all(d["provider_id"] in ("local", "mock") for d in leases):
+        if all(getattr(self.compute.get(d["provider_id"]), "fast_poll", False) for d in leases):
             return 0.1
         now = time.time()
         deadlines = [d["stop_by"] - now for d in leases if d["stop_by"] > now]

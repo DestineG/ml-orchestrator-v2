@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .diagnostics import LEVELS
-from .master import GRANT, TASK, LocalMaster
+from .master import GRANT, TASK, LocalMaster, policy
 from .types import Budget, Grant, HardwareNeeds, Json, OrchError, TaskSpec, envelope
 from .workflow import WorkflowEngine
 
@@ -42,26 +42,32 @@ def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
                     key, args.node_id, read(args.spec), retry=args.retry, resume=args.resume
                 )
     match cmd:
-        case "create":
-            config = read(args.spec)
-            budgets = config.get("budgets", {})
-            if not isinstance(budgets, dict):
-                raise OrchError("budgets must be an object")
-            config["budgets"] = {u: Budget(**b) for u, b in budgets.items()}
-            m.create_grant(Grant(key, **config))
-            return m.db.one(GRANT, key)
-        case "show":
-            return m.db.one(GRANT, key)
+        case "create" | "show":
+            if cmd == "create":
+                config = read(args.spec)
+                budgets = config.get("budgets", {})
+                if not isinstance(budgets, dict):
+                    raise OrchError("budgets must be an object")
+                config["budgets"] = {u: Budget(**b) for u, b in budgets.items()}
+                m.create_grant(Grant(key, **config))
+            row = m.db.one(GRANT, key)
+            return row | asdict(policy(row))
         case "revoke":
             return m.revoke(key)
         case "plan":
-            return [asdict(o) for o in m.plan(key, HardwareNeeds(**read(args.spec)), args.prefer)]
+            raw = read(args.spec)
+            request = (
+                HardwareNeeds(**raw)
+                if raw.keys() <= {"preferences", "ram_gb", "disk_gb"}
+                else TaskSpec.parse(raw)
+            )
+            return [asdict(o) for o in m.plan(key, request, args.prefer)]
         case "handoff":
             return {"device_lease": key, "keep_warm_until": m.set_handoff(key, args.window)}
         case "submit" | "resume":
             grant_id = m.db.one(TASK, key)["grant_id"] if cmd == "resume" else key
             raw = read(args.spec)
-            for field in ("resume_from", "code"):
+            for field in ("resume_from", "code", "prefer"):
                 if (value := getattr(args, field, None)) is not None:
                     raw[field] = value
             data = m.prepare(raw, grant_id)
@@ -171,8 +177,8 @@ def main() -> int:
                 p.add_argument("--keep-device", action="store_true")
             if name == "logs":
                 p.add_argument("--tail-bytes", type=int, default=65536)
-            if name == "plan":
-                p.add_argument("--prefer", choices=["speed", "cost"], default="speed")
+            if name in ("plan", "submit", "resume"):
+                p.add_argument("--prefer", choices=["speed", "cost"])
             if name == "extend":
                 p.add_argument("seconds", type=float)
             if name == "fetch":

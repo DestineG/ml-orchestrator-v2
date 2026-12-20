@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS grants (
     status                 TEXT NOT NULL DEFAULT 'active'
                            CHECK (status IN ('active', 'exhausted', 'revoked')),
     budgets_json           TEXT NOT NULL,
+    policy_json            TEXT NOT NULL DEFAULT '{}',
     allowed_compute_json   TEXT NOT NULL,
     readonly_roots_json    TEXT NOT NULL,
     managed_output_prefix  TEXT NOT NULL,
@@ -195,6 +196,8 @@ class Database:
                 with suppress(OSError):
                     path.chmod(0o600)
             conn.executescript("BEGIN IMMEDIATE;" + SCHEMA)
+            if "policy_json" not in {r[1] for r in conn.execute("PRAGMA table_info(grants)")}:
+                conn.execute("ALTER TABLE grants ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{}'")
             if "oom_kill_baseline" not in {r[1] for r in conn.execute("PRAGMA table_info(task_leases)")}:
                 conn.execute("ALTER TABLE task_leases ADD COLUMN oom_kill_baseline INTEGER")
             columns = {r[1] for r in conn.execute("PRAGMA table_info(task_leases)")}
