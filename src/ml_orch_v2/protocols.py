@@ -2,7 +2,9 @@ import builtins
 import hashlib
 import posixpath
 import re
-from collections.abc import Iterable
+import time
+from collections.abc import Callable, Iterable
+from functools import wraps
 from pathlib import Path
 from typing import BinaryIO, Protocol
 from urllib.parse import quote, unquote, urlsplit
@@ -25,6 +27,24 @@ from .types import (
 )
 
 SMALL = 1 << 20
+
+
+def retry_api[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
+    """Retry rate limits and temporary service errors only."""
+
+    @wraps(fn)
+    def call(*args: P.args, **kwargs: P.kwargs) -> R:
+        for attempt in range(3):
+            try:
+                return fn(*args, **kwargs)
+            except OSError as exc:
+                status = exc.errno or 0
+                if attempt == 2 or not (status == 429 or 500 <= status < 600):
+                    raise
+                time.sleep(0.2 * 2**attempt)
+        raise AssertionError("unreachable")
+
+    return call
 
 
 def small(data: bytes) -> bytes:

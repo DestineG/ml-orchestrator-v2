@@ -503,11 +503,20 @@ def test_real_http_output_and_terminal_retries(tmp_path, failures):
 for name in ['first','second']:
     (pathlib.Path(os.environ['ML_OUTPUT_DIR'])/name).write_text(name)
 """
-                t = m.submit("g", TaskSpec.parse(job(script, required_outputs=["first", "second"])))
+                t = m.submit(
+                    "g",
+                    TaskSpec.parse(
+                        job(
+                            script,
+                            required_outputs=["first", "second"],
+                            retry_backoff_s=[0.01, 0.02, 0.04, 0.08, 0.16],
+                        )
+                    ),
+                )
                 done = m.wait(t["run"])
                 assert done["reason"] == ("MISSING_OUTPUT" if failures > 5 else None)
                 assert "second" in done["outputs"]
-                assert tries["terminal.json"] == 3 and tries["out-first"] == min(failures + 1, 5)
+                assert tries["terminal.json"] == 3 and tries["out-first"] == min(failures + 1, 6)
         finally:
             service.shutdown()
             worker.join()

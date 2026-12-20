@@ -511,11 +511,11 @@ def test_download_resets_bad_range_and_uses_fifth_attempt(tmp_path, partial, mon
         item = {"uri": base + "/data", "size_bytes": 3, "sha256": hashlib.sha256(b"abc").hexdigest()}
         download({"driver": "http"}, item, path, 2)
     assert calls == ["bytes=2-" if partial == 2 else None, None, None, None, None]
-    assert pauses == [0.25, 0.5, 1, 2]
+    assert pauses == [1, 2, 4, 8]
     assert path.read_bytes() == b"abc"
 
 
-def test_nonzero_exit_receipt_skips_blocked_checkpoint(tmp_path):
+def test_zero_grace_nonzero_exit_skips_blocked_checkpoint(tmp_path):
     started = threading.Event()
     release = threading.Event()
     with server(tmp_path / "objects") as srv:
@@ -539,7 +539,7 @@ def test_nonzero_exit_receipt_skips_blocked_checkpoint(tmp_path):
 time.sleep(.5)
 raise SystemExit(7)
 """
-            t = m.submit("g", TaskSpec.parse(job(script, duration_s=60)))
+            t = m.submit("g", TaskSpec.parse(job(script, duration_s=60, final_ckpt_grace_s=0)))
             try:
                 assert started.wait(3)
                 terminal = tmp_path / "objects/runs" / t["task_lease"] / "terminal.json"

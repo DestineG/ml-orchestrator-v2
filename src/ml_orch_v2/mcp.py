@@ -24,8 +24,8 @@ TOOLS = {
     "grant_show": "grant_id",
     "grant_revoke": "grant_id",
     "plan": "grant_id spec? prefer?",
-    "run_submit": "grant_id spec key? request_key? reuse_device? reuse_policy? prefer? wait?",
-    "run_resume": "run spec? key? request_key? reuse_device? reuse_policy? resume_from? code? prefer? wait?",
+    "run_submit": "grant_id spec key? request_key? reuse_device? reuse_policy? prefer? wait? interval?",
+    "run_resume": "run spec? key? request_key? reuse_device? reuse_policy? resume_from? code? prefer? wait? interval?",
     "run_status": "run",
     "run_logs": "run tail_bytes?",
     "run_stop": "run keep_device?",
@@ -34,14 +34,14 @@ TOOLS = {
     "lease_list": "",
     "lease_release": "device",
     "lease_handoff": "device window?",
-    "events": "after?",
+    "events": "after? run? limit?",
     "diagnose": "run min_level? op? limit?",
     "reconcile": "",
     "wf_create": "workflow_id grant_id spec reuse_policy?",
     "wf_plan": "grant_id spec",
     "wf_show": "workflow_id",
     "wf_patch": "workflow_id node_id spec? retry? resume? skip? reuse_policy?",
-    "wf_tick": "workflow_id wait?",
+    "wf_tick": "workflow_id wait? interval?",
     "wf_watch": "workflow_id interval?",
 }
 DEFAULTS: Json = {
@@ -108,7 +108,13 @@ def call(master: LocalMaster, name: str, arguments: Json) -> Json:
         if type(v) not in valid[kind]:
             raise ValueError(f"invalid {k}")
     with master.diag.scope(arguments.get("diag_level")):
-        return invoke(master, name, DEFAULTS | arguments)
+        values = DEFAULTS | arguments
+        if name == "events":
+            values.setdefault("run", None)
+            values["limit"] = arguments.get("limit", 100)
+        if name != "wf_watch":
+            values["interval"] = arguments.get("interval")
+        return invoke(master, name, values)
 
 
 def invoke(master: LocalMaster, name: str, values: Json) -> Json:

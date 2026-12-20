@@ -1,19 +1,21 @@
 """Independent HTTP object service. Bind loopback by default. Terminate TLS upstream."""
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import shutil
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import BinaryIO, cast
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from .adapters.storage_local import LocalFSStorage
-from .agent.node_agent import atomic_copy
+from .agent.node_agent import CHUNK, atomic_copy
 from .http_scope import authorized
-from .protocols import component
+from .protocols import SMALL, component
 from .types import ReadOnlyViolationError
 
 
@@ -22,7 +24,93 @@ def server(root: Path, host: str = "127.0.0.1", port: int = 0, token: str = "") 
     root.mkdir(parents=True, exist_ok=True)
     storage = LocalFSStorage(root=str(root))
 
+    partials = root / ".orch-uploads"
+    locks = [threading.Lock() for _ in range(64)]
+
     class Handler(BaseHTTPRequestHandler):
+        def listing(self, path: Path, cursor: int) -> None:
+            if cursor < 0 or not path.is_dir():
+                raise ValueError()
+            files = sorted(
+                p
+                for p in path.rglob("*")
+                if partials not in p.parents and p.is_file() and p.resolve() == p
+            )
+            rows: list[bytes] = []
+            length = 2
+            for p in files[cursor:]:
+                meta = storage.stat(str(p))
+                row = json.dumps(
+                    {
+                        "path": p.relative_to(path).as_posix(),
+                        "size": meta.size_bytes,
+                        "sha256": meta.sha256,
+                    }
+                ).encode()
+                if length + len(row) + 1 >= SMALL:
+                    if not rows:
+                        raise ValueError()
+                    break
+                rows.append(row)
+                length += len(row) + 1
+            body = b"[" + b",".join(rows) + b"]"
+            self.send_response(200)
+            if cursor + len(rows) < len(files):
+                self.send_header("X-Next-Cursor", str(cursor + len(rows)))
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def chunk(self, path: Path, length: int) -> None:
+            sha = self.headers.get("X-Checksum-Sha256", "")
+            span = re.fullmatch(r"bytes (?:(\d+)-(\d+)|\*)/(\d+)", self.headers["Content-Range"])
+            if not span or not re.fullmatch("[0-9a-f]{64}", sha) or length > CHUNK:
+                raise ValueError()
+            total = int(span[3])
+            if (span[1] is None and length) or (
+                span[1] is not None
+                and (not length or int(span[2]) >= total or int(span[2]) + 1 != int(span[1]) + length)
+            ):
+                raise ValueError()
+            key = hashlib.sha256(f"{path}/{sha}/{total}".encode()).hexdigest()
+            partials.mkdir(mode=0o700, exist_ok=True)
+            temp = partials / key
+            data = self.rfile.read(length)
+            if len(data) != length or temp.resolve() != temp:
+                raise ValueError()
+            with locks[hash(path) % len(locks)]:
+                offset = temp.stat().st_size if temp.exists() else 0
+                if (
+                    not length
+                    and not offset
+                    and path.is_file()
+                    and path.stat().st_size == total
+                    and storage.stat(str(path)).sha256 == sha
+                ):
+                    offset = total
+                elif length:
+                    if int(span[1]) != offset:
+                        self.send_error(409)
+                        return
+                    with temp.open("ab") as dest:
+                        dest.write(data)
+                        dest.flush()
+                        os.fsync(dest.fileno())
+                    offset += length
+                if offset == total:
+                    if temp.exists():
+                        if storage.stat(str(temp)).sha256 != sha:
+                            temp.unlink()
+                            raise ValueError()
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(temp, path)
+                    self.send_response(201)
+                    self.send_header("X-Checksum-Sha256", sha)
+                else:
+                    self.send_response(308)
+                    self.send_header("Upload-Offset", str(offset))
+                self.end_headers()
+
         def log_message(self, format: str, *args: object) -> None:
             pass
 
@@ -31,42 +119,39 @@ def server(root: Path, host: str = "127.0.0.1", port: int = 0, token: str = "") 
                 url = urlsplit(self.path)
                 parts = [component(p) for p in unquote(url.path).split("/") if p]
                 relative = "/" + "/".join(parts)
+                params = parse_qs(url.query)
+                listing = params.get("list") == ["1"]
+                if parts and parts[0].casefold() == partials.name:
+                    raise ReadOnlyViolationError()
                 if not authorized(
                     token,
                     self.headers.get("Authorization", ""),
                     relative,
                     self.command,
-                    url.query == "list=1",
+                    listing,
                 ):
                     self.send_error(403)
                     return
                 path = root.joinpath(*parts)
                 if path.resolve() != path:
                     raise ReadOnlyViolationError()
-                if self.command == "PUT":
+                if self.command == "OPTIONS":
+                    self.send_response(204)
+                    self.send_header("X-Orch-Upload", "range-v1")
+                elif self.command == "PUT":
                     n = int(self.headers["Content-Length"])
                     if n < 0:
                         raise ValueError()
+                    if "Content-Range" in self.headers:
+                        self.chunk(path, n)
+                        return
                     atomic_copy(path, cast(BinaryIO, self.rfile), n)
                     self.send_response(201)
                 elif self.command == "DELETE":
                     storage.delete(str(path))
                     self.send_response(204)
-                elif url.query == "list=1":
-                    data = json.dumps(
-                        [
-                            {
-                                "path": Path(m.uri).relative_to(path).as_posix(),
-                                "size": m.size_bytes,
-                                "sha256": m.sha256,
-                            }
-                            for m in storage.list_tree(str(path))
-                        ]
-                    ).encode()
-                    self.send_response(200)
-                    self.send_header("Content-Length", str(len(data)))
-                    self.end_headers()
-                    self.wfile.write(data)
+                elif listing:
+                    self.listing(path, int(params.get("cursor", ["0"])[0]))
                     return
                 else:
                     meta = storage.stat(str(path))
@@ -99,7 +184,7 @@ def server(root: Path, host: str = "127.0.0.1", port: int = 0, token: str = "") 
             except ConnectionError:
                 return
 
-        do_GET = do_HEAD = do_PUT = do_DELETE = handle_object
+        do_GET = do_HEAD = do_PUT = do_DELETE = do_OPTIONS = handle_object
 
     return ThreadingHTTPServer((host, port), Handler)
 

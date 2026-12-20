@@ -3,15 +3,16 @@
 import base64
 import http.client
 import json
+import math
 import os
 from collections.abc import Iterable
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from ..agent.node_agent import request
 from ..http_scope import sign_scope
-from ..protocols import SMALL, Service, join_uri, small, stream_to
-from ..types import ComputeCapabilities, Json, ObjectMeta
+from ..protocols import SMALL, Service, join_uri, retry_api, small, stream_to
+from ..types import ComputeCapabilities, Json, NoCompatibleAccess, ObjectMeta
 
 
 class HTTPStorageAdapter(Service):
@@ -27,18 +28,51 @@ class HTTPStorageAdapter(Service):
         bearer_token: str = "",
         presigned_urls: dict[str, str] | None = None,
         readonly_roots: Iterable[str] = (),
-        timeout: float = 15,
+        timeout: float | None = None,
+        api_timeout_s: float | None = None,
+        transfer_timeout_s: float | None = None,
+        auth_mode: str | None = None,
     ):
         super().__init__(storage_id, base_url, reachable_from, readonly_roots)
         if urlsplit(self.root).scheme not in ("http", "https"):
             raise ValueError("expected HTTP storage endpoint")
         self.token_env, self.bearer_token = token_env, bearer_token
         self.urls = presigned_urls or {}
-        self.timeout = timeout
+        self.timeout = 15.0 if timeout is None else timeout
+        self.api_timeout_s = self.timeout if api_timeout_s is None else api_timeout_s
+        self.transfer_timeout_s = (
+            (120.0 if timeout is None else timeout) if transfer_timeout_s is None else transfer_timeout_s
+        )
+        if not all(math.isfinite(t) and t > 0 for t in (self.api_timeout_s, self.transfer_timeout_s)):
+            raise ValueError("invalid HTTP timeout")
+        has_key = bool(token_env or bearer_token)
+        self.auth_mode = (
+            auth_mode
+            if auth_mode is not None
+            else ("presigned" if self.urls else "scoped" if has_key else "anonymous")
+        )
+        if (
+            self.auth_mode not in ("anonymous", "scoped", "bearer", "presigned")
+            or has_key != (self.auth_mode in ("scoped", "bearer"))
+            or bool(self.urls) != (self.auth_mode == "presigned")
+            or (token_env and bearer_token)
+        ):
+            raise ValueError("inconsistent HTTP authentication settings")
+
+    def require_read(self, uri: str) -> None:
+        self.endpoint("GET", uri)
+
+    def require_write(self) -> None:
+        if self.auth_mode == "presigned":
+            raise NoCompatibleAccess("static presigned URLs are read-only")
+        _ = self.token
 
     @property
     def token(self) -> str:
-        return os.environ[self.token_env] if self.token_env else self.bearer_token
+        token = os.environ[self.token_env] if self.token_env else self.bearer_token
+        if not token and self.auth_mode in ("scoped", "bearer"):
+            raise NoCompatibleAccess("missing HTTP credential")
+        return token
 
     def bind(
         self,
@@ -48,42 +82,53 @@ class HTTPStorageAdapter(Service):
         expires_at: float,
         compute_caps: ComputeCapabilities,
     ) -> Json:
+        if write_namespace:
+            self.require_write()
         plan = super().bind(task_lease_id, read_items, write_namespace, expires_at, compute_caps)
         reads = {i["uri"] for i in read_items}
-        urls = {
-            k: v
-            for k, v in self.urls.items()
-            if k.removeprefix("GET ") in reads
-            or (write_namespace and k.removeprefix("PUT ").startswith(write_namespace + "/"))
-        }
-        key = self.token
-        scoped = sign_scope(key, reads, plan["namespace"], expires_at) if key else ""
+        urls: dict[str, str] = {}
+        if self.auth_mode == "presigned":
+            for uri in reads:
+                urls["GET " + uri] = self.endpoint("GET", uri)[0]
+        scoped = self.auth_mode == "scoped"
+        token = sign_scope(self.token, reads, plan["namespace"], expires_at) if scoped else self.token
         return plan | {
-            "access_token": scoped,
+            "access_token": token,
+            "auth_mode": self.auth_mode,
             "urls": urls,
+            "api_timeout_s": self.api_timeout_s,
+            "transfer_timeout_s": self.transfer_timeout_s,
             "token_expires_at": expires_at if scoped else None,
         }
 
     def endpoint(self, method: str, uri: str) -> tuple[str, str]:
         path = self.check(uri, method in ("DELETE", "PUT"))
-        url = self.urls.get(method + " " + path, self.urls.get(path, path))
-        return url, self.token if url == path else ""
+        if self.auth_mode == "presigned":
+            url = self.urls.get(method + " " + path, self.urls.get(path, ""))
+            if method not in ("GET", "HEAD") or urlsplit(url).scheme not in ("http", "https"):
+                raise NoCompatibleAccess("missing presigned read URL")
+            return url, ""
+        return path, self.token
 
+    @retry_api
     def download_to(self, uri: str, dest: Path) -> str:
         url, token = self.endpoint("GET", uri)
         try:
-            with request("GET", url, token, self.timeout) as response:
+            with request("GET", url, token, self.transfer_timeout_s) as response:
                 return stream_to(response, dest)
         except http.client.HTTPException as exc:
             raise OSError("HTTP download failed") from exc
 
+    @retry_api
     def call(
         self, method: str, uri: str, data: bytes | None = None, query: str = ""
     ) -> tuple[Json, bytes]:
         url, token = self.endpoint(method, uri)
+        if query and self.auth_mode == "presigned":
+            raise NoCompatibleAccess("presigned directory listings are unsupported")
         url += query
         try:
-            with request(method, url, token, self.timeout, data) as response:
+            with request(method, url, token, self.api_timeout_s, data) as response:
                 return {k.lower(): v for k, v in response.getheaders()}, small(response.read(SMALL))
         except http.client.HTTPException as exc:
             raise OSError("HTTP storage unavailable") from exc
@@ -107,7 +152,22 @@ class HTTPStorageAdapter(Service):
         self.call("DELETE", uri)
 
     def list_tree(self, root_uri: str) -> list[ObjectMeta]:
-        rows = json.loads(self.call("GET", root_uri, query="?list=1")[1])
+        rows = []
+        seen = set()
+        cursor = ""
+        while True:
+            query = "?list=1" + ("&" + urlencode({"cursor": cursor}) if cursor else "")
+            headers, body = self.call("GET", root_uri, query=query)
+            page = json.loads(body)
+            if not isinstance(page, list):
+                raise TypeError("invalid HTTP listing")
+            rows.extend(page)
+            cursor = headers.get("x-next-cursor", "")
+            if not cursor:
+                break
+            if cursor in seen or not page:
+                raise ValueError("invalid listing cursor")
+            seen.add(cursor)
         return [
             ObjectMeta(
                 join_uri(root_uri, *row["path"].split("/")),

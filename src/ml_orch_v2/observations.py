@@ -3,7 +3,10 @@
 import hashlib
 import json
 import math
+import threading
 import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .adapters.registry import StorageRegistry
 from .agent.node_agent import redact
@@ -12,15 +15,54 @@ from .diagnostics import GROUPS, Diagnostics
 from .protocols import GuardedStorage, component, join_uri
 from .types import Json
 
-ACTIVE = """SELECT t.*, g.managed_output_prefix,g.readonly_roots_json FROM task_leases t
+TASK = """SELECT t.*,d.stop_by,g.managed_output_prefix,g.readonly_roots_json FROM task_leases t
 JOIN device_leases d USING(device_lease_id,generation)
-JOIN grants g ON g.grant_id=t.grant_id WHERE t.device_lease_id=? AND t.generation=?
-AND NOT d.release_requested AND NOT t.token_revoked AND t.phase!='ended'"""
+JOIN grants g ON g.grant_id=t.grant_id WHERE d.grant_id=t.grant_id """
+FENCE = " AND t.device_lease_id=? AND t.generation=?"
+ACTIVE = TASK + FENCE + " AND NOT d.release_requested AND NOT t.token_revoked AND t.phase!='ended'"
+DEADLINE = (
+    TASK
+    + """ AND d.release_reason='DEADLINE' AND d.device_released
+AND t.phase='ended' AND t.task_result='lost' AND t.reason_code='DEADLINE'
+AND NOT t.stop_requested AND t.token_revoked AND g.status!='revoked'"""
+)
 
 
-def sync(db: Database, stores: StorageRegistry, d: Json, diag: Diagnostics | None = None) -> bool:
+def recover_deadlines(db: Database, stores: StorageRegistry, diag: Diagnostics) -> None:
+    # Claim once across concurrent controllers and restarts, after provider release.
+    pending = DEADLINE + " AND json_extract(t.status_json,'$.deadline_probe') IS NULL"
+    end = time.monotonic() + 3
+    for task in db.rows(pending):
+        if time.monotonic() >= end:
+            break
+        key = task["device_lease_id"], task["generation"]
+        with db.transaction() as c:
+            live = c.execute(pending + FENCE, key).fetchone()
+            if not live or live["task_lease_id"] != task["task_lease_id"]:
+                continue
+            c.execute(
+                """UPDATE task_leases SET status_json=json_set(coalesce(status_json,'{}'),'$.deadline_probe',1)
+                       WHERE task_lease_id=?""",
+                (task["task_lease_id"],),
+            )
+        db.event("deadline_probe", task)
+        try:
+            sync(db, stores, task, diag, recover_by=end)
+        except Exception as exc:  # noqa: BLE001 - never undo a confirmed release
+            db.event("deadline_probe_error", task, error=type(exc).__name__)
+
+
+def sync(
+    db: Database,
+    stores: StorageRegistry,
+    d: Json,
+    diag: Diagnostics | None = None,
+    *,
+    recover_by: float | None = None,
+) -> bool:
     key = d["device_lease_id"], d["generation"]
-    rows = db.rows(ACTIVE, *key)
+    query = ACTIVE if recover_by is None else DEADLINE + FENCE
+    rows = db.rows(query, *key)
     if not rows:
         return False
     t = rows[0]
@@ -43,7 +85,64 @@ def sync(db: Database, stores: StorageRegistry, d: Json, diag: Diagnostics | Non
             return {}, b""
         return doc, data
 
-    doc, body = read("terminal")
+    if recover_by is None:
+        doc, body = read("terminal")
+    else:
+        if tid != d["task_lease_id"]:
+            return False
+        # Only the caller can commit. A slow storage read can never mutate the
+        # ledger after the bounded collection window.
+        verified: list[tuple[Json, bytes]] = []
+
+        def verify() -> None:
+            try:
+                receipt, raw = read("terminal")
+                if (
+                    not receipt
+                    or type(receipt.get("exit_code")) is not int
+                    or not (t["created_at"] <= float(receipt["ts"]) <= t["stop_by"])
+                    or receipt.get("phase", "ended") != "ended"
+                ):
+                    return
+                sha = hashlib.sha256(raw).hexdigest()
+                if (
+                    t["receipt_ref"]
+                    and t["receipt_ref"]
+                    != "ref:" + hashlib.sha256(f"{fence}/receipt/1/{sha}".encode()).hexdigest()
+                ):
+                    return
+                objects = [("terminal.json", {"size_bytes": len(raw), "sha256": sha})]
+                for output in receipt.get("outputs", []):
+                    objects.append(("out-" + component(output["name"]), output))
+                if last := receipt.get("latest_ckpt"):
+                    objects.append((f"ckpt-{int(last['seq'])}", last))
+                for filename, item in objects:
+                    if time.monotonic() >= recover_by:
+                        return
+                    uri = guard.writable(join_uri(ns, filename))
+                    meta = service.stat(uri)
+                    if meta.size_bytes != item["size_bytes"] or (
+                        item.get("file_id") and meta.file_id != item["file_id"]
+                    ):
+                        return
+                    if service.driver == "posix" and Path(uri).stat().st_mtime > t["stop_by"]:
+                        return
+                    digest = meta.sha256
+                    if not digest:
+                        with TemporaryDirectory() as temp:
+                            digest = service.download_to(uri, Path(temp) / "object")
+                    if digest != item["sha256"]:
+                        return
+                verified.append((receipt, raw))
+            except Exception:  # noqa: BLE001 - missing or invalid evidence cannot change the outcome
+                return
+
+        worker = threading.Thread(target=verify, daemon=True)
+        worker.start()
+        worker.join(max(0, recover_by - time.monotonic()))
+        if not verified or time.monotonic() >= recover_by:
+            return False
+        doc, body = verified[0]
     terminal = bool(doc)
     if not terminal:
         doc, _ = read("status")
@@ -59,10 +158,10 @@ def sync(db: Database, stores: StorageRegistry, d: Json, diag: Diagnostics | Non
     obsolete = []
     sample: Json = {}
     with db.transaction() as c:
-        live = c.execute(ACTIVE, key).fetchone()
+        live = c.execute(query, key).fetchone()
         if not live or live["task_lease_id"] != tid:
             return False
-        if live["receipt_ref"]:
+        if live["receipt_ref"] and recover_by is None:
             return True
 
         def record(kind: str, seq: int, filename: str, item: Json) -> str:
@@ -72,6 +171,13 @@ def sync(db: Database, stores: StorageRegistry, d: Json, diag: Diagnostics | Non
                 raise ValueError("invalid digest")
             ref = "ref:" + hashlib.sha256(f"{fence}/{kind}/{seq}/{sha}".encode()).hexdigest()
             meta = {k: item[k] for k in ("name", "file_id") if k in item}
+            if live["receipt_ref"]:
+                if not c.execute(
+                    "SELECT 1 FROM artifacts WHERE artifact_ref=? AND producer_task_lease_id=?",
+                    (ref, tid),
+                ).fetchone():
+                    raise ValueError("receipt identity mismatch")
+                return ref
             c.execute(
                 """INSERT INTO artifacts(artifact_ref,storage_id,uri,kind,sha256,size_bytes,producer_task_lease_id,seq,meta_json,created_at)
                 VALUES(?,?,?,?,?,?,?,?,?,?)""",
@@ -140,20 +246,38 @@ def sync(db: Database, stores: StorageRegistry, d: Json, diag: Diagnostics | Non
                     ),
                 )
         if terminal:
+            outputs = {}
             for output in doc.get("outputs", []):
                 name = component(output["name"])
                 i = spec["required_outputs"].index(name) + 1
-                record("output", i, "out-" + name, output)
+                outputs[name] = record("output", i, "out-" + name, output)
             receipt = record(
                 "receipt",
                 1,
                 "terminal.json",
                 {"sha256": hashlib.sha256(body).hexdigest(), "size_bytes": len(body)},
             )
-            c.execute(
-                """UPDATE task_leases SET receipt_ref=?,exit_code=?,log_gap=?,phase='finalizing' WHERE task_lease_id=?""",
-                (receipt, doc["exit_code"], bool(doc.get("log_gap", True)), tid),
-            )
+            if recover_by is not None:
+                missing = set(spec["required_outputs"]) - outputs.keys()
+                reason = "EXIT_NONZERO" if doc["exit_code"] else "MISSING_OUTPUT" if missing else None
+                c.execute(
+                    """UPDATE task_leases SET receipt_ref=?,exit_code=?,log_gap=?,task_result=?,
+                    reason_code=?,outputs_json=? WHERE task_lease_id=?""",
+                    (
+                        receipt,
+                        doc["exit_code"],
+                        bool(doc.get("log_gap", True)),
+                        "failed" if reason else "succeeded",
+                        reason,
+                        json.dumps(outputs),
+                        tid,
+                    ),
+                )
+            else:
+                c.execute(
+                    """UPDATE task_leases SET receipt_ref=?,exit_code=?,log_gap=?,phase='finalizing' WHERE task_lease_id=?""",
+                    (receipt, doc["exit_code"], bool(doc.get("log_gap", True)), tid),
+                )
     if sample and diag:
         failed = terminal and (
             doc["exit_code"]
@@ -170,6 +294,6 @@ def sync(db: Database, stores: StorageRegistry, d: Json, diag: Diagnostics | Non
             task=tid,
             **sample,
         )
-    for uri in obsolete:
+    for uri in obsolete if recover_by is None else ():
         service.delete(guard.writable(str(stores.resolve(uri))))
     return terminal

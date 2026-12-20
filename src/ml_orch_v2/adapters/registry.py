@@ -129,6 +129,21 @@ class StorageRegistry:
             return self.services[key], path
         raise ReadOnlyViolationError(uri)
 
+    def bindings(self, prefix: str, files: tuple[Json, ...]) -> list[tuple[str, StorageService, str]]:
+        """Keep stable IDs for single-remote plans. Split credentials on mixed Drive plans."""
+        locations = [self.locate(prefix), *(self.locate(item["uri"]) for item in files)]
+        remotes: dict[str, set[str]] = {}
+        for service, uri in locations:
+            if service.driver == "gdrive":
+                remotes.setdefault(service.storage_id, set()).add(urlsplit(uri).netloc)
+        result = []
+        for service, uri in locations:
+            key = service.storage_id
+            if len(remotes.get(key, ())) > 1:
+                key += ":" + urlsplit(uri).netloc
+            result.append((key, service, uri))
+        return result
+
     def resolve(self, uri: str) -> Path | str:
         return canonical(self.locate(uri)[1])
 

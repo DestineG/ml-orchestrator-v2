@@ -155,6 +155,9 @@ class TaskSpec:
     receipt_grace_s: float = 15
     env: dict[str, str] = field(default_factory=dict)
     input_stall_s: float = 120.0
+    final_ckpt_grace_s: float = 30.0
+    download_workers: int = 4
+    retry_backoff_s: tuple[float, ...] = (1, 2, 4, 8, 16)
     heartbeat_interval_s: float = 15.0
     checkpoint_keep: int = 3
     input_roots: tuple[str, ...] = ()
@@ -166,6 +169,19 @@ class TaskSpec:
     code_refs: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
+        if type(self.download_workers) is not int or not 1 <= self.download_workers <= 16:
+            raise OrchError("download_workers must be in 1..16")
+        if not 0 <= self.final_ckpt_grace_s < float("inf"):
+            raise OrchError("invalid checkpoint grace")
+        if (
+            not isinstance(self.retry_backoff_s, (tuple, list))
+            or len(self.retry_backoff_s) > 16
+            or any(
+                type(delay) not in (int, float) or not 0 <= delay < float("inf")
+                for delay in self.retry_backoff_s
+            )
+        ):
+            raise OrchError("invalid retry backoff")
         if self.reuse_policy not in ("never", "prefer", "require"):
             raise OrchError("invalid reuse_policy")
         if self.input_cache not in ("auto", "off") or (
@@ -210,6 +226,8 @@ class TaskSpec:
             ):
                 raise OrchError("invalid code tree references")
             values["code_refs"] = tuple(refs)
+        if isinstance(values.get("retry_backoff_s"), list):
+            values["retry_backoff_s"] = tuple(values["retry_backoff_s"])
         values["needs"] = HardwareNeeds(**data.get("needs", {}))
         return cls(**values)
 

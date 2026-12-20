@@ -110,11 +110,16 @@ class Checkpoints:
                         self.pending = item
                         self.cv.wait(0.25)
 
-    def finish(self, deadline: float | None = None) -> None:
+    def finish(self, deadline: float | None = None, release: Path | None = None) -> None:
         with self.cv:
             self.deadline = deadline or time.time()
             self.cv.notify()
-        self.worker.join(None if deadline is None else max(0, deadline - time.time()))
+        if deadline is None:
+            self.worker.join()
+        while self.worker.is_alive() and deadline is not None and (left := deadline - time.time()) > 0:
+            if release and release.exists():
+                return
+            self.worker.join(min(left, 0.05))
 
 
 def training_env(extra: dict[str, str]) -> dict[str, str]:
@@ -301,12 +306,13 @@ def drive_find(
 
 
 def drive_put(plan: Json, name: str, src: BinaryIO, size: int, timeout: float) -> str:
+    api_timeout = min(plan.get("api_timeout_s", timeout), timeout)
     ids = plan.setdefault("ids", {})
     api = plan.get("api_base", DRIVE)
     for attempt in range(4):
         token = plan["access_token"]
         try:
-            file = ids.get(name) or drive_find(api, token, plan["write_folder_id"], name, timeout)
+            file = ids.get(name) or drive_find(api, token, plan["write_folder_id"], name, api_timeout)
             ids[name] = drive_session(plan, name, src, size, timeout, file, token)
             return str(ids[name])
         except FileNotFoundError:
@@ -316,10 +322,7 @@ def drive_put(plan: Json, name: str, src: BinaryIO, size: int, timeout: float) -
             if exc.errno != 401:
                 raise
             note_retry("http")
-            deadline = time.monotonic() + timeout
-            while plan["access_token"] == token and time.monotonic() < deadline:
-                time.sleep(0.1)
-            if plan["access_token"] == token:
+            if not renewed(plan, token, timeout):
                 raise
     raise OSError("Drive session could not be renewed")
 
@@ -333,7 +336,9 @@ def drive_session(
     headers = {"Content-Type": "application/json", "X-Upload-Content-Length": str(size)}
     method = "PATCH" if file else "POST"
     body = json.dumps(meta).encode()
-    with request(method, url, token, timeout, body, headers) as r:
+    with request(
+        method, url, token, min(plan.get("api_timeout_s", timeout), timeout), body, headers
+    ) as r:
         session = urljoin(url, r.getheader("Location") or "")
         if urlsplit(session)[:2] != urlsplit(url)[:2] or session == url:
             raise ValueError("invalid upload session")
@@ -342,7 +347,7 @@ def drive_session(
     last = time.monotonic()
     while True:
         src.seek(offset)
-        block = b"" if probe else src.read(16 << 20)
+        block = b"" if probe else src.read(CHUNK)
         span = f"{offset}-{offset + len(block) - 1}" if block else "*"
         try:
             headers = {"Content-Range": f"bytes {span}/{size}"}
@@ -373,8 +378,41 @@ def endpoint(plan: Json, uri: str, method: str) -> tuple[str, str]:
     return url, plan.get("access_token", "") if url == uri else ""
 
 
+def backoff() -> tuple[float | None, ...]:
+    agent = getattr(_local, "agent", None)
+    delays = agent.spec.get("retry_backoff_s") if agent else None
+    return (*(delays if delays is not None else (1, 2, 4, 8, 16)), None)
+
+
+def remaining(timeout: float) -> float:
+    if agent := getattr(_local, "agent", None):
+        timeout = min(timeout, agent.stop_by - time.time())
+        if timeout <= 0 or agent.release.exists():
+            raise TimeoutError("transfer cancelled")
+    return timeout
+
+
+def pause(delay: float) -> None:
+    if not getattr(_local, "agent", None):
+        time.sleep(delay)
+        return
+    end = time.monotonic() + delay
+    while (left := end - time.monotonic()) > 0:
+        time.sleep(remaining(min(left, 0.1)))
+
+
+def renewed(plan: Json, token: str, timeout: float) -> bool:
+    end = time.monotonic() + timeout
+    while token and plan.get("access_token") == token and (left := end - time.monotonic()) > 0:
+        pause(min(left, 0.1))
+    return bool(token and plan.get("access_token") != token)
+
+
 def download(plan: Json, item: Json, path: Path, timeout: float) -> None:
-    for delay in (0.25, 0.5, 1, 2, 0):
+    timeout = min(timeout, plan.get("transfer_timeout_s", timeout))
+    for delay in backoff():
+        token = ""
+        remaining(timeout)
         try:
             if plan["driver"] == "posix":
                 with Path(item["uri"]).open("rb") as src:
@@ -392,12 +430,13 @@ def download(plan: Json, item: Json, path: Path, timeout: float) -> None:
                 headers = {"Range": f"bytes={n}-"} if n else {}
                 if item.get("etag"):
                     headers["If-Match"] = item["etag"]
-                with request("GET", url, token, timeout, headers=headers) as r:
+                with request("GET", url, token, remaining(timeout), headers=headers) as r:
                     span = r.getheader("Content-Range") or ""
                     if r.status == 206 and not span.startswith(f"bytes {n}-"):
                         raise ValueError("bad range")
                     with path.open("ab" if r.status == 206 else "wb") as dest:
                         while block := r.read1(BLOCK):
+                            remaining(timeout)
                             dest.write(block)
                         dest.flush()
                         evict(dest.fileno(), dest.tell())
@@ -420,16 +459,77 @@ def download(plan: Json, item: Json, path: Path, timeout: float) -> None:
         except ERRORS as exc:
             if getattr(exc, "errno", None) == 416:
                 path.unlink(missing_ok=True)
-            if not delay:
+            if (
+                delay is None
+                or isinstance(exc, FileNotFoundError)
+                or getattr(exc, "errno", 0) in (400, 403)
+            ):
                 raise
             note_retry("download", item["size_bytes"] if isinstance(exc, ValueError) else 0)
-            time.sleep(delay)
+            if getattr(exc, "errno", None) == 401:
+                if not renewed(plan, token, timeout):
+                    raise
+            else:
+                pause(delay)
+
+
+CHUNK = 16 << 20
+
+
+def http_put(url: str, token: str, src: BinaryIO, size: int, sha: str, timeout: float) -> None:
+    # Negotiate before sending any partial PUT to a generic object service.
+    chunks = False
+    if size > CHUNK:
+        with (
+            suppress(OSError, http.client.HTTPException),
+            request("OPTIONS", url, token, remaining(timeout)) as r,
+        ):
+            chunks = r.getheader("X-Orch-Upload") == "range-v1"
+    if not chunks:
+        if size > CHUNK:
+            timeout = remaining(timeout)
+        with request("PUT", url, token, timeout, src, {"Content-Length": str(size)}) as r:
+            if r.status == 308:
+                raise ValueError("incomplete PUT")
+        return
+
+    offset, probe = 0, True
+    delays = iter(backoff())
+    while True:
+        src.seek(offset)
+        block = b"" if probe else src.read(CHUNK)
+        if not block and not probe:
+            raise ValueError("short upload source")
+        span = "*" if probe else f"{offset}-{offset + len(block) - 1}"
+        headers = {"Content-Range": f"bytes {span}/{size}", "X-Checksum-Sha256": sha}
+        try:
+            with request("PUT", url, token, remaining(timeout), block, headers) as r:
+                if r.status != 308:
+                    if r.getheader("X-Checksum-Sha256") != sha:
+                        raise ValueError("unverified upload")
+                    return
+                ack = int(r.getheader("Upload-Offset") or "-1")
+                if not offset <= ack < size or (not probe and ack != offset + len(block)):
+                    raise ValueError("invalid upload offset")
+                if ack > offset:
+                    delays = iter(backoff())
+                offset, probe = ack, False
+        except (OSError, http.client.HTTPException) as exc:
+            delay = next(delays, None)
+            if delay is None or getattr(exc, "errno", 0) in (400, 401, 403, 409):
+                raise
+            note_retry("http", len(block))
+            pause(delay)
+            probe = True
 
 
 def upload(plan: Json, name: str, data: Path | bytes, timeout: float) -> Json:
     if isinstance(data, Path) and (not data.is_file() or data.resolve() != data):
         raise ValueError("missing or unsafe output")
     size = len(data) if isinstance(data, bytes) else data.stat().st_size
+    timeout = min(
+        timeout, plan.get("transfer_timeout_s" if isinstance(data, Path) else "api_timeout_s", timeout)
+    )
     meta: Json = {"size_bytes": size}
     with BytesIO(data) if isinstance(data, bytes) else data.open("rb") as src:
         if isinstance(data, Path):
@@ -442,9 +542,8 @@ def upload(plan: Json, name: str, data: Path | bytes, timeout: float) -> Json:
             url, token = endpoint(
                 plan, plan["namespace"].rstrip("/") + "/" + quote(name, safe=""), "PUT"
             )
-            with request("PUT", url, token, timeout, src, {"Content-Length": str(size)}) as response:
-                if response.status == 308:
-                    raise ValueError("incomplete PUT")
+            sha = hashlib.sha256(data).hexdigest() if isinstance(data, bytes) else meta["sha256"]
+            http_put(url, token, src, size, sha, timeout)
         else:
             meta["file_id"] = drive_put(plan, name, src, size, timeout)
     if isinstance(data, Path) and (a := getattr(_local, "agent", None)):
@@ -774,7 +873,7 @@ class Agent:
     def outputs(self) -> list[Json]:
         outputs = []
         for name in self.spec["required_outputs"]:
-            for delay in (0.2, 0.5, 1, 2, 0):
+            for delay in backoff():
                 left = self.stop_by - time.time()
                 if left <= 0 or self.release.exists():
                     break
@@ -788,8 +887,13 @@ class Agent:
                     self.box.append({"op": "outputs", "error_code": "MISSING"})
                     break
                 except ERRORS:
+                    if delay is None:
+                        break
                     note_retry("outputs", getattr(_local, "size", 0))
-                    time.sleep(min(delay, left))
+                    try:
+                        pause(delay)
+                    except TimeoutError:
+                        break
         return outputs
 
     def run(self) -> None:
@@ -813,7 +917,7 @@ class Agent:
             self.cache.stage(plan, item, path, self.spec.get("input_stall_s", 120))
 
         try:
-            with ThreadPoolExecutor(4) as pool:
+            with ThreadPoolExecutor(self.spec.get("download_workers", 4)) as pool:
                 list(pool.map(stage, ((p, i) for p in self.stores for i in p["reads"])))
             self.cache.prune()
             self.phases["download"] = max(0, elapsed(self.start) - self.phases["verify"])
@@ -856,11 +960,10 @@ class Agent:
         outputs = self.outputs() if code == 0 else []
         self.phases["outputs"] = elapsed(started)
         started = time.monotonic()
-        # Preserve a just-written local checkpoint on failure without waiting for network retries.
-        if code == 0:
-            queue.finish(deadline=self.stop_by)
-        elif self.target["driver"] == "posix":
-            queue.finish(deadline=min(self.stop_by, time.time() + 0.2))
+        deadline = self.stop_by
+        if code != 0:
+            deadline = min(deadline, time.time() + self.spec.get("final_ckpt_grace_s", 30.0))
+        queue.finish(deadline=deadline, release=self.release)
         self.phases["finalize"] = elapsed(started)
         self.ckpt["superseded"] = queue.superseded
         end = time.monotonic() + self.grace

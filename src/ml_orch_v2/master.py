@@ -20,7 +20,7 @@ from .adapters.registry import StorageRegistry, settings, storages, targets
 from .agent.node_agent import redact, training_env
 from .db import Database
 from .diagnostics import Diagnostics, scoped, span, trace_id
-from .observations import sync
+from .observations import recover_deadlines, sync
 from .protocols import (
     ComputeAdapter,
     GuardedStorage,
@@ -129,19 +129,31 @@ class LocalMaster:
         root: Path,
         compute: dict[str, ComputeAdapter] | None = None,
         storage: StorageService | dict[str, StorageService] | None = None,
-        heartbeat_timeout_s: float = 180.0,
+        heartbeat_timeout_s: float | None = None,
         poll_interval_s: float | None = None,
         diag_level: str | None = None,
     ):
-        if heartbeat_timeout_s <= 0 or not math.isfinite(heartbeat_timeout_s):
-            raise OrchError("invalid heartbeat timeout")
-        self.heartbeat_timeout_s = heartbeat_timeout_s
         self.root = root.resolve()
-        self.db = Database(self.root / "state.db")
         config = settings(self.root)
+        master = config.get("master", {})
+        self.heartbeat_timeout_s = (
+            master.get("heartbeat_timeout_s", 180.0)
+            if heartbeat_timeout_s is None
+            else heartbeat_timeout_s
+        )
+        self.drive_refresh_lead_s = master.get("drive_refresh_lead_s", 600.0)
+        self.drive_refresh_interval_s = master.get("drive_refresh_interval_s", 2100.0)
+        if not 0 < self.heartbeat_timeout_s < math.inf:
+            raise OrchError("invalid heartbeat timeout")
+        if (
+            not 0 <= self.drive_refresh_lead_s < math.inf
+            or not 0 < self.drive_refresh_interval_s < math.inf
+        ):
+            raise OrchError("invalid Drive refresh settings")
+        self.db = Database(self.root / "state.db")
         self.diag = Diagnostics(self.root, config.get("diagnostics", {}), diag_level)
         if poll_interval_s is None:
-            poll_interval_s = config.get("master", {}).get("poll_interval_s", 5.0)
+            poll_interval_s = master.get("poll_interval_s", 5.0)
         if poll_interval_s is None or not math.isfinite(poll_interval_s) or poll_interval_s <= 0:
             raise OrchError("invalid poll interval")
         self.poll_interval_s = poll_interval_s
@@ -409,19 +421,26 @@ class LocalMaster:
     def access(
         self, grant: Json, files: tuple[Json, ...], tid: str, stop: float, caps: ComputeCapabilities
     ) -> Json:
-        target, base = self.storage.locate(grant["managed_output_prefix"])
-        groups: dict[str, list[Json]] = {target.storage_id: []}
-        services = {target.storage_id: target}
-        for item in files:
-            service, uri = self.storage.locate(item["uri"])
+        (target_id, target, base), *locations = self.storage.bindings(
+            grant["managed_output_prefix"], files
+        )
+        groups: dict[str, list[Json]] = {target_id: []}
+        services = {target_id: target}
+        for item, (key, service, uri) in zip(files, locations, strict=True):
             if service.storage_id != item["storage_id"]:
                 raise ReadOnlyViolationError(uri)
-            services[service.storage_id] = service
-            groups.setdefault(service.storage_id, []).append(item | {"uri": uri})
+            services[key] = service
+            groups.setdefault(key, []).append(item | {"uri": uri})
         roots = [str(self.storage.resolve(r)) for r in json.loads(grant["readonly_roots_json"])]
         guard = GuardedStorage(target, base, roots)
-        plans = [guard.bind(tid, groups.pop(target.storage_id), join_uri(base, tid), stop, caps)]
-        plans.extend(services[k].bind(tid, items, None, stop, caps) for k, items in groups.items())
+        plans = [
+            guard.bind(tid, groups.pop(target_id), join_uri(base, tid), stop, caps)
+            | {"storage_id": target_id}
+        ]
+        plans.extend(
+            services[k].bind(tid, items, None, stop, caps) | {"storage_id": k}
+            for k, items in groups.items()
+        )
         return {"stores": plans}
 
     def _task(self, grant: Json, spec: TaskSpec, reuse_device: str | None = None) -> TaskSpec:
@@ -470,6 +489,8 @@ class LocalMaster:
             raise OrchError("prefer must be speed or cost")
         prefs = needs.preferences
         target, _ = self.storage.locate(grant["managed_output_prefix"])
+        if validate_write := getattr(target, "require_write", None):
+            validate_write()
         allowed = json.loads(grant["allowed_compute_json"])
         providers = [
             name
@@ -505,7 +526,13 @@ class LocalMaster:
         return offers
 
     def _sources(self, files: tuple[Json, ...]) -> tuple[StorageService, ...]:
-        return tuple(self.storage.locate(item["uri"])[0] for item in files)
+        sources = []
+        for item in files:
+            service, uri = self.storage.locate(item["uri"])
+            if require_read := getattr(service, "require_read", None):
+                require_read(uri)
+            sources.append(service)
+        return tuple(sources)
 
     def _candidates(
         self,
@@ -516,8 +543,18 @@ class LocalMaster:
         *,
         retire_lost: bool = False,
     ) -> list[Candidate]:
+        def reused(o: Offer) -> Offer:
+            if (
+                o.reusable
+                and spec.input_cache == "auto"
+                and spec.input_cache_max_bytes != 0
+                and spec.inputs
+            ):
+                return replace(o, warnings=tuple(w for w in o.warnings if w != "DISK_HEADROOM_BELOW_2X"))
+            return o
+
         if explicit is not None:
-            return [(o, explicit, None) for o in offers]
+            return [(reused(o), explicit, None) for o in offers]
         result: list[Candidate] = []
         if spec.reuse_policy != "never" and policy(grant).allow_reuse:
             now = time.time()
@@ -552,7 +589,7 @@ class LocalMaster:
                         ):
                             continue
                         if item.state == "finished":
-                            result.append((offer, did, gen))
+                            result.append((reused(offer), did, gen))
                         elif item.state == "lost" and retire_lost and spec.reuse_policy == "prefer":
                             try:
                                 self.release(did, "AGENT_LOST", gen)
@@ -604,7 +641,9 @@ class LocalMaster:
             ):
                 raise OrchError("inactive grant")
             for offer, device, generation in candidates:
-                if offer in eligible:
+                if any(
+                    (o.provider_id, o.hardware) == (offer.provider_id, offer.hardware) for o in eligible
+                ):
                     continue
                 try:
                     if device is None:
@@ -658,6 +697,9 @@ class LocalMaster:
         # Default controls must not invalidate request keys sealed by older masters.
         for name in (
             "input_stall_s",
+            "final_ckpt_grace_s",
+            "download_workers",
+            "retry_backoff_s",
             "heartbeat_interval_s",
             "checkpoint_keep",
             "input_roots",
@@ -902,7 +944,7 @@ class LocalMaster:
             "log_gap": bool(t["log_gap"]),
             "outputs": json.loads(t["outputs_json"] or "{}"),
             "next": "status" if not d["device_released"] else None,
-            "retry_after_s": 1,
+            "retry_after_s": self.poll_delay(),
         }
 
     def resume(
@@ -1111,7 +1153,7 @@ class LocalMaster:
             )
             c.execute(
                 """UPDATE task_leases SET phase='ended',task_result=?,reason_code=?,token_revoked=1,
-                stop_requested=(stop_requested OR ?!='CAPACITY_UNAVAILABLE'),ended_at=?,log_gap=(receipt_ref IS NULL OR log_gap)
+                stop_requested=(stop_requested OR ? NOT IN ('CAPACITY_UNAVAILABLE','DEADLINE')),ended_at=?,log_gap=(receipt_ref IS NULL OR log_gap)
                 WHERE device_lease_id=? AND phase!='ended'""",
                 (result, reason, reason, time.time(), did),
             )
@@ -1252,19 +1294,21 @@ class LocalMaster:
         if t["phase"] != "running":
             return
         expiries = json.loads(t["token_expiries_json"] or "{}")
-        periodic = now - (t["refreshed_at"] or t["created_at"]) >= 2100
+        periodic = now - (t["refreshed_at"] or t["created_at"]) >= self.drive_refresh_interval_s
         if (
             not periodic
             and not t["deadline_changed"]
-            and all(now < expiry - 600 for expiry in expiries.values())
+            and all(now < expiry - self.drive_refresh_lead_s for expiry in expiries.values())
         ):
             return
         grant = self.db.one(GRANT, d["grant_id"])
         spec = TaskSpec.parse(json.loads(t["spec_json"]))
         files = self.files(grant, spec)
-        target, base = self.storage.locate(grant["managed_output_prefix"])
-        locations = [self.storage.locate(item["uri"]) for item in files]
-        groups = {s.storage_id: (s, uri) for s, uri in [*locations, (target, base)]}
+        (target_id, target, base), *locations = self.storage.bindings(
+            grant["managed_output_prefix"], files
+        )
+        groups = {k: (s, uri) for k, s, uri in locations}
+        groups[target_id] = (target, base)
         tid = t["task_lease_id"]
         until = d["stop_by"] + min(spec.receipt_grace_s, MAX_RECEIPT_GRACE_S)
         renewed = False
@@ -1272,19 +1316,22 @@ class LocalMaster:
             old = expiries.get(key, 0)
             refresh = getattr(service, "refresh_token", None)
             if service.driver == "gdrive":
-                if now < old - 600:
+                if not periodic and now < old - self.drive_refresh_lead_s:
                     continue
                 if not refresh:
                     continue
                 token = refresh(urlsplit(uri).netloc)
-                expiry = getattr(service, "token_expires_at", 0.0)
+                get_expiry = getattr(service, "expiry", None)
+                expiry = (
+                    get_expiry(urlsplit(uri).netloc)
+                    if get_expiry
+                    else getattr(service, "token_expires_at", 0.0)
+                )
                 if expiry <= max(old, now):
                     continue
             elif service.driver == "http" and old and until > old:
                 reads = [
-                    i | {"uri": u}
-                    for i, (s, u) in zip(files, locations, strict=True)
-                    if s.storage_id == key
+                    i | {"uri": u} for i, (k, _, u) in zip(files, locations, strict=True) if k == key
                 ]
                 namespace = join_uri(base, tid) if service == target else None
                 plan = service.bind(
@@ -1334,7 +1381,12 @@ class LocalMaster:
 
         def paid_deadline(row: Json) -> bool:
             return bool(
-                now >= row["stop_by"] and (row["billing_unit"] != "NONE" or row["rate_per_hour"] > 0)
+                now >= row["stop_by"]
+                and (
+                    row["billing_unit"] != "NONE"
+                    or row["rate_per_hour"] > 0
+                    or row["ownership"] != "attached"
+                )
             )
 
         for d in sorted(
@@ -1492,6 +1544,8 @@ class LocalMaster:
                 # No cached observation predating this decision is evidence of a late create.
                 inventories.get(d["provider_id"], {}).pop(did, None)
 
+        recover_deadlines(self.db, self.storage, self.diag)
+
         # A create can become visible after an earlier absence proof. Only act on
         # leases owned by this database with an irreversible release decision.
         # A target with no release history cannot own a late allocation.
@@ -1547,6 +1601,7 @@ class LocalMaster:
             data = json.loads(self.fetch(run, t["receipt_ref"]))
         data.pop("diag", None)
         data.pop("diag_seq", None)
+        data.pop("deadline_probe", None)
         tail = data.get("tail", "").encode()
         data["tail"] = tail[max(0, len(tail) - tail_bytes) :].decode(errors="ignore")
         data["log_gap"] = bool(t["log_gap"])

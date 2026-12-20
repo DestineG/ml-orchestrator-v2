@@ -24,6 +24,8 @@ def read(value: str | Json) -> Json:
 
 def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
     cmd, key = args.cmd, args.id
+    if cmd in ("submit", "resume", "wf_tick") and args.interval is not None:
+        m.poll_delay(args.interval)  # Reject invalid intervals before dispatch.
     if cmd.startswith("wf_"):
         engine = WorkflowEngine(m)
         match cmd:
@@ -38,7 +40,7 @@ def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
             case "wf_show":
                 return engine.show(key)
             case "wf_tick":
-                return engine.tick(key, wait=args.wait)
+                return engine.tick(key, wait=args.wait, interval=args.interval)
             case "wf_watch":
                 return engine.watch(key, interval=args.interval)
             case "wf_patch":
@@ -90,7 +92,7 @@ def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
             if not args.wait:
                 return run
             try:
-                return m.wait(run["run"])
+                return m.wait(run["run"], args.interval)
             except KeyboardInterrupt:
                 m.stop(run["run"])
                 return m.status(run["run"])
@@ -117,7 +119,9 @@ def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
         case "diagnose":
             return m.diagnose(key, args.min_level, args.op, args.limit)
         case "events":
-            return m.db.events(args.after)
+            if args.limit < 1:
+                raise OrchError("limit must be positive")
+            return m.db.events(args.after, args.run, args.limit)
     raise OrchError(cmd)
 
 
@@ -150,6 +154,7 @@ def main() -> int:
             p = sub.add_parser(name)
             p.set_defaults(id=None, wait=True)
             if name in ("submit", "resume", "tick"):
+                p.add_argument("--interval", type=float)
                 p.add_argument(
                     "--no-wait", action="store_false", dest="wait", help="return after dispatch"
                 )
@@ -204,6 +209,8 @@ def main() -> int:
                 p.add_argument("--limit", type=int, default=50)
             if name == "events":
                 p.add_argument("--after", type=int, default=0)
+                p.add_argument("--run")
+                p.add_argument("--limit", type=int, default=100)
     args = parser.parse_args()
     try:
         master = LocalMaster(args.root, diag_level=args.diag_level)

@@ -1,8 +1,10 @@
 """Drive control plane. rclone stays on the operator machine."""
 
 import json
+import math
 import re
 import subprocess
+import threading
 import time
 from collections.abc import Iterable
 from datetime import datetime
@@ -13,7 +15,7 @@ from urllib.parse import unquote, urlencode, urlsplit
 
 from ..agent.node_agent import DRIVE, drive_find, drive_put, drive_url, request
 from ..diagnostics import span
-from ..protocols import SMALL, Service, canonical, join_uri, small, stream_to
+from ..protocols import SMALL, Service, canonical, join_uri, retry_api, small, stream_to
 from ..types import ComputeCapabilities, Json, ObjectMeta, ReadOnlyViolationError
 from .remote import slot_lock
 
@@ -24,9 +26,12 @@ class RcloneTransport:
         command: tuple[str, ...] = ("rclone",),
         metadata_timeout_s: float = 300,
         extra_args: tuple[str, ...] = (),
+        api_timeout_s: float = 15,
     ):
         self.command = [*command, *extra_args, "--drive-skip-shortcuts"]
         self.metadata_timeout_s = metadata_timeout_s
+        self.api_timeout_s = api_timeout_s
+        self.root_ids: dict[str, str] = {}
 
     @staticmethod
     def path(uri: str) -> str:
@@ -51,14 +56,17 @@ class RcloneTransport:
         if p.returncode in (3, 4):
             raise FileNotFoundError(args[-1])
         if p.returncode:
+            if status := re.search(rb"\b(429|5\d\d)\b", p.stderr):
+                raise OSError(int(status[1]), "Drive metadata request failed")
             raise OSError("Drive metadata request failed")
         return p.stdout
 
     def token(self, remote: str, min_ttl_s: float = 1800) -> tuple[str, float]:
         for attempt in range(2):
             entry = json.loads(self.call("config", "dump"))[remote]
-            if entry.get("root_folder_id") or entry.get("team_drive"):
-                self.root_id = entry.get("root_folder_id") or entry["team_drive"]
+            if not hasattr(self, "root_ids"):
+                self.root_ids = {}
+            self.root_ids[remote] = entry.get("root_folder_id") or entry.get("team_drive") or "root"
             raw = entry["token"]
             token = json.loads(raw) if isinstance(raw, str) else raw
             expiry = datetime.fromisoformat(token["expiry"]).timestamp()
@@ -82,7 +90,7 @@ class RcloneTransport:
                         "POST",
                         "https://oauth2.googleapis.com/token",
                         "",
-                        15,
+                        getattr(self, "api_timeout_s", 15),
                         form,
                         {"Content-Type": "application/x-www-form-urlencoded"},
                     ) as response,
@@ -112,6 +120,8 @@ class GDriveAdapter(Service):
         metadata_timeout_s: float = 300,
         extra_args: tuple[str, ...] = (),
         api_base: str = DRIVE,
+        api_timeout_s: float = 15,
+        transfer_timeout_s: float = 120,
     ):
         super().__init__(
             storage_id,
@@ -119,33 +129,50 @@ class GDriveAdapter(Service):
             reachable_from,
             readonly_roots,
         )
-        self.transport = transport or RcloneTransport(command, metadata_timeout_s, extra_args)
+        if not all(math.isfinite(t) and t > 0 for t in (api_timeout_s, transfer_timeout_s)):
+            raise ValueError("invalid Drive timeout")
+        self.api_timeout_s, self.transfer_timeout_s = api_timeout_s, transfer_timeout_s
+        self.transport = transport or RcloneTransport(
+            command, metadata_timeout_s, extra_args, api_timeout_s
+        )
         self.remote = urlsplit(self.root).netloc
         self.api = api_base.rstrip("/")
-        self._token = ""
-        self.token_expires_at = 0.0
+        self._tokens: dict[str, tuple[str, float]] = {}
+        self._lock = threading.RLock()
 
     def path(self, uri: str, write: bool = False) -> str:
         path = self.transport.path(self.check(uri, write))
         remote = path.partition(":")[0]
         if self.remote and remote != self.remote:
             raise ReadOnlyViolationError(uri)
-        self.remote = remote
         return path
 
     def refresh_token(self, remote: str = "") -> str:
         remote = remote or self.remote
         if not remote or (self.remote and remote != self.remote):
             raise ValueError("missing or inconsistent Drive remote")
-        self.remote = remote
-        token, expiry = self.transport.token(remote)
-        if expiry >= self.token_expires_at:
-            self._token, self.token_expires_at = token, expiry
-        return self._token
+        token, expiry = retry_api(self.transport.token)(remote)
+        with self._lock:
+            if expiry >= self.expiry(remote):
+                self._tokens[remote] = token, expiry
+            return self._tokens[remote][0]
 
-    def token(self) -> str:
-        return self._token if self.token_expires_at > time.time() + 60 else self.refresh_token()
+    def expiry(self, remote: str) -> float:
+        with self._lock:
+            return self._tokens.get(remote, ("", 0.0))[1]
 
+    @property
+    def token_expires_at(self) -> float:
+        return self.expiry(self.remote)
+
+    def token(self, remote: str = "", min_ttl: float = 60) -> str:
+        remote = remote or self.remote
+        with self._lock:
+            if self.expiry(remote) > time.time() + min_ttl:
+                return self._tokens[remote][0]
+        return self.refresh_token(remote)
+
+    @retry_api
     def stat(self, uri: str) -> ObjectMeta:
         row = json.loads(self.transport.call("lsjson", "--stat", "--hash", self.path(uri)))
         return self.metadata(uri, row)
@@ -157,20 +184,22 @@ class GDriveAdapter(Service):
             uri, int(row["Size"]), hashes.get("sha256", ""), hashes.get("md5", ""), row["ID"]
         )
 
+    @retry_api
     def list_tree(self, root_uri: str) -> list[ObjectMeta]:
         rows = json.loads(
             self.transport.call("lsjson", "-R", "--files-only", "--hash", self.path(root_uri))
         )
         return [self.metadata(join_uri(root_uri, *r["Path"].split("/")), r) for r in rows]
 
+    @retry_api
     def folder(self, ns: str) -> str:
-        path = self.path(ns, True).partition(":")[2]
-        token = self.token()
+        remote, _, path = self.path(ns, True).partition(":")
+        token = self.token(remote)
         # All paths on this remote may share an as-yet uncreated ancestor.
-        with slot_lock(Path(gettempdir()) / "ml-orch-v2-drive" / self.remote):
-            parent = self.transport.root_id
+        with slot_lock(Path(gettempdir()) / "ml-orch-v2-drive" / remote):
+            parent: str = getattr(self.transport, "root_ids", {}).get(remote, self.transport.root_id)
             for name in filter(None, path.split("/")):
-                existing = drive_find(self.api, token, parent, name, 15, folder=True)
+                existing = drive_find(self.api, token, parent, name, self.api_timeout_s, folder=True)
                 if existing:
                     parent = existing
                     continue
@@ -178,7 +207,9 @@ class GDriveAdapter(Service):
                     {"name": name, "parents": [parent], "mimeType": "application/vnd.google-apps.folder"}
                 ).encode()
                 url = drive_url(self.api, "/drive/v3/files")
-                with request("POST", url, token, 15, data, {"Content-Type": "application/json"}) as r:
+                with request(
+                    "POST", url, token, self.api_timeout_s, data, {"Content-Type": "application/json"}
+                ) as r:
                     parent = json.load(r)["id"]
         return parent
 
@@ -191,49 +222,70 @@ class GDriveAdapter(Service):
         compute_caps: ComputeCapabilities,
     ) -> Json:
         plan = super().bind(task_lease_id, read_items, write_namespace, expires_at, compute_caps)
+        remotes = {self.path(i["uri"]).partition(":")[0] for i in read_items}
+        if write_namespace:
+            remotes.add(self.path(write_namespace, True).partition(":")[0])
+        if len(remotes) > 1:
+            raise ValueError("each Drive binding must use one remote")
+        remote = next(iter(remotes), self.remote)
         for item in read_items:
-            self.path(item["uri"])
             if not item.get("file_id"):
                 item["file_id"] = self.stat(item["uri"]).file_id
         folder = self.folder(write_namespace) if write_namespace else None
-        if self.token_expires_at < time.time() + 1800:
-            self.refresh_token()
+        self.token(remote, 1800)
+        with self._lock:
+            token, expiry = self._tokens[remote]
         return plan | {
-            "access_token": self.token(),
-            "token_expires_at": self.token_expires_at,
+            "access_token": token,
+            "token_expires_at": expiry,
+            "api_timeout_s": self.api_timeout_s,
+            "transfer_timeout_s": self.transfer_timeout_s,
             "api_base": self.api,
             "write_folder_id": folder,
         }
 
+    @retry_api
     def download_to(self, uri: str, dest: Path) -> str:
         meta = self.stat(uri)
         with request(
-            "GET", drive_url(self.api, "/drive/v3/files/" + meta.file_id, alt="media"), self.token(), 120
+            "GET",
+            drive_url(self.api, "/drive/v3/files/" + meta.file_id, alt="media"),
+            self.token(urlsplit(uri).netloc),
+            self.transfer_timeout_s,
         ) as response:
             return stream_to(response, dest)
 
+    @retry_api
     def read_small(self, uri: str) -> bytes:
         m = self.stat(uri)
         if m.size_bytes >= SMALL:
             raise ValueError("oversized control object")
         with request(
-            "GET", drive_url(self.api, "/drive/v3/files/" + m.file_id, alt="media"), self.token(), 15
+            "GET",
+            drive_url(self.api, "/drive/v3/files/" + m.file_id, alt="media"),
+            self.token(urlsplit(uri).netloc),
+            self.api_timeout_s,
         ) as response:
             return small(response.read(SMALL))
 
+    @retry_api
     def put_small(self, uri: str, data: bytes) -> None:
         self.path(uri, True)
         parent, _, name = uri.rpartition("/")
         plan = {
             "api_base": self.api,
             "write_folder_id": self.folder(parent),
-            "access_token": self.token(),
+            "access_token": self.token(urlsplit(uri).netloc),
         }
-        drive_put(plan, unquote(name), BytesIO(small(data)), len(data), 15)
+        drive_put(plan, unquote(name), BytesIO(small(data)), len(data), self.api_timeout_s)
 
+    @retry_api
     def delete(self, uri: str) -> None:
         self.path(uri, True)
         with request(
-            "DELETE", drive_url(self.api, "/drive/v3/files/" + self.stat(uri).file_id), self.token(), 15
+            "DELETE",
+            drive_url(self.api, "/drive/v3/files/" + self.stat(uri).file_id),
+            self.token(urlsplit(uri).netloc),
+            self.api_timeout_s,
         ):
             pass
