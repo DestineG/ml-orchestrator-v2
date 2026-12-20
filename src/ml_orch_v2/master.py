@@ -54,6 +54,7 @@ from .types import (
     ReadOnlyViolationError,
     StaleLease,
     TaskSpec,
+    WarmDeviceUnavailable,
 )
 
 type ArtifactRow = tuple[str, str, str, str, str, int, str, float]
@@ -61,6 +62,11 @@ type ArtifactRow = tuple[str, str, str, str, str, int, str, float]
 DEV = "SELECT * FROM device_leases WHERE device_lease_id=?"
 TASK = "SELECT * FROM task_leases WHERE run_id=? ORDER BY attempt_no DESC LIMIT 1"
 GRANT = "SELECT * FROM grants WHERE grant_id=?"
+WARM = """SELECT d.* FROM device_leases d JOIN task_leases t USING(device_lease_id,generation)
+    WHERE d.grant_id=? AND d.reusable AND d.phase='active' AND NOT d.release_requested
+    AND d.keep_warm_until>? AND d.stop_by>=? AND t.phase='ended' AND t.token_revoked
+    AND t.task_result IN ('succeeded','stopped')"""
+type Candidate = tuple[Offer, str | None, int | None]
 
 
 def costs(
@@ -230,9 +236,21 @@ class LocalMaster:
         spec = data.copy()
         tree_roots = spec.pop("input_roots", ())
         tree_refs = spec.pop("tree_refs", None)
+        pending = list(tree_roots) if tree_refs is None else []
+        code_root = spec.get("code_root")
+        if code_root:
+            code_root = spec["code_root"] = str(canonical(code_root))
+            if spec.get("code_refs") is None:
+                pending.append(code_root)
+            elif not any(within(self.storage.resolve(code_root), r) for r in roots):
+                raise ReadOnlyViolationError(code_root)
+        trees = self.seal_trees(pending, grant_id) if pending else {}
+        if code_root and spec.get("code_refs") is None:
+            spec["code_refs"] = trees[code_root]
         if tree_refs is None:
-            trees = self.seal_trees(tree_roots, grant_id) if tree_roots else {}
-            tree_refs = [r for refs in trees.values() for r in refs]
+            tree_refs = [
+                r for root in dict.fromkeys(str(canonical(p)) for p in tree_roots) for r in trees[root]
+            ]
         elif (
             not tree_roots
             or not isinstance(tree_refs, list)
@@ -318,11 +336,18 @@ class LocalMaster:
     def files(self, grant: Json, spec: TaskSpec) -> tuple[Json, ...]:
         roots = [self.storage.resolve(r) for r in json.loads(grant["readonly_roots_json"])]
         managed = self.storage.resolve(grant["managed_output_prefix"])
+        code_name = ""
+        if spec.code_root:
+            code_path = self.storage.resolve(spec.code_root)
+            if not any(within(code_path, root) for root in roots):
+                raise ReadOnlyViolationError(spec.code_root)
+            code_name = component(artifact_name(spec.code_root) or urlsplit(spec.code_root).netloc)
         files = []
         names: set[tuple[str, str]] = set()
         directories: set[tuple[str, str]] = set()
         destinations = [
             ("code", spec.code),
+            *(("code", r) for r in spec.code_refs or ()),
             ("resume", spec.resume_from),
             *(("inputs", r) for r in spec.inputs),
         ]
@@ -344,13 +369,18 @@ class LocalMaster:
             )
             if not own and not any(within(path, root) for root in roots):
                 raise ReadOnlyViolationError(str(path))
-            if folder == "code" and item["kind"] != "code":
-                raise OrchError("expected code")
             if folder == "resume" and item["kind"] != "checkpoint":
                 raise OrchError("expected checkpoint")
             meta = json.loads(item["meta_json"] or "{}")
             name = component(meta.get("name") or artifact_name(item["uri"]))
             relpath = "/".join(component(p) for p in meta.get("relpath", name).split("/"))
+            if folder == "code":
+                if spec.code_root:
+                    expected = "/".join((code_name, *tree_parts(spec.code_root, item["uri"])))
+                    if item["kind"] != "dataset" or relpath != expected:
+                        raise ReadOnlyViolationError(item["uri"])
+                elif item["kind"] != "code":
+                    raise OrchError("expected code")
             key = folder, relpath.casefold()
             if key in names or key in directories:
                 raise OrchError(f"duplicate input path: {relpath}")
@@ -398,7 +428,9 @@ class LocalMaster:
         limits = policy(grant)
         limits.check_duration(spec.duration_s)
         limits.check_window(spec.keep_warm_s)
-        if reuse_device is not None and not limits.allow_reuse:
+        if reuse_device == "":
+            raise StaleLease()
+        if (reuse_device is not None or spec.reuse_policy == "require") and not limits.allow_reuse:
             raise OrchError("grant forbids reuse")
         if (
             not spec.command
@@ -414,8 +446,10 @@ class LocalMaster:
             component(name)
         if len(set(spec.required_outputs)) != len(spec.required_outputs):
             raise OrchError("duplicate required output")
-        if spec.input_roots or any(
-            r and not r.startswith("ref:") for r in (*spec.inputs, spec.code, spec.resume_from)
+        if (
+            spec.input_roots
+            or (spec.code_root and spec.code_refs is None)
+            or any(r and not r.startswith("ref:") for r in (*spec.inputs, spec.code, spec.resume_from))
         ):
             spec = TaskSpec.parse(self.prepare(asdict(spec), grant["grant_id"]))
         return replace(spec, env=training_env(spec.env))
@@ -473,6 +507,61 @@ class LocalMaster:
     def _sources(self, files: tuple[Json, ...]) -> tuple[StorageService, ...]:
         return tuple(self.storage.locate(item["uri"])[0] for item in files)
 
+    def _candidates(
+        self,
+        grant: Json,
+        spec: TaskSpec,
+        offers: list[Offer],
+        explicit: str | None = None,
+        *,
+        retire_lost: bool = False,
+    ) -> list[Candidate]:
+        if explicit is not None:
+            return [(o, explicit, None) for o in offers]
+        result: list[Candidate] = []
+        if spec.reuse_policy != "never" and policy(grant).allow_reuse:
+            now = time.time()
+            warm = self.db.rows(
+                WARM + " ORDER BY d.stop_by", grant["grant_id"], now, now + spec.duration_s
+            )
+            for offer in offers:
+                for row in warm:
+                    if not offer.reusable or row["provider_id"] != offer.provider_id:
+                        continue
+                    actual = Offer(**json.loads(row["spec_actual_json"]))
+                    if (
+                        actual.hardware != offer.hardware
+                        or actual.billing_account_id != offer.billing_account_id
+                        or actual.billing_unit != offer.billing_unit
+                        or actual.ram_gb < spec.needs.ram_gb
+                        or actual.disk_gb < spec.needs.disk_gb
+                    ):
+                        continue
+                    did, gen = row["device_lease_id"], row["generation"]
+                    # Provider I/O stays outside the write transaction. Fence the
+                    # inspected generation again at the point of reservation.
+                    try:
+                        inventory = self.compute[offer.provider_id].inspect(did)
+                    except (OSError, subprocess.SubprocessError, OrchError):
+                        continue
+                    for item in inventory:
+                        if (
+                            item.device_lease_id != did
+                            or item.generation not in (None, gen)
+                            or item.backend_ref != row["backend_ref"]
+                        ):
+                            continue
+                        if item.state == "finished":
+                            result.append((offer, did, gen))
+                        elif item.state == "lost" and retire_lost and spec.reuse_policy == "prefer":
+                            try:
+                                self.release(did, "AGENT_LOST", gen)
+                            except StaleLease:
+                                pass
+        if spec.reuse_policy != "require":
+            result.extend((offer, None, None) for offer in offers)
+        return result
+
     @scoped
     def plan(
         self,
@@ -503,21 +592,37 @@ class LocalMaster:
             sources,
             spec.keep_warm_s > 0,
         )
-        eligible = []
+        candidates = self._candidates(grant, spec, offers)
+        eligible: list[Offer] = []
         rejected = None
         with closing(self.db.connect()) as c:
             c.execute("BEGIN")
             live = c.execute(GRANT, (grant_id,)).fetchone()
-            self._check_new(c, live, time.time() + spec.duration_s)
-            for offer in offers:
+            now = time.time()
+            if live["status"] != "active" or (
+                live["expires_at"] is not None and now >= live["expires_at"]
+            ):
+                raise OrchError("inactive grant")
+            for offer, device, generation in candidates:
+                if offer in eligible:
+                    continue
                 try:
-                    admit(c, live, offer, spec.duration_s)
+                    if device is None:
+                        self._check_new(c, live, now + spec.duration_s)
+                    elif not c.execute(
+                        WARM + " AND d.device_lease_id=? AND d.generation=?",
+                        (grant_id, now, now + spec.duration_s, device, generation),
+                    ).fetchone():
+                        continue
+                    admit(c, live, offer, 0 if device else spec.duration_s)
                 except BudgetExceeded as exc:
                     rejected = exc
                 else:
                     eligible.append(offer)
         if not eligible and rejected:
             raise rejected
+        if not eligible and spec.reuse_policy == "require":
+            raise WarmDeviceUnavailable()
         return eligible
 
     @staticmethod
@@ -541,7 +646,11 @@ class LocalMaster:
         request_key: str | None = None,
         reuse_device: str | None = None,
         parent: str | None = None,
+        *,
+        reuse_policy: str | None = None,
     ) -> Json:
+        if reuse_policy is not None:
+            spec = replace(spec, reuse_policy=reuse_policy)
         grant = self.db.one(GRANT, grant_id)
         spec = self._task(grant, spec, reuse_device)
         fields = asdict(spec)
@@ -553,6 +662,11 @@ class LocalMaster:
             "checkpoint_keep",
             "input_roots",
             "prefer",
+            "reuse_policy",
+            "input_cache",
+            "input_cache_max_bytes",
+            "code_root",
+            "code_refs",
         ):
             if fields[name] == getattr(TaskSpec, name):
                 del fields[name]
@@ -575,7 +689,9 @@ class LocalMaster:
         run = "r" + secrets.token_hex(10)
         attempt = 1
         rejected: BudgetExceeded | None = None
-        for offer in offers:
+        for offer, device, inspected in self._candidates(
+            grant, spec, offers, reuse_device, retire_lost=True
+        ):
             started = monotonic()
             tid = "t" + secrets.token_hex(10)
             with self.db.transaction() as c:
@@ -597,34 +713,29 @@ class LocalMaster:
                     return self.status(run)
                 if g["status"] != "active" or (g["expires_at"] is not None and now >= g["expires_at"]):
                     raise OrchError("inactive grant")
-                if reuse_device:
-                    did = reuse_device
-                    old = c.execute(DEV, (did,)).fetchone()
-                    if (
-                        not old
-                        or old["grant_id"] != grant_id
-                        or old["release_requested"]
-                        or not old["reusable"]
-                        or (old["keep_warm_until"] or 0) <= now
-                        or not c.execute(
-                            """SELECT 1 FROM task_leases WHERE device_lease_id=? AND generation=?
-                                AND phase='ended' AND token_revoked AND task_result IN ('succeeded','stopped')""",
-                            (did, old["generation"]),
-                        ).fetchone()
-                    ):
-                        raise StaleLease()
-                    if (
-                        offer.provider_id != old["provider_id"]
-                        or offer.hardware != json.loads(old["spec_actual_json"])["hardware"]
-                    ):
+                if device is not None:
+                    did = device
+                    old = c.execute(
+                        WARM + " AND d.device_lease_id=?",
+                        (grant_id, now, stop if inspected is not None else now, did),
+                    ).fetchone()
+                    if not old or inspected is not None and inspected != old["generation"]:
+                        if reuse_device:
+                            raise StaleLease()
                         continue
                     original = Offer(**json.loads(old["spec_actual_json"]))
+                    if offer.provider_id != old["provider_id"] or offer.hardware != original.hardware:
+                        continue
                     if (
                         offer.billing_account_id != original.billing_account_id
                         or offer.billing_unit != original.billing_unit
                     ):
                         raise StaleLease()
-                    admit(c, g, offer, 0)
+                    try:
+                        admit(c, g, offer, 0)
+                    except BudgetExceeded as exc:
+                        rejected = exc
+                        continue
                     gen, stop = old["generation"] + 1, old["stop_by"]
                     deadline = min(deadline, stop)
                     c.execute(
@@ -671,7 +782,7 @@ class LocalMaster:
                         tid,
                         run,
                         parent,
-                        1 if reuse_device else attempt,
+                        attempt,
                         grant_id,
                         request_key,
                         digest,
@@ -718,7 +829,7 @@ class LocalMaster:
             try:
                 with self.diag.scope(**ids), span("dispatch"):
                     result = self.compute[offer.provider_id].ensure(
-                        did, assignment, deadline, stop, reuse_device
+                        did, assignment, deadline, stop, device
                     )
             except CapacityUnavailable:
                 if not self.release(did, "CAPACITY_UNAVAILABLE"):
@@ -740,8 +851,12 @@ class LocalMaster:
             return self.status(run)
         if self.db.rows(TASK, run):
             return self.status(run)
+        if request_key is not None and (matches := self.db.rows(lookup, grant_id, request_key)):
+            return replay(matches[0])
         if rejected:
             raise rejected
+        if spec.reuse_policy == "require":
+            raise WarmDeviceUnavailable()
         raise CapacityUnavailable()
 
     def activate(self, did: str, gen: int, backend: str, offer: Json) -> None:
@@ -790,10 +905,22 @@ class LocalMaster:
             "retry_after_s": 1,
         }
 
-    def resume(self, run: str, **changes: object) -> Json:
+    def resume(
+        self,
+        run: str,
+        *,
+        request_key: str | None = None,
+        reuse_device: str | None = None,
+        reuse_policy: str | None = None,
+        **changes: object,
+    ) -> Json:
         t = self.db.one(TASK, run)
         data = json.loads(t["spec_json"])
         data.update(resume_from=t["latest_ckpt_ref"])
+        if changes.get("code_root"):
+            data.update(code=None, code_refs=None)
+        elif changes.get("code"):
+            data.update(code_root=None, code_refs=None)
         data.update(changes)
         if not data["resume_from"]:
             raise OrchError("missing checkpoint")
@@ -801,7 +928,14 @@ class LocalMaster:
         for _ in range(self.db.one(GRANT, t["grant_id"])["max_retries_per_run"]):
             parent = self.db.one(TASK, parent)["parent_run_id"]
             if not parent:
-                return self.submit(t["grant_id"], TaskSpec.parse(data), parent=run)
+                return self.submit(
+                    t["grant_id"],
+                    TaskSpec.parse(data),
+                    request_key,
+                    reuse_device,
+                    parent=run,
+                    reuse_policy=reuse_policy,
+                )
         raise OrchError("retry limit")
 
     def extend(self, run: str, seconds: float) -> None:

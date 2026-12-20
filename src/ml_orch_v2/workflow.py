@@ -11,10 +11,16 @@ from http.client import HTTPException
 from .agent.node_agent import training_env
 from .master import GRANT, LocalMaster
 from .protocols import canonical, component
-from .types import BudgetExceeded, CapacityUnavailable, Json, OrchError, TaskSpec
+from .types import BudgetExceeded, CapacityUnavailable, Json, OrchError, TaskSpec, WarmDeviceUnavailable
 
+COMPLETE = {"succeeded", "skipped"}
 WF = "SELECT * FROM workflows WHERE workflow_id=?"
 NODES = "SELECT * FROM workflow_nodes WHERE workflow_id=? ORDER BY node_id"
+
+
+class SkippedDependency(OrchError):
+    code = "SKIPPED_DEPENDENCY"
+    hint = "Patch the consumer to remove the reference or skip it too."
 
 
 def validate(nodes: Json) -> None:
@@ -58,6 +64,10 @@ class WorkflowEngine:
                 raise OrchError("expected node template")
             TaskSpec.validate_fields(template)
             spec = template.copy()
+            if spec.get("code_root"):
+                spec["code_root"] = str(canonical(spec["code_root"]))
+            if spec.get("reuse_policy", "never") not in ("never", "prefer", "require"):
+                raise OrchError("invalid reuse_policy")
             if "env" in spec:
                 spec["env"] = training_env(spec["env"])
             spec["inputs"] = list(dict.fromkeys(spec.get("inputs", ())))
@@ -67,15 +77,23 @@ class WorkflowEngine:
         validate(result)
         return result
 
-    def _freeze_trees(self, grant_id: str, result: Json) -> None:
-        # Freeze the shared trees once, independently of late-bound upstream inputs.
-        trees = self.master.seal_trees(
-            [r for n in result.values() for r in n.get("input_roots", ())], grant_id
-        )
+    def _freeze_trees(self, grant_id: str, result: Json, changed: Json | None = None) -> None:
+        # A single shared listing per root, including roots used for both code and inputs.
+        inputs = changed is None or "input_roots" in changed
+        code = changed is None or "code_root" in changed
+        paths = [r for n in result.values() for r in n.get("input_roots", ())] if inputs else []
+        if code:
+            paths.extend(n["code_root"] for n in result.values() if n.get("code_root"))
+        trees = self.master.seal_trees(paths, grant_id) if paths else {}
         for node in result.values():
-            node.pop("tree_refs", None)
-            if node.get("input_roots"):
-                node["tree_refs"] = [ref for r in node["input_roots"] for ref in trees[r]]
+            if inputs:
+                node.pop("tree_refs", None)
+                if node.get("input_roots"):
+                    node["tree_refs"] = [ref for r in node["input_roots"] for ref in trees[r]]
+            if code:
+                node.pop("code_refs", None)
+                if node.get("code_root"):
+                    node["code_refs"] = trees[node["code_root"]]
 
     def create(self, workflow_id: str, grant_id: str, nodes: Json) -> Json:
         nodes = self.plan(grant_id, nodes)
@@ -109,13 +127,22 @@ class WorkflowEngine:
         return wf
 
     def patch(
-        self, workflow_id: str, node_id: str, changes: Json, *, retry: bool = False, resume: bool = False
+        self,
+        workflow_id: str,
+        node_id: str,
+        changes: Json,
+        *,
+        retry: bool = False,
+        resume: bool = False,
+        skip: bool = False,
     ) -> Json:
-        if retry and resume:
-            raise OrchError("choose either retry or resume")
+        if sum((retry, resume, skip)) > 1 or (skip and changes):
+            raise OrchError("choose retry, resume or skip without edits")
         wf = self.show(workflow_id)
         node = wf["nodes"][node_id]
-        expected = "failed" if retry or resume else "pending"
+        if skip and node["status"] not in ("pending", "failed"):
+            raise OrchError("only pending or failed nodes can be skipped")
+        expected = node["status"] if skip else "failed" if retry or resume else "pending"
         if node["status"] != expected:
             raise OrchError(f"node must be {expected}")
         update = node["spec"] | changes
@@ -138,21 +165,21 @@ class WorkflowEngine:
             {k: update if k == node_id else v["spec"] for k, v in wf["nodes"].items()}
         )
         spec = plans[node_id]
-        if "tree_refs" in changes:
-            raise OrchError("tree_refs are generated from input_roots")
-        if "input_roots" in changes:
-            self._freeze_trees(wf["grant_id"], {node_id: spec})
+        if "tree_refs" in changes or "code_refs" in changes:
+            raise OrchError("tree references are generated from the specified roots")
+        self._freeze_trees(wf["grant_id"], {node_id: spec}, changes)
         now = time.time()
         with self.db.transaction() as c:
             if c.execute(WF, (workflow_id,)).fetchone()["updated_at"] != wf["updated_at"]:
                 raise OrchError("workflow changed")
             changed = c.execute(
-                """UPDATE workflow_nodes SET deps_json=?,spec_template_json=?,status='pending',
+                """UPDATE workflow_nodes SET deps_json=?,spec_template_json=?,status=?,
                 active_task_lease_id=NULL,resolved_outputs_json=NULL,updated_at=?
                 WHERE workflow_id=? AND node_id=? AND status=?""",
                 (
                     json.dumps(spec.pop("deps", [])),
                     json.dumps(spec),
+                    "skipped" if skip else "pending",
                     now,
                     workflow_id,
                     node_id,
@@ -174,13 +201,15 @@ class WorkflowEngine:
     def dispatch(self, wf: Json, name: str, node: Json) -> None:
         workflow_id = wf["workflow_id"]
         template = node["spec"].copy()
-        if any(wf["nodes"][dep]["status"] != "succeeded" for dep in template.pop("deps")):
+        if any(wf["nodes"][dep]["status"] not in COMPLETE for dep in template.pop("deps")):
             return
 
         def resolve(ref: str) -> str:
             if not ref.startswith("@"):
                 return ref
             dep, key = ref[1:].split("/", 1)
+            if wf["nodes"][dep]["status"] == "skipped":
+                raise SkippedDependency(f"cannot resolve {ref} from skipped node {dep}")
             return str(wf["nodes"][dep]["outputs"][key])
 
         saved = "SELECT request_key,resolved_spec_json FROM workflow_dispatches WHERE workflow_id=? AND node_id=?"
@@ -265,12 +294,12 @@ class WorkflowEngine:
         with self.db.transaction() as c:
             rows = c.execute(NODES, (workflow_id,)).fetchall()
             states = {n["status"] for n in rows}
-            complete = {n["node_id"] for n in rows if n["status"] == "succeeded"}
+            complete = {n["node_id"] for n in rows if n["status"] in COMPLETE}
             ready = any(
                 n["status"] == "pending" and set(json.loads(n["deps_json"])) <= complete for n in rows
             )
             status = "active"
-            if states == {"succeeded"}:
+            if states <= COMPLETE:
                 status = "succeeded"
             elif "failed" in states and "running" not in states and not ready:
                 status = "failed"
@@ -282,6 +311,7 @@ class WorkflowEngine:
 
     def tick(self, workflow_id: str, *, wait: bool = False, interval: float | None = None) -> Json:
         wf = self.refresh(workflow_id)
+        blocked: OrchError | None = None
         if wf["status"] == "active":
             for name, node in wf["nodes"].items():
                 if node["status"] == "pending" or (
@@ -289,6 +319,9 @@ class WorkflowEngine:
                 ):
                     try:
                         self.dispatch(wf, name, node)
+                    except (WarmDeviceUnavailable, SkippedDependency) as exc:
+                        # A bad reference must not starve independent ready siblings.
+                        blocked = blocked or exc
                     except (BudgetExceeded, CapacityUnavailable, KeyError) as exc:
                         self.db.event(
                             "dispatch_deferred",
@@ -302,6 +335,8 @@ class WorkflowEngine:
         while wait and any(n["status"] == "running" for n in result["nodes"].values()):
             time.sleep(self.master.poll_delay(interval))
             result = self.refresh(workflow_id)
+        if blocked:
+            raise blocked
         return result
 
     def watch(

@@ -24,6 +24,11 @@ class CapacityUnavailable(OrchError):
     hint = "Retry later or allow another hardware model."
 
 
+class WarmDeviceUnavailable(CapacityUnavailable):
+    code = "WARM_DEVICE_UNAVAILABLE"
+    hint = "Wait for a compatible warm device or use reuse_policy=prefer."
+
+
 class PendingVerify(OrchError):
     code = "PENDING_VERIFY"
 
@@ -154,8 +159,24 @@ class TaskSpec:
     checkpoint_keep: int = 3
     input_roots: tuple[str, ...] = ()
     prefer: str | None = None
+    reuse_policy: str = "never"
+    input_cache: str = "auto"
+    input_cache_max_bytes: int | None = None
+    code_root: str | None = None
+    code_refs: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
+        if self.reuse_policy not in ("never", "prefer", "require"):
+            raise OrchError("invalid reuse_policy")
+        if self.input_cache not in ("auto", "off") or (
+            self.input_cache_max_bytes is not None
+            and (type(self.input_cache_max_bytes) is not int or self.input_cache_max_bytes < 0)
+        ):
+            raise OrchError("invalid input cache settings")
+        if self.code_root is not None and (self.code is not None or not self.code_root):
+            raise OrchError("code and code_root are mutually exclusive")
+        if self.code_refs is not None and not self.code_root:
+            raise OrchError("code_refs require code_root")
         if type(self.checkpoint_keep) is not int or self.checkpoint_keep < 1:
             raise OrchError("checkpoint_keep must be a positive integer")
         if not (0 < self.input_stall_s < float("inf") and 0 < self.heartbeat_interval_s < float("inf")):
@@ -170,7 +191,9 @@ class TaskSpec:
         env = data.get("env", {})
         if not isinstance(env, dict) or not all(isinstance(v, str) for v in env.values()):
             raise OrchError("env must map names to strings")
-        for key in ("code", "resume_from"):
+        if data.get("code") is not None and data.get("code_root") is not None:
+            raise OrchError("code and code_root are mutually exclusive")
+        for key in ("code", "code_root", "resume_from"):
             value = data.get(key)
             if value is not None and (not isinstance(value, str) or not value):
                 raise OrchError(f"{key} must be a path or artifact reference")
@@ -180,6 +203,13 @@ class TaskSpec:
         cls.validate_fields(data)
         values = data.copy()
         values["input_roots"] = tuple(data.get("input_roots", ()))
+        if data.get("code_refs") is not None:
+            refs = data["code_refs"]
+            if not isinstance(refs, (list, tuple)) or not all(
+                isinstance(r, str) and r.startswith("ref:") for r in refs
+            ):
+                raise OrchError("invalid code tree references")
+            values["code_refs"] = tuple(refs)
         values["needs"] = HardwareNeeds(**data.get("needs", {}))
         return cls(**values)
 

@@ -28,7 +28,11 @@ def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
         engine = WorkflowEngine(m)
         match cmd:
             case "wf_create":
-                return engine.create(key, args.grant_id, read(args.spec))
+                nodes = read(args.spec)
+                if getattr(args, "reuse_policy", None) is not None:
+                    for node in nodes.values():
+                        node.setdefault("reuse_policy", args.reuse_policy)
+                return engine.create(key, args.grant_id, nodes)
             case "wf_plan":
                 return engine.plan(key, read(args.spec))
             case "wf_show":
@@ -38,8 +42,11 @@ def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
             case "wf_watch":
                 return engine.watch(key, interval=args.interval)
             case "wf_patch":
+                changes = read(args.spec)
+                if getattr(args, "reuse_policy", None) is not None:
+                    changes["reuse_policy"] = args.reuse_policy
                 return engine.patch(
-                    key, args.node_id, read(args.spec), retry=args.retry, resume=args.resume
+                    key, args.node_id, changes, retry=args.retry, resume=args.resume, skip=args.skip
                 )
     match cmd:
         case "create" | "show":
@@ -67,14 +74,19 @@ def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
         case "submit" | "resume":
             grant_id = m.db.one(TASK, key)["grant_id"] if cmd == "resume" else key
             raw = read(args.spec)
-            for field in ("resume_from", "code", "prefer"):
+            request_key = getattr(args, "request_key", None)
+            if request_key is not None and args.key is not None and args.key != request_key:
+                raise OrchError("conflicting request keys")
+            if request_key is None:
+                request_key = args.key
+            for field in ("resume_from", "code", "prefer", "reuse_policy"):
                 if (value := getattr(args, field, None)) is not None:
                     raw[field] = value
             data = m.prepare(raw, grant_id)
             if cmd == "resume":
-                run = m.resume(key, **data)
+                run = m.resume(key, request_key=request_key, reuse_device=args.reuse_device, **data)
             else:
-                run = m.submit(key, TaskSpec.parse(data), args.key, args.reuse_device)
+                run = m.submit(key, TaskSpec.parse(data), request_key, args.reuse_device)
             if not args.wait:
                 return run
             try:
@@ -151,6 +163,7 @@ def main() -> int:
                     flags = p.add_mutually_exclusive_group()
                     flags.add_argument("--retry", action="store_true")
                     flags.add_argument("--resume", action="store_true")
+                    flags.add_argument("--skip", action="store_true")
                 if name in ("create", "plan", "patch"):
                     p.add_argument("spec", nargs="?", default="{}", help="JSON object or @file")
                 if name == "watch":
@@ -166,7 +179,8 @@ def main() -> int:
             if name == "resume":
                 p.add_argument("--from", dest="resume_from", help="checkpoint reference or path")
                 p.add_argument("--code", help="replacement code reference or path")
-            if name == "submit":
+            if name in ("submit", "resume"):
+                p.add_argument("--reuse-policy", choices=["never", "prefer", "require"])
                 p.add_argument("--key")
                 p.add_argument("--reuse-device")
             if name == "handoff":

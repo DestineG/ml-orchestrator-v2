@@ -15,7 +15,7 @@ from multiprocessing.connection import Client
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from ..agent.node_agent import lock_agent
+from ..agent.node_agent import cleanup_sandbox, discard, lock_agent
 from ..protocols import component
 from ..types import (
     CapacityUnavailable,
@@ -100,6 +100,22 @@ def control(slot: Path, payload: Json) -> None:
                     time.sleep(0.01)
         finally:
             Path(f.name).unlink(missing_ok=True)
+
+
+def clear_cache(device: Path) -> None:
+    cache = device / "_cache"
+    if cache.is_symlink() or cache.is_junction():
+        raise OSError("invalid cache directory")
+    # A killed supervisor can leave hard links in its sandbox. Only remove
+    # these after confirming the device is stopped. Keep the release fence.
+    for slot in device.iterdir():
+        if slot.name.isdecimal() and not slot.is_symlink() and not slot.is_junction():
+            cleanup_sandbox(slot / "sandbox")
+    if cache.is_dir():
+        for path in cache.iterdir():
+            discard(path)
+        with suppress(FileNotFoundError):
+            cache.rmdir()
 
 
 class LocalProcessCompute:
@@ -282,5 +298,6 @@ class LocalProcessCompute:
                 time.sleep(0.04)
         clean = self.state(device)[0] != "running"
         if clean:
+            clear_cache(device)
             (device / "released").touch()
         return ReleaseResult(clean)

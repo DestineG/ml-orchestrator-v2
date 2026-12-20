@@ -18,6 +18,7 @@ from ..types import (
     PendingVerify,
     ReleaseResult,
 )
+from .compute_local import clear_cache
 from .remote import (
     RemoteConfig,
     Runner,
@@ -330,6 +331,7 @@ with Client(Path('handoff').read_text()) as conn:
             (device / "release").touch()
             # A definitive sbatch rejection proves no allocation was made.
             if (slot / "rejected").exists() and not backend_ref:
+                clear_cache(device)
                 (device / "released").touch()
                 return ReleaseResult(True)
             cluster, known = self._identity(slot)
@@ -347,6 +349,7 @@ with Client(Path('handoff').read_text()) as conn:
                     slot.mkdir(exist_ok=True)
                     if pending(slot) or (not (device / "released").exists() and not self._absent(slot)):
                         return ReleaseResult(False)
+                    clear_cache(device)
                     (device / "released").touch()
                     return ReleaseResult(True)
                 job = matches[0]
@@ -369,5 +372,6 @@ with Client(Path('handoff').read_text()) as conn:
                     return ReleaseResult(False)
             elif not (device / "released").exists() and not self._absent(slot):
                 return ReleaseResult(False)
+            clear_cache(device)
             (device / "released").touch()
             return ReleaseResult(True)

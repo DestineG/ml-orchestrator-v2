@@ -24,8 +24,8 @@ TOOLS = {
     "grant_show": "grant_id",
     "grant_revoke": "grant_id",
     "plan": "grant_id spec? prefer?",
-    "run_submit": "grant_id spec key? reuse_device? prefer? wait?",
-    "run_resume": "run spec? prefer? wait?",
+    "run_submit": "grant_id spec key? request_key? reuse_device? reuse_policy? prefer? wait?",
+    "run_resume": "run spec? key? request_key? reuse_device? reuse_policy? resume_from? code? prefer? wait?",
     "run_status": "run",
     "run_logs": "run tail_bytes?",
     "run_stop": "run keep_device?",
@@ -37,10 +37,10 @@ TOOLS = {
     "events": "after?",
     "diagnose": "run min_level? op? limit?",
     "reconcile": "",
-    "wf_create": "workflow_id grant_id spec",
+    "wf_create": "workflow_id grant_id spec reuse_policy?",
     "wf_plan": "grant_id spec",
     "wf_show": "workflow_id",
-    "wf_patch": "workflow_id node_id spec? retry? resume?",
+    "wf_patch": "workflow_id node_id spec? retry? resume? skip? reuse_policy?",
     "wf_tick": "workflow_id wait?",
     "wf_watch": "workflow_id interval?",
 }
@@ -59,6 +59,7 @@ DEFAULTS: Json = {
     "after": 0,
     "retry": False,
     "resume": False,
+    "skip": False,
     "interval": 1,
 }
 KINDS = {
@@ -73,6 +74,7 @@ KINDS = {
     "keep_device": "boolean",
     "retry": "boolean",
     "resume": "boolean",
+    "skip": "boolean",
 }
 
 

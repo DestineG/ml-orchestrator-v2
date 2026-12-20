@@ -19,7 +19,7 @@ Effective execution scope is always **`user authorization ∩ Grant hard limits 
   1. Verify `ROOT/targets.toml` hardware capacities and billing rates against current provider pricing (built-in shapes are estimates only).
   2. Run `reconcile` and `lease list` to confirm zero stale leases.
   3. Check provider & storage health (e.g. `colab usage` + `colab sessions`, `rclone lsd <remote>:` + proxy reachability, or non-interactive `ssh` / `squeue --me`).
-  4. Confirm `code`, `inputs`, and `input_roots` reside on storage directly reachable by the target compute (cloud targets cannot read local-only paths).
+  4. Confirm `code` or `code_root`, `inputs`, and `input_roots` reside on storage directly reachable by the target compute (cloud targets cannot read local-only paths).
   5. Run `plan GRANT @task.json` to check input access, budget and disk headroom. A hardware-only plan skips budget checks. Plan and submit take `--prefer speed|cost` over task `prefer` and Grant `default_prefer`. Speed follows `needs.preferences` then hardware and RAM. Cost compares rates within each billing unit.
 
 ## Start locally & core CLI lifecycle
@@ -34,13 +34,14 @@ uv run --project . ml-orch-v2 --json run submit demo '{"command":["python","-c",
 - Compute and storage are independent. Use `--no-wait` to return after detached dispatch. Reconcile regularly for status, billing cleanup, and **Drive 1h access-token refresh (every 10–15 min for Colab + Drive runs >45 min)**; an offline controller cannot renew expired Drive tokens or confirm cloud release.
 - Inspect via `lease list`, `events`, `run status RUN`, and `run logs RUN --tail-bytes 8192`. Use `run stop RUN` or `lease release D` for unconditional cleanup; repeat `reconcile` until `device_released` is confirmed.
 - Resume via `run resume RUN [--from REF] [--code REF] [@changes.json]` to launch a related run from its latest (or specified) checkpoint with updated command/code. Stream artifacts of any size via `run fetch RUN REF DESTINATION` (SHA-256 verified before publish).
-- **Reusable slot handoff (`reusable=true` targets only)**: set `lease handoff D --window 300` before exit, optionally `run stop RUN --keep-device`, wait for cleanup, then `run submit GRANT @task.json --reuse-device D` (cancel with `lease handoff D --cancel`; does not extend absolute deadline).
+- For handoff, set `keep_warm_s` or use `lease handoff D --window 300` before exit. Cancel with `lease handoff D --cancel`. Both `run submit` and `run resume` accept `--key`, `--reuse-device D` and `--reuse-policy never|prefer|require`. An explicit device takes priority and retains its deadline.
+- Tasks and workflow nodes default to `reuse_policy="never"`. `prefer` tries a healthy compatible warm device in this Grant before allocating. `require` refuses a new allocation. Budget enough time on the first lease to cover the next node's full `duration_s` plus setup and handoff.
 
 ## Sandbox & task contract
 
 ```text
 sandbox/
-├── code/       ML_CODE_DIR     (0555 read-only; single staged code file, NEVER auto-extracted)
+├── code/       ML_CODE_DIR     (0555 read-only; single file or code_root tree, NEVER auto-extracted)
 ├── inputs/     ML_INPUT_DIR    (0555 read-only; single files keep basenames, input_roots preserve subpaths)
 ├── resume/     ML_RESUME_DIR   (0555 read-only; always created & set; empty when fresh)
 ├── work/       ML_WORK_DIR     (writable; default cwd of command)
@@ -49,7 +50,8 @@ sandbox/
 └── control/    ML_STOP_FILE    (created on stop / stop_by)
 ```
 
-- **`command` & `code`**: `command` is an argv array executed directly with **`cwd = ML_WORK_DIR`** and **no shell expansion** (`"$ML_CODE_DIR/train.py"` is not expanded — use relative `../code/train.py`, `["sh","-c","..."]`, or `os.environ` in Python). Optional `code` accepts a **single file** inside `readonly_roots` on compatible storage (or sealed `ref:`); `node_agent` **never auto-extracts** `.tar`/`.zip` — for multi-file repos, stage via `input_roots` or unpack a tar from `ML_CODE_DIR` into `ML_WORK_DIR` at startup.
+- `command` is an argv array executed directly in `ML_WORK_DIR` without shell expansion. Use either `code` for one file or `code_root` for a read-only tree inside `readonly_roots`. For `code_root="store://src/project"`, launch `["python","../code/project/train.py"]`. Archives are never auto-extracted.
+- On reusable devices, `input_cache="auto"` shares verified datasets across generations using read-only hard links. Use `"off"` to bypass or `input_cache_max_bytes` to evict the oldest unreferenced files. Release clears the cache. Inspect `transfer.cache_hits` and `transfer.cache_hit_bytes` via `diagnose RUN`.
 - **`input_roots` (read-only directory trees)**: each directory must lie inside `readonly_roots`. For `"input_roots": ["store://src/datasets/tc_wp_1a"]`, files stage under `ML_INPUT_DIR/tc_wp_1a/<relpath>`. Paths must be unique ignoring case; empty directories are omitted. Controller seals each tree in one batch metadata query (0-byte download; Drive uses a single recursive listing; HTTP requires size + SHA-256/MD5/ETag). Keep source files immutable until agent verification completes.
 - **`ML_RESUME_DIR` contract**: always set and created. When fresh, it is empty. When resuming via `run resume`, the checkpoint lands as its numeric sequence name (`ML_RESUME_DIR/<seq>`, e.g. `7`, not `ckpt-7`); external `resume_from` files keep their basename. Always scan `ML_RESUME_DIR` for files rather than hardcoding a filename.
 - **Checkpoints & `ML_STOP_FILE` graceful stop (critical for cloud storage)**: write temporary files under `ML_WORK_DIR`, then atomically rename each complete checkpoint file to `ML_CKPT_DIR/ready/<positive-sequence>`. On `gdrive`/`http`, `node_agent` uploads queued checkpoints asynchronously and **unlinks `ready/<seq>` once committed to `latest.json`**; a non-zero exit does not wait for pending uploads. When `ML_STOP_FILE` appears: write & rename `ready/<seq>` → **poll until `ready/<seq>` is unlinked by `node_agent`** → then exit (`0` if `required_outputs` are ready or `run stop --keep-device`; non-zero such as `75` if stopped mid-training before `required_outputs` exist).
@@ -73,10 +75,11 @@ Save a DAG as `flow.json` (`@node/name` and `@node/checkpoint` resolve on dispat
 }
 ```
 
-1. Run `wf plan demo @flow.json`, then `wf create experiment demo @flow.json` (each distinct `input_roots` directory is listed once).
-2. Inspect with `wf show experiment`; update pending nodes with `wf patch experiment train @changes.json` (replaces supplied top-level fields; re-supply `input_roots` to refresh a tree snapshot).
+1. Run `wf plan demo @flow.json`, then `wf create experiment demo @flow.json` (each distinct `code_root` or `input_roots` directory is listed once).
+2. Inspect with `wf show experiment`; update pending nodes with `wf patch experiment train @changes.json` (replaces supplied top-level fields; re-supply `input_roots` or `code_root` to refresh its snapshot).
 3. `wf tick experiment` dispatches and runs one ready wave; `wf watch experiment` advances the full DAG with backoff on transient disconnects.
 4. After failure, run `wf patch experiment train @changes.json --resume` (from failed node's checkpoint) or `--retry`, then watch again. Upstream outputs are preserved.
+5. `wf patch experiment train --skip` skips a pending or failed step. Ordering dependencies can proceed. Remove any `@train/...` references from consumers or skip those consumers too.
 
 ## Canonical `targets.toml` & backends
 

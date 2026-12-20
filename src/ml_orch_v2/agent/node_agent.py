@@ -492,10 +492,145 @@ def input_modes(root: Path, mode: int) -> None:
                 directory.chmod(mode)
 
 
+def cleanup_sandbox(root: Path) -> None:
+    if not root.exists():
+        return
+    if root.is_symlink() or root.is_junction() or root.resolve() != root:
+        raise ValueError("invalid sandbox")
+
+    def retry(fn: Callable[..., Any], path: str, exc: BaseException) -> None:
+        if not isinstance(exc, PermissionError) or Path(path).is_symlink():
+            raise exc
+        os.chmod(path, 0o700)
+        fn(path)
+
+    with suppress(OSError):
+        input_modes(root, 0o755)
+    shutil.rmtree(root, onexc=retry)
+
+
+def discard(path: Path) -> None:
+    if os.name == "nt" and path.is_file() and not path.is_symlink():
+        path.chmod(0o600)
+    path.unlink(missing_ok=True)
+
+
+class InputCache:
+    """One device, one active generation. Only immutable dataset bytes are shared."""
+
+    def __init__(self, slot: Path, config: Json):
+        task = config["task"]
+        self.root = slot.parent / "_cache"
+        self.enabled = task.get("input_cache", "auto") == "auto" and config.get("offer", {}).get(
+            "reusable", False
+        )
+        self.limit = task.get("input_cache_max_bytes")
+        self.locks: dict[str, threading.Lock] = {}
+        self.commit = threading.Lock()
+        # Providers with only MD5 or ETag metadata need a pinned object -> SHA-256 hint.
+        self.keys: dict[str, str] = {}
+        self.index = self.root / "keys.json"
+        if (
+            self.enabled
+            and self.root.is_dir()
+            and self.root.resolve() == self.root
+            and not self.index.is_symlink()
+        ):
+            with suppress(OSError, ValueError):
+                keys = json.loads(self.index.read_bytes())
+                if isinstance(keys, dict):
+                    self.keys = {
+                        k: v
+                        for k, v in keys.items()
+                        if isinstance(v, str)
+                        and re.fullmatch("[a-f0-9]{64}", k)
+                        and re.fullmatch("[a-f0-9]{64}", v)
+                    }
+
+    def stage(self, plan: Json, item: Json, path: Path, timeout: float) -> None:
+        size = item["size_bytes"]
+        if not self.enabled or item["dir"] != "inputs" or (self.limit is not None and size > self.limit):
+            download(plan, item, path, timeout)
+            return
+        self.root.mkdir(mode=0o700, exist_ok=True)
+        if self.root.resolve() != self.root or self.root.is_junction():
+            raise ValueError("unsafe cache directory")
+        sha = item.get("sha256")
+        key = (
+            sha
+            or hashlib.sha256(
+                json.dumps(
+                    [item["uri"], size, item.get("md5"), item.get("etag"), item.get("file_id")]
+                ).encode()
+            ).hexdigest()
+        )
+        if not re.fullmatch("[a-f0-9]{64}", key):
+            raise ValueError("invalid digest")
+        with self.locks.setdefault(key, threading.Lock()):
+            digest = sha or self.keys.get(key)
+            cached = self.root / (digest or key)
+            hit = False
+            if digest and not cached.is_symlink() and cached.is_file() and cached.stat().st_size == size:
+                with cached.open("rb") as f:
+                    hit = hashlib.file_digest(f, "sha256").hexdigest() == digest
+                    if hit and not sha and item.get("md5"):
+                        f.seek(0)
+                        hit = hashlib.file_digest(f, "md5").hexdigest() == item["md5"]
+            if hit:
+                if agent := getattr(_local, "agent", None):
+                    agent.transfer["cache_hits"] += 1
+                    agent.transfer["cache_hit_bytes"] += size
+            else:
+                temp = self.root / (key + ".tmp")
+                discard(temp)
+                try:
+                    download(plan, item, temp, timeout)
+                    if not sha:
+                        with temp.open("rb") as f:
+                            digest = hashlib.file_digest(f, "sha256").hexdigest()
+                        cached = self.root / digest
+                        self.keys[key] = digest
+                    with self.commit:
+                        if cached.is_symlink() or (os.name == "nt" and cached.exists()):
+                            discard(cached)
+                        os.replace(temp, cached)
+                finally:
+                    discard(temp)
+            cached.chmod(0o444)
+            try:
+                os.link(cached, path)
+            except OSError:
+                shutil.copyfile(cached, path)
+                path.chmod(0o444)
+
+    def prune(self, *, final: bool = False) -> None:
+        if not self.enabled or not self.root.is_dir() or self.root.resolve() != self.root:
+            return
+        if self.limit is None and not (final and (os.name == "nt" or self.keys)):
+            return
+        entries = [
+            (p.stat(), p)
+            for p in self.root.iterdir()
+            if re.fullmatch("[a-f0-9]{64}", p.name) and not p.is_symlink() and p.is_file()
+        ]
+        total = sum(st.st_size for st, _ in entries)
+        for st, path in sorted(entries, key=lambda pair: pair[0].st_mtime_ns):
+            if self.limit is not None and total > self.limit and st.st_nlink == 1:
+                discard(path)
+                total -= st.st_size
+            elif os.name == "nt":
+                # Removing a read-only hard link on Windows resets the shared attribute.
+                path.chmod(0o444)
+        if final and self.keys:
+            remaining = {k: v for k, v in self.keys.items() if (self.root / v).is_file()}
+            atomic_copy(self.index, BytesIO(json.dumps(remaining).encode()))
+
+
 class Agent:
     def __init__(self, config: Json, slot: Path):
         self.slot, self.root = slot, slot / "sandbox"
         self.spec, self.stop_by = config["task"], config["stop_by"]
+        self.cache = InputCache(slot, config)
         self.fence = config["fence"]
         self.stores = config["access_plan"]["stores"]
         self.target = next(p for p in self.stores if p["namespace"])
@@ -513,7 +648,9 @@ class Agent:
         self.seq = count(1)
         self.verified = self.start
         self.phases = dict.fromkeys(("download", "verify", "run", "outputs", "finalize"), 0)
-        self.transfer: Counter[str] = Counter(download_bytes=0, upload_bytes=0, retry_bytes=0, retries=0)
+        self.transfer: Counter[str] = Counter(
+            download_bytes=0, upload_bytes=0, retry_bytes=0, retries=0, cache_hits=0, cache_hit_bytes=0
+        )
         self.ckpt = dict.fromkeys(("committed", "superseded", "max_upload_ms", "max_stall_ms"), 0)
         self.http: Counter[str] = Counter()
         self.box: deque[Json] = deque(maxlen=16)
@@ -673,11 +810,12 @@ class Agent:
             _local.agent = self
             plan, item = pair
             path = input_path(self.root, item)
-            download(plan, item, path, self.spec.get("input_stall_s", 120))
+            self.cache.stage(plan, item, path, self.spec.get("input_stall_s", 120))
 
         try:
             with ThreadPoolExecutor(4) as pool:
                 list(pool.map(stage, ((p, i) for p in self.stores for i in p["reads"])))
+            self.cache.prune()
             self.phases["download"] = max(0, elapsed(self.start) - self.phases["verify"])
             input_modes(self.root, 0o555)
             released = (self.slot.parent / "release").exists()
@@ -761,20 +899,14 @@ if __name__ == "__main__":
     if sys.platform == "linux":
         (slot / "birth").write_text(Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19])
     os.write(fd, f"@{os.getpid()}".encode())
+    supervisor: Agent | None = None
     try:
         with os.fdopen(int(sys.argv[1])) if len(sys.argv) > 1 else sys.stdin as stream:
             assignment = json.load(stream)
-        Agent(assignment, slot).run()
+        supervisor = Agent(assignment, slot)
+        supervisor.run()
     finally:
-        root = slot / "sandbox"
-
-        def retry(fn: Callable[..., Any], path: str, exc: BaseException) -> None:
-            if not isinstance(exc, PermissionError) or Path(path).is_symlink():
-                raise exc
-            os.chmod(path, 0o700)
-            fn(path)
-
-        with suppress(OSError):
-            input_modes(root, 0o755)
-        shutil.rmtree(root, onexc=retry)
+        cleanup_sandbox(slot / "sandbox")
+        if supervisor is not None:
+            supervisor.cache.prune(final=True)
         (slot / "clean").touch()

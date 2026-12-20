@@ -171,7 +171,14 @@ for slot in root.iterdir():
             continue
         except PermissionError:
             raise SystemExit('unable to confirm process group cleanup')
+    # A killed agent may leave read-only staging directories behind.
+    sandbox=slot/'sandbox'
+    if sandbox.is_dir() and sandbox.resolve()==sandbox:
+        for directory,_,_ in os.walk(sandbox):
+            os.chmod(directory,0o700)
     shutil.rmtree(slot)
+cache=root/'_cache'
+if cache.is_dir(): shutil.rmtree(cache)
 """
         checked(
             invoke(
