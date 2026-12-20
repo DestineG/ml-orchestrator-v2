@@ -141,6 +141,20 @@ class Diagnostics:
         threshold = LEVELS.index(level(min_level))
         if limit < 0:
             raise ValueError("negative limit")
+        if db.rows(
+            "SELECT 1 FROM run_acquisitions WHERE run_id=? AND active_task_lease_id IS NULL", run
+        ):
+            return dict(
+                run=run,
+                capture_level=self.capture_level,
+                **{k: {} for k in GROUPS},
+                retries=0,
+                dropped_events=self.dropped_events,
+                diagnostic_gap=False,
+                records=[],
+                truncated=False,
+                device_released=True,
+            )
         tasks = db.rows(
             """SELECT t.task_lease_id,t.device_lease_id,t.generation,t.receipt_ref,d.device_released,
             e.payload_json FROM task_leases t JOIN device_leases d USING(device_lease_id)

@@ -250,7 +250,13 @@ class ColabAdapter(DetachedLease):
             if result.returncode:
                 (slot / "uncertain").touch()
                 message = clean(result.stdout + "\n" + result.stderr)
-                if re.search(r"\b503\b", message) and did not in self.sessions():
+                refusal = re.search(
+                    r"\b(?:HTTP(?:/\d(?:\.\d)?)?(?:\s+error)?[: ]+503|503\s+service unavailable|capacity unavailable)\b",
+                    message,
+                    re.IGNORECASE,
+                )
+                if refusal and did not in self.sessions():
+                    (slot / "rejected").touch()
                     (slot / "pending").unlink(missing_ok=True)
                     raise CapacityBusy("503")
                 raise PendingVerify(name)
@@ -384,4 +390,5 @@ class ColabAdapter(DetachedLease):
         if any(pending(s) for s in known):
             return ReleaseResult(False, balance=self.snapshot())
         (d / "released").touch()
-        return ReleaseResult(True, balance=self.snapshot())
+        rejected = (d / "1" / "rejected").exists() and not endpoints
+        return ReleaseResult(True, balance=self.snapshot(), never_created=rejected)

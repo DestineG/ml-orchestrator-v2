@@ -171,26 +171,39 @@ class SlurmAdapter:
                 (slot / "uncertain").touch()
                 raise PendingVerify(did) from exc
             if result.returncode:
-                if re.match(r"^\d+(?:;|$)", result.stdout.strip()):
-                    (slot / "uncertain").touch()
-                    raise PendingVerify(did)
-                message = result.stderr + " " + result.stdout
-                busy = re.search(
-                    r"\b(?:QOS|Assoc)Max(?:Submit)?Jobs?(?:PerUser)?Limit\b", message, re.IGNORECASE
-                )
-                if busy or re.search(
-                    "Invalid|Requested node configuration is not available", message, re.IGNORECASE
-                ):
-                    with slot_lock(slot.parent):
-                        (slot / "rejected").touch()
-                        (slot / "pending").unlink(missing_ok=True)
-                    if busy:
-                        raise CapacityBusy(busy.group())
-                    raise CapacityUnavailable(result.stderr)
+                # Only a single unambiguous rejection is proof. Site wrappers can
+                # print notices and an accepted job ID on either stream.
+                lines = [
+                    line.strip()
+                    for stream in (result.stdout, result.stderr)
+                    for line in stream.splitlines()
+                    if line.strip()
+                ]
+                if len(lines) == 1 and not re.search(r"\d", lines[0]):
+                    message = lines[0]
+                    busy = re.fullmatch(
+                        r"(?:sbatch:\s*(?:error:\s*)?)?(?:Batch job submission failed:\s*)?"
+                        r"((?:QOS|Assoc)Max(?:Submit)?Jobs?(?:PerUser)?Limit)",
+                        message,
+                        re.IGNORECASE,
+                    )
+                    if busy or re.search(
+                        r"Invalid|Requested node configuration is not available", message, re.IGNORECASE
+                    ):
+                        with slot_lock(slot.parent):
+                            (slot / "rejected").touch()
+                            (slot / "pending").unlink(missing_ok=True)
+                        if busy:
+                            raise CapacityBusy(busy[1])
+                        raise CapacityUnavailable(message)
                 (slot / "uncertain").touch()
                 raise PendingVerify(did)
             job, _, cluster = result.stdout.strip().partition(";")
-            if not job.isdecimal() or (cluster and not re.fullmatch(r"[\w.-]+", cluster)):
+            if (
+                result.stderr.strip()
+                or not job.isdecimal()
+                or (cluster and not re.fullmatch(r"[\w.-]+", cluster))
+            ):
                 (slot / "uncertain").touch()
                 raise PendingVerify(did)
             with slot_lock(slot.parent):
@@ -372,7 +385,7 @@ with Client(Path('handoff').read_text()) as conn:
             if (slot / "rejected").exists() and not backend_ref:
                 clear_cache(device)
                 (device / "released").touch()
-                return ReleaseResult(True)
+                return ReleaseResult(True, never_created=True)
             cluster, known = self._identity(slot)
             if backend_ref and known and backend_ref != known:
                 return ReleaseResult(False)

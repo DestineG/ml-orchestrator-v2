@@ -114,6 +114,7 @@ class SSHAdapter(DetachedLease):
                 owner = self.root / "owner"
                 if owner.exists() and owner.read_text().split(":")[0] != did:
                     (slot / "pending").unlink(missing_ok=True)
+                    (slot / "rejected").touch()
                     raise CapacityBusy("GPU slot occupied")
                 if reuse_device and (
                     reuse_device != did
@@ -145,7 +146,9 @@ class SSHAdapter(DetachedLease):
             (d / "release").touch()
             epoch = owner.read_text() if owner.exists() else ""
             if epoch.split(":")[0] != device_lease_id:
-                return ReleaseResult(True)
+                return ReleaseResult(
+                    True, never_created=not backend_ref and (d / "1" / "rejected").exists()
+                )
         # Validate the group leader's cwd before signalling. Keep a tombstone
         # outside the generation workspaces to fence a late bootstrap.
         cleanup = f"""import os,signal,time,shutil

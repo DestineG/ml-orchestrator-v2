@@ -41,6 +41,53 @@ def claim(db: Database, run: str, now: float) -> Json | None:
         return dict(row) if row else None
 
 
+def reject(db: Database, q: Json, reason: str) -> None:
+    """An admission failure before the first reservation never consumed a key."""
+    with db.transaction() as c:
+        args = (q["run_id"], q["claim_generation"])
+        if c.execute(
+            f"""DELETE FROM run_acquisitions WHERE run_id=? AND claim_generation=?
+            AND round_no=1 AND {UNBOUND} AND NOT EXISTS
+            (SELECT 1 FROM task_leases WHERE run_id=run_acquisitions.run_id)""",
+            args,
+        ).rowcount:
+            return
+        c.execute(
+            f"""UPDATE run_acquisitions SET state='ended',next_attempt_at=NULL,last_reason=?
+            WHERE run_id=? AND claim_generation=? AND {UNBOUND}""",
+            (reason, *args),
+        )
+
+
+def freeze_late(c: sqlite3.Connection, did: str) -> None:
+    # A late allocation voids its absence proof, even if cleanup immediately succeeds.
+    c.execute(
+        """UPDATE run_acquisitions SET cancel_requested=1, next_attempt_at=NULL,
+        state='ended',last_reason='LATE_CREATE' WHERE state IN ('waiting_capacity','acquiring')
+        AND run_id IN (SELECT run_id FROM task_leases WHERE device_lease_id=?)""",
+        (did,),
+    )
+
+
+def safe_history(c: sqlite3.Connection, run: str, current: str | None = None) -> bool:
+    # Warm handoff rejection ends an existing VM. Only cold candidates need a
+    # zero-cost absence proof. A live historical device always vetoes a new one.
+    conflict = c.execute(
+        """SELECT 1 FROM task_leases t JOIN device_leases d USING(device_lease_id)
+        WHERE t.run_id=? AND t.task_lease_id IS NOT ? AND (NOT d.device_released
+        OR d.release_reason='LATE_CREATE' OR (t.generation=1 AND (d.creation_state='OBSERVED'
+        OR (d.creation_state!='NEVER_CREATED' AND d.actual_cost IS NOT 0.0)))) LIMIT 1""",
+        (run, current),
+    ).fetchone()
+    if conflict:
+        c.execute(
+            """UPDATE run_acquisitions SET state='ended',last_reason='LATE_CREATE',
+            cancel_requested=1,next_attempt_at=NULL WHERE run_id=? AND state='acquiring'""",
+            (run,),
+        )
+    return not conflict
+
+
 def reserve(c: sqlite3.Connection, q: Json, tid: str, candidate: list[str | None]) -> None:
     tried = json.loads(q["tried_json"])
     tried.append(candidate)

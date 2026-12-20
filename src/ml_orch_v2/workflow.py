@@ -361,6 +361,14 @@ class WorkflowEngine:
             )
         return self.show(workflow_id)
 
+    def _delay(self, workflow_id: str, interval: float | None) -> float:
+        runs = tuple(
+            n["active_run_id"]
+            for n in self.db.rows(NODES, workflow_id)
+            if n["status"] == "running" and n["active_run_id"]
+        )
+        return self.master.poll_delay(interval, runs=runs)
+
     def tick(self, workflow_id: str, *, wait: bool = False, interval: float | None = None) -> Json:
         if interval is not None:
             self.master.poll_delay(interval)
@@ -401,7 +409,7 @@ class WorkflowEngine:
                         continue
         result = self._summarize(workflow_id)
         while wait and any(n["status"] == "running" for n in result["nodes"].values()):
-            time.sleep(self.master.poll_delay(interval))
+            time.sleep(self._delay(workflow_id, interval))
             result = self.refresh(workflow_id, dispatch_due=True)
         if blocked:
             raise blocked
@@ -432,10 +440,10 @@ class WorkflowEngine:
                     and getattr(exc, "winerror", None) not in drops
                 ):
                     raise
-                sleep(self.master.poll_delay(delay))
+                sleep(self._delay(workflow_id, delay))
                 delay = min(delay * 2, 30)
                 continue
             if wf["status"] != "active":
                 return wf
             delay = 1
-            sleep(self.master.poll_delay(interval))
+            sleep(self._delay(workflow_id, interval))

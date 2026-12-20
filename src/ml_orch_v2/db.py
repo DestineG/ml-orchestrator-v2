@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS device_leases (
     provider_id         TEXT NOT NULL,
     backend_ref         TEXT,
     creation_state      TEXT NOT NULL DEFAULT 'UNKNOWN' CHECK(creation_state IN ('UNKNOWN','OBSERVED','NEVER_CREATED')),
+    ensure_started      INTEGER NOT NULL DEFAULT 1 CHECK(ensure_started IN (0,1)),
     ownership           TEXT NOT NULL CHECK (ownership IN ('ephemeral', 'attached')),
     reusable            INTEGER NOT NULL DEFAULT 0 CHECK (reusable IN (0, 1)),
     generation          INTEGER NOT NULL DEFAULT 0 CHECK (generation >= 0),
@@ -232,6 +233,11 @@ class Database:
                 with suppress(OSError):
                     path.chmod(0o600)
             conn.executescript("BEGIN IMMEDIATE;" + SCHEMA)
+            # Older reservations may already have reached the provider.
+            if "ensure_started" not in {r[1] for r in conn.execute("PRAGMA table_info(device_leases)")}:
+                conn.execute(
+                    "ALTER TABLE device_leases ADD COLUMN ensure_started INTEGER NOT NULL DEFAULT 1"
+                )
             if "creation_state" not in {r[1] for r in conn.execute("PRAGMA table_info(device_leases)")}:
                 conn.execute("""ALTER TABLE device_leases ADD COLUMN creation_state TEXT NOT NULL DEFAULT 'UNKNOWN'
                     CHECK(creation_state IN ('UNKNOWN','OBSERVED','NEVER_CREATED'))""")
@@ -239,8 +245,7 @@ class Database:
                     WHEN backend_ref IS NOT NULL OR last_seen_at IS NOT NULL OR EXISTS(
                     SELECT 1 FROM task_leases t WHERE t.device_lease_id=d.device_lease_id
                     AND (last_heartbeat_at IS NOT NULL OR latest_ckpt_ref IS NOT NULL OR receipt_ref IS NOT NULL))
-                    THEN 'OBSERVED' WHEN device_released AND release_reason IN ('BIND_FAILED','CAPACITY_UNAVAILABLE')
-                    THEN 'NEVER_CREATED' ELSE 'UNKNOWN' END""")
+                    THEN 'OBSERVED' ELSE 'UNKNOWN' END""")
             if "policy_json" not in {r[1] for r in conn.execute("PRAGMA table_info(grants)")}:
                 conn.execute("ALTER TABLE grants ADD COLUMN policy_json TEXT NOT NULL DEFAULT '{}'")
             if "oom_kill_baseline" not in {r[1] for r in conn.execute("PRAGMA table_info(task_leases)")}:

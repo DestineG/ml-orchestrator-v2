@@ -25,6 +25,7 @@ class MockCloudCompute(LocalProcessCompute):
             Offer("mock", gpu, ram, 100, "CU", rate, 100, "ephemeral")
             for gpu, ram, rate in [("H100", 80, 5), ("A100", 40, 3), ("L4", 24, 1)]
         ]
+        self.rejected: set[str] = set()
         self.pending: dict[str, float] = {}
         self.allocations: dict[str, str] = {}
         self.actual_cost: float | None = None
@@ -42,6 +43,7 @@ class MockCloudCompute(LocalProcessCompute):
     ) -> EnsureResult:
         fault = self.faults.get(spec.offer.hardware, "")
         if fault == "503":
+            self.rejected.add(device_lease_id)
             raise CapacityBusy("503")
         if fault == "pending":
             self.pending[device_lease_id] = create_by
@@ -56,7 +58,7 @@ class MockCloudCompute(LocalProcessCompute):
             super().send_control(did, gen, payload)
 
     def late_create(self, device: str) -> None:
-        self.pending.pop(device)
+        self.pending.pop(device, None)
         self.allocations[device] = "running"
 
     def inspect(self, device_lease_id: str | None = None) -> list[InspectResult]:
@@ -67,7 +69,10 @@ class MockCloudCompute(LocalProcessCompute):
     def release(self, device_lease_id: str, backend_ref: str | None = None) -> ReleaseResult:
         if time.time() < self.pending.get(device_lease_id, 0):
             return ReleaseResult(False)
-        absent = device_lease_id in self.pending and device_lease_id not in self.allocations
+        absent = (
+            device_lease_id in self.pending or device_lease_id in self.rejected
+        ) and device_lease_id not in self.allocations
+        self.rejected.discard(device_lease_id)
         self.pending.pop(device_lease_id, None)
         self.allocations.pop(device_lease_id, None)
         return replace(

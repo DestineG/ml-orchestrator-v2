@@ -254,7 +254,11 @@ def main() -> None:
             # Preserve pipeline order except for liveness and cancellation during a long wait.
             if master not in _initialized or method == "ping":
                 dispatch(request)
-            elif isinstance(params, dict) and params.get("name") in ("run_stop", "lease_release"):
+            elif isinstance(params, dict) and params.get("name") in (
+                "run_stop",
+                "lease_release",
+                "grant_revoke",
+            ):
                 control.submit(dispatch, request)
             else:
                 ordinary.submit(dispatch, request)

@@ -54,11 +54,14 @@ def test_visible_releasing_device_preserves_deadline_and_unblocks_workflow_once(
         task = m.status(wf.tick("w")["nodes"]["a"]["run"])
         did = task["device_lease"]
         write_terminal(tmp_path, task)
+        # Keep the Windows file timestamp strictly before the simulated cutoff.
+        deadline = time.time() + 1
         with m.db.transaction() as c:
             c.execute(
                 "UPDATE device_leases SET create_by=created_at, stop_by=? WHERE device_lease_id=?",
-                (time.time(), did),
+                (deadline, did),
             )
+        m.clock = lambda: deadline + 1
         first = wf.tick("w")
         assert first["nodes"]["a"]["status"] == "running" and first["status"] == "active"
         assert dev.attempts == 1 and dev.inspect()[0].device_lease_id == did
