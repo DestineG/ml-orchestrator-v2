@@ -249,18 +249,29 @@ class ColabAdapter(DetachedLease):
                 raise PendingVerify(name) from exc
             if result.returncode:
                 (slot / "uncertain").touch()
-                # Only a standalone refusal of creation can prove absence. A
-                # polling failure can follow a successful assignment on either stream.
-                message = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout + "\n" + result.stderr).strip()
-                refusal = re.fullmatch(
-                    r"(?:(?:error|create failed|creation failed):[ \t]*)?"
-                    r"(?:(?:HTTP(?:/\d(?:\.\d)?)?(?:[ \t]+error)?[: \t]+503"
-                    r"(?:[ \t:,-]+(?:service unavailable|capacity unavailable))?)|"
-                    r"(?:503[ \t:,-]+)?capacity unavailable|503[ \t:,-]+service unavailable)[.!]?",
+                # Only an unambiguous refusal of creation (with zero acceptance or
+                # polling-phase indicators, and no unexpected stdout lines) can prove absence.
+                out_clean = clean(result.stdout).strip()
+                err_clean = clean(result.stderr).strip()
+                message = (out_clean + "\n" + err_clean).strip()
+                refusal_re = (
+                    r"(?:HTTP(?:/\d(?:\.\d)?)?(?:[ \t]+error)?[: \t]+503\b"
+                    r"|503[ \t:,-]+(?:service|capacity)[ \t]+unavailable"
+                    r"|\bcapacity[ \t]+unavailable\b)"
+                )
+                unexpected_out = any(
+                    line.strip()
+                    and not line.strip().lower().startswith(("[colab]", "error:", "create failed:", "creation failed:"))
+                    and not re.search(refusal_re, line, re.IGNORECASE)
+                    for line in out_clean.splitlines()
+                )
+                ambiguous = re.search(
+                    r"\b(?:created\s+session|session\s+created|assigned|endpoint|polling|connected|started)\b",
                     message,
                     re.IGNORECASE,
                 )
-                if refusal and did not in self.sessions():
+                refusal = re.search(refusal_re, message, re.IGNORECASE)
+                if refusal and not ambiguous and not unexpected_out and did not in self.sessions():
                     (slot / "rejected").touch()
                     (slot / "pending").unlink(missing_ok=True)
                     raise CapacityBusy("503")
