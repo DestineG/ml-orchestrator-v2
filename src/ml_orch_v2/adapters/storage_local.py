@@ -1,4 +1,6 @@
 import hashlib
+import os
+import time
 from collections.abc import Iterable
 from io import BytesIO
 from pathlib import Path
@@ -36,8 +38,16 @@ class LocalFSStorage(Service):
             return stream_to(source, dest)
 
     def read_small(self, uri: str) -> bytes:
-        with local_path(self.check(uri)).open("rb") as f:
-            return small(f.read(SMALL))
+        path = local_path(self.check(uri))
+        for attempt in range(5):
+            try:
+                with path.open("rb") as f:
+                    return small(f.read(SMALL))
+            except PermissionError:
+                if os.name != "nt" or attempt == 4:
+                    raise
+                time.sleep(0.01)
+        raise AssertionError("unreachable")
 
     def put_small(self, uri: str, data: bytes) -> None:
         atomic_copy(local_path(self.check(uri, True)), BytesIO(small(data)))
