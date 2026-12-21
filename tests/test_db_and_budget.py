@@ -83,12 +83,12 @@ def test_balance_total_and_unapproved_unit(cloud, budget):
     assert not cloud.leases()
 
 
-def test_released_estimate_capped_at_stop(cloud):
+def test_released_estimate_through_confirmation(cloud):
     did = cloud.submit("g", TASK)["device_lease"]
     cloud.release(did)
     with cloud.db.transaction() as c:
-        for delta, expected in [(1800, 2.5), (9999, 5)]:
-            c.execute("UPDATE device_leases SET last_seen_at=created_at+?", (delta,))
+        for delta, expected in [(1800, 2.5), (7200, 10)]:
+            c.execute("UPDATE device_leases SET released_at=created_at+?", (delta,))
             assert costs(c, "g", "CU") == (0, expected)
 
 

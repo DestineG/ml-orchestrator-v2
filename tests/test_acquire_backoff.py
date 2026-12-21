@@ -359,6 +359,7 @@ def test_cancel_during_inflight_create_reaps_late_ack(tmp_path, monkeypatch, act
             peer.stop(run)
         else:
             peer.revoke("g")
+        clock.now += 1  # Creation and its confirming inventory read occur after release.
         proceed.set()
         assert f.result()["phase"] == "ended"
     peer.reconcile(dispatch_due=True)

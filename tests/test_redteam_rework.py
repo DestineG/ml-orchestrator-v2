@@ -82,6 +82,7 @@ def test_late_parent_freezes_and_reaps_descendants(tmp_path):
     second = m.evaluate_auto_resume(first["run"])
     end(m, c, seq=2)
     last = m.evaluate_auto_resume(second["run"])
+    m.clock.now += 1
     c.late_create(first["device_lease"])
     m.reconcile(dispatch_due=True)
     assert not c.allocations and not m.leases()
@@ -554,7 +555,11 @@ def test_sparse_44gb_metadata_fast_path(tmp_path, monkeypatch):
             f.write(b"\0")
         path.chmod(0o444)
         st = path.stat()
-        records[digest] = current._stamp(st) | {"ctime_ns": st.st_ctime_ns, "md5": "0" * 32}
+        records[digest] = current._stamp(st) | {
+            "ctime_ns": st.st_ctime_ns,
+            "change_ns": agent.change_time(path, st),
+            "md5": "0" * 32,
+        }
         items.append({"dir": "inputs", "sha256": digest, "size_bytes": st.st_size})
     current.sidecar.write_text(json.dumps(records))
     monkeypatch.setattr(agent, "hash_file", lambda *a: pytest.fail("unexpected rehash"))

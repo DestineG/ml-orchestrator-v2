@@ -38,7 +38,11 @@ def record(
     result: str,
     reason: str | None,
     now: float,
+    *,
+    retirement: str | None = None,
 ) -> None:
+    if result != "succeeded" and retirement == "DISK_LOW":
+        return
     if result != "succeeded" and reason != "DEVICE_UNHEALTHY":
         if reason != "EXIT_NONZERO":
             return

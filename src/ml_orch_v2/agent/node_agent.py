@@ -733,12 +733,12 @@ def change_time(path: Path, st: os.stat_result) -> int | None:
     import msvcrt
 
     info = (ctypes.c_int64 * 5)()
-    with path.open("rb") as f:
+    with suppress(OSError, AttributeError), path.open("rb") as f:
         handle = ctypes.c_void_p(msvcrt.get_osfhandle(f.fileno()))
         if ctypes.windll.kernel32.GetFileInformationByHandleEx(
             handle, 0, ctypes.byref(info), ctypes.sizeof(info)
         ):
-            return info[3]
+            return info[3] * 100 if info[3] else None
     return None
 
 
@@ -756,7 +756,6 @@ class InputCache:
         self.content: dict[str, threading.Lock] = {}
         self.meta: Json = {}
         self.sealed: Json = {}
-        self.changes: dict[str, int | None] = {}
         self.sidecar = self.root / "meta.json"
         # Providers with only MD5 or ETag metadata need a pinned object -> SHA-256 hint.
         self.keys: dict[str, str] = {}
@@ -813,6 +812,13 @@ class InputCache:
                 and isinstance(record, dict)
                 and all(record.get(k) == v for k, v in self._stamp(st).items())
                 and record.get("ctime_ns") == st.st_ctime_ns
+                and (
+                    sys.platform != "win32"
+                    or (
+                        record.get("change_ns") is not None
+                        and record["change_ns"] == change_time(path, st)
+                    )
+                )
                 and isinstance(record.get("md5"), str)
                 and re.fullmatch("[0-9a-f]{32}", record["md5"])
                 and (not md5 or record["md5"] == md5)
@@ -844,9 +850,9 @@ class InputCache:
             shutil.copyfile(cached, path)
             path.chmod(0o444)
         st = os.lstat(cached)
-        self.changes[cached.name] = change_time(cached, st)
         self.meta[cached.name] = self.sealed[cached.name] = self._stamp(st) | {
             "ctime_ns": st.st_ctime_ns,
+            "change_ns": change_time(cached, st),
             "md5": md5,
             "sources": list(self.sources.get(cached.name, ())),
         }
@@ -922,8 +928,8 @@ class InputCache:
                     stat.S_ISREG(st.st_mode)
                     and not st.st_mode & 0o222
                     and st.st_ctime_ns == entry["ctime_ns"]
-                    and self.changes[digest] is not None
-                    and change_time(self.root / digest, st) == self.changes[digest]
+                    and entry["change_ns"] is not None
+                    and change_time(self.root / digest, st) == entry["change_ns"]
                 ):
                     continue
             except OSError:
@@ -958,7 +964,11 @@ class InputCache:
                         or (os.name != "nt" and path.name in self.sealed)
                     )
                 ):
-                    records[path.name] = entry | {"ctime_ns": st.st_ctime_ns}
+                    # Unlinking our staged links can advance NT ChangeTime too.
+                    # Never refresh the seal of an untouched, unverified entry.
+                    change = change_time(path, st)
+                    if path.name in self.sealed or entry.get("change_ns") == change:
+                        records[path.name] = entry | {"ctime_ns": st.st_ctime_ns, "change_ns": change}
         if final:
             remaining = {k: v for k, v in self.keys.items() if v in records}
             for sidecar, data in ((self.index, remaining), (self.sidecar, records)):

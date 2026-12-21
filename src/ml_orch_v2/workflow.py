@@ -23,6 +23,10 @@ from .types import (
 COMPLETE = {"succeeded", "skipped"}
 WF = "SELECT * FROM workflows WHERE workflow_id=?"
 NODES = "SELECT * FROM workflow_nodes WHERE workflow_id=? ORDER BY node_id"
+DISPATCH = """SELECT q.run_id FROM workflow_dispatches w
+    JOIN workflows f USING(workflow_id)
+    JOIN run_acquisitions q ON q.grant_id=f.grant_id AND q.request_key=w.request_key
+    WHERE w.workflow_id=? AND w.node_id=?"""
 
 
 class SkippedDependency(OrchError):
@@ -309,17 +313,15 @@ class WorkflowEngine:
             # A controller may have died after accepting a child but before binding
             # the original dispatch. Repair both IDs, even on a read-only refresh.
             with self.db.transaction() as c:
-                original = n["active_run_id"]
-                if not original:
-                    dispatch = c.execute(
-                        """SELECT q.run_id FROM workflow_dispatches w
-                        JOIN workflows f USING(workflow_id)
-                        JOIN run_acquisitions q ON q.grant_id=f.grant_id AND q.request_key=w.request_key
-                        WHERE w.workflow_id=? AND w.node_id=?""",
-                        (workflow_id, n["node_id"]),
-                    ).fetchone()
-                    if not dispatch:
+                # After patch --retry the old run is only a parent pointer.
+                # The current dispatch key identifies the accepted attempt.
+                dispatch = c.execute(DISPATCH, (workflow_id, n["node_id"])).fetchone()
+                if not dispatch:
+                    if not n["active_task_lease_id"] or not n["active_run_id"]:
                         continue
+                    # Legacy workflows predate the acquisition journal.
+                    original = n["active_run_id"]
+                else:
                     original = dispatch[0]
                 chain = acquisition.chain(c, original)
                 if chain[-1] != n["active_run_id"]:
@@ -394,12 +396,14 @@ class WorkflowEngine:
         return self._summarize(workflow_id)
 
     def _bound(self, workflow_id: str, name: str, run: str | None) -> bool:
+        if not run:
+            return False
         return bool(
             self.db.rows(
-                """SELECT 1 FROM workflow_dispatches w JOIN run_acquisitions q
-            ON w.request_key=q.request_key OR EXISTS (SELECT 1 FROM run_acquisitions parent
-            WHERE parent.run_id=q.parent_run_id AND parent.auto_resumed_to=q.run_id)
-            WHERE workflow_id=? AND node_id=? AND q.run_id=?""",
+                f"""WITH RECURSIVE lineage(id) AS ({DISPATCH}
+                UNION SELECT q.auto_resumed_to FROM lineage JOIN run_acquisitions q ON q.run_id=lineage.id
+                WHERE q.auto_resumed_to IS NOT NULL)
+            SELECT 1 FROM lineage WHERE id=?""",
                 workflow_id,
                 name,
                 run,

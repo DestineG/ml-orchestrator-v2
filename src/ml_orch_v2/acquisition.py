@@ -65,7 +65,10 @@ def transient(exc: BaseException) -> bool:
 def expire(c: sqlite3.Connection, now: float) -> None:
     c.execute(
         f"""UPDATE run_acquisitions SET state='ended',last_reason='ACQUIRE_TIMEOUT',
-        next_attempt_at=NULL WHERE {UNBOUND} AND acquire_by>started_at AND acquire_by<=?""",
+        next_attempt_at=NULL WHERE {UNBOUND} AND (
+          (acquire_by>started_at AND acquire_by<=?1) OR EXISTS (
+              SELECT 1 FROM grants g WHERE g.grant_id=run_acquisitions.grant_id AND g.expires_at<=?1)
+        )""",
         (now,),
     )
 
@@ -118,15 +121,19 @@ def chain(c: sqlite3.Connection, run: str) -> list[str]:
     return runs
 
 
-def freeze_late(c: sqlite3.Connection, did: str, backend: str, now: float) -> set[tuple[str, int]]:
+def freeze_late(
+    c: sqlite3.Connection, did: str, backend: str, now: float, *, observed_at: float
+) -> set[tuple[str, int]]:
     reopened = c.execute(
         """UPDATE device_leases SET backend_ref=?,creation_state='OBSERVED',actual_cost=NULL,
         release_requested=1,device_released=0,phase='releasing',released_at=NULL,
         release_reason=CASE WHEN release_reason='DEADLINE' THEN release_reason ELSE 'LATE_CREATE' END
-        WHERE device_lease_id=? AND device_released RETURNING device_lease_id,generation""",
-        (backend, did),
+        WHERE device_lease_id=? AND device_released AND released_at<? RETURNING device_lease_id,generation""",
+        (backend, did, observed_at),
     )
     affected = {(device, gen) for device, gen in reopened}
+    if not affected:
+        return set()
     # The late VM and its replacement are a single cancellation decision.
     runs = {
         r

@@ -113,35 +113,54 @@ def bounded_probe[T](probe: Callable[[], T], timeout: float) -> T:
     return reply.result()
 
 
+def retirement(health: HealthResult) -> str:
+    if health.reason in ("DISK", "DISK_LOW"):
+        return "DISK_LOW"
+    if health.reason in ("PROBE_UNCERTAIN", "UNREACHABLE"):
+        return health.reason
+    return "DEVICE_UNHEALTHY"
+
+
 def costs(
-    conn: sqlite3.Connection, grant_id: str | None, unit: str, provider: str | None = None
+    conn: sqlite3.Connection,
+    grant_id: str | None,
+    unit: str,
+    provider: str | None = None,
+    *,
+    now: float | None = None,
 ) -> tuple[float, float]:
     actual, upper = conn.execute(
         """SELECT total(actual_cost) FILTER (WHERE device_released), total(CASE
-        WHEN NOT device_released THEN worst_case_cost
-        WHEN actual_cost IS NOT NULL OR creation_state='NEVER_CREATED' THEN 0
-        WHEN backend_ref IS NULL THEN worst_case_cost
-        ELSE rate_per_hour/3600 * max(0,min(coalesce(last_seen_at,released_at),stop_by)-created_at) END)
+        WHEN device_released AND (actual_cost IS NOT NULL OR creation_state='NEVER_CREATED') THEN 0
+        ELSE max(CASE WHEN NOT device_released OR backend_ref IS NULL THEN worst_case_cost ELSE 0 END,
+                 rate_per_hour/3600 * (coalesce(released_at,?)-created_at)) END)
         FROM device_leases WHERE billing_unit=? AND (? IS NULL OR grant_id=?)
         AND (? IS NULL OR coalesce(nullif(json_extract(spec_requested_json,'$.billing_account_id'),''),provider_id)=?)""",
-        (unit, grant_id, grant_id, provider, provider),
+        (time.time() if now is None else now, unit, grant_id, grant_id, provider, provider),
     ).fetchone()
     return actual, upper
 
 
-def admit(conn: sqlite3.Connection, grant: sqlite3.Row | Json, offer: Offer, seconds: float) -> float:
+def admit(
+    conn: sqlite3.Connection,
+    grant: sqlite3.Row | Json,
+    offer: Offer,
+    seconds: float,
+    *,
+    now: float | None = None,
+) -> float:
     unit = offer.billing_unit
     budget = json.loads(grant["budgets_json"]).get(unit)
     if budget is None and unit != "NONE":
         raise BudgetExceeded(unit)
-    actual, upper = costs(conn, grant["grant_id"], unit)
+    actual, upper = costs(conn, grant["grant_id"], unit, now=now)
     new = seconds / 3600 * offer.rate_per_hour
     limit = (budget or {}).get("max_total")
     floor = (budget or {}).get("min_balance")
     if limit is not None and actual + upper + new > limit:
         raise BudgetExceeded(unit)
     if unit != "NONE" and floor is not None:
-        _, reserved = costs(conn, None, unit, offer.billing_account_id or offer.provider_id)
+        _, reserved = costs(conn, None, unit, offer.billing_account_id or offer.provider_id, now=now)
         balance = offer.account_balance
         if balance is None or not math.isfinite(balance) or balance - reserved - new < floor:
             raise BalanceBelowFloor(unit)
@@ -735,17 +754,20 @@ class LocalMaster:
                         if item.state == "finished" or (
                             item.state == "unstarted" and gen >= 2 and row["handoff_until"]
                         ):
-                            if self._health(row).healthy:
+                            health = self._health(row)
+                            if health.healthy:
                                 result.append((reused(offer), did, gen))
-                            elif retire_lost:
-                                self.release(did, "UNHEALTHY", gen)
-                        elif (
-                            item.state == "lost"
-                            and retire_lost
-                            and (explicit or spec.reuse_policy == "prefer")
-                        ):
+                                continue
+                            if health.reason in ("PROBE_UNCERTAIN", "UNREACHABLE"):
+                                continue
+                            reason = retirement(health)
+                        elif item.state == "lost":
+                            reason = "AGENT_LOST"
+                        else:
+                            continue
+                        if retire_lost and (explicit or spec.reuse_policy == "prefer"):
                             try:
-                                self.release(did, "AGENT_LOST", gen)
+                                self.release(did, reason, gen)
                             except StaleLease:
                                 pass
         if explicit and not result:
@@ -808,7 +830,7 @@ class LocalMaster:
                         (grant_id, now, now + spec.duration_s, device, generation),
                     ).fetchone():
                         continue
-                    admit(c, live, offer, 0 if device else spec.duration_s)
+                    admit(c, live, offer, 0 if device else spec.duration_s, now=self.clock())
                 except BudgetExceeded as exc:
                     rejected = exc
                 else:
@@ -924,15 +946,17 @@ class LocalMaster:
         return self.status(prior) if prior else self.advance_acquisition(run)
 
     @contextmanager
-    def _maintenance(self, *, first_future: float | None = None) -> Iterator[None]:
+    def _maintenance(self, *, initial_deadline: float | None = None) -> Iterator[None]:
         done = threading.Event()
         start = monotonic()
 
         def service() -> None:
-            # Reconcile owns the leases already due at entry. Race only the
-            # next future deadline, never an in-progress foreground decision.
-            if first_future is not None and done.wait(min(0.25, max(0, first_future - self.clock()))):
-                return
+            # Give foreground reconciliation first pass. The initial deadline
+            # controls only this wakeup, never which leases may become due.
+            if initial_deadline is not None:
+                delay = initial_deadline - self.clock()
+                if done.wait(min(0.25, delay) if delay > 0 else 0.25):
+                    return
             # Separate bounded pools keep slow OAuth calls out of the stop path.
             with ThreadPoolExecutor(4) as releases, ThreadPoolExecutor(4) as renewals:
                 retry_at: dict[tuple[str, bool], float] = {}
@@ -944,10 +968,10 @@ class LocalMaster:
                     try:
                         delay = self._service_deadlines(
                             releases,
-                            None if last or first_future is not None else renewals,
+                            None if last or initial_deadline is not None else renewals,
                             retry_at,
                             pending,
-                            first_future,
+                            initial_deadline is not None,
                         )
                     except Exception as exc:  # noqa: BLE001 - never lose the maintenance loop
                         self.db.event("maintenance_error", {}, error=type(exc).__name__)
@@ -973,19 +997,19 @@ class LocalMaster:
         renewals: ThreadPoolExecutor | None,
         retry_at: dict[tuple[str, bool], float],
         pending: set[Future[None]],
-        first_future: float | None = None,
+        reconciling: bool = False,
     ) -> float:
         # Fence *all* newly due leases in one write transaction before any I/O.
         now = self.clock()
         due = """NOT release_requested AND NOT device_released AND
             (billing_unit!='NONE' OR rate_per_hour>0 OR ownership!='attached') AND
-            min(stop_by,coalesce(keep_warm_until,stop_by)) BETWEEN ?1 AND ?2"""
-        args = (first_future if first_future is not None else -math.inf, now)
+            min(stop_by,coalesce(keep_warm_until,stop_by)) <=?"""
+        args = (now,)
         if self.db.rows(f"SELECT 1 FROM device_leases WHERE {due} LIMIT 1", *args):
             with self.db.transaction() as c:
                 for d in c.execute(f"SELECT * FROM device_leases WHERE {due}", args).fetchall():
                     self._release_intent(c, d, "DEADLINE")
-                    if first_future is not None:
+                    if reconciling:
                         retry_at[d["device_lease_id"], True] = 0
                 retire_unstarted(c, now)
 
@@ -1009,7 +1033,7 @@ class LocalMaster:
         for row in sorted(self.leases(), key=lambda d: (not d["release_requested"], d["stop_by"])):
             did = row["device_lease_id"]
             release = bool(row["release_requested"])
-            if first_future is not None and release and (did, True) not in retry_at:
+            if reconciling and release and (did, True) not in retry_at:
                 continue
             if not release:
                 remaining = min(row["stop_by"], row["keep_warm_until"] or row["stop_by"]) - now
@@ -1073,6 +1097,10 @@ class LocalMaster:
     def _attempt_round(self, q: Json) -> None:
         run, grant_id = q["run_id"], q["grant_id"]
         grant = self.db.one(GRANT, grant_id)
+        if grant["expires_at"] is not None and grant["expires_at"] <= self.clock():
+            with self.db.transaction() as c:
+                acquisition.expire(c, self.clock())
+            return
         raw, parent, reuse_device = q["spec_json"], q["parent_run_id"], q["reuse_device"]
         spec = TaskSpec.parse(json.loads(raw))
         files = self.files(grant, spec)
@@ -1180,7 +1208,7 @@ class LocalMaster:
                     ):
                         raise StaleLease()
                     try:
-                        admit(c, g, offer, 0)
+                        admit(c, g, offer, 0, now=self.clock())
                     except BudgetExceeded as exc:
                         if isinstance(exc, BalanceBelowFloor) and q["tried_json"] != "[]":
                             raise
@@ -1196,7 +1224,7 @@ class LocalMaster:
                     )
                 else:
                     try:
-                        worst = admit(c, g, offer, spec.duration_s)
+                        worst = admit(c, g, offer, spec.duration_s, now=self.clock())
                         self._check_new(c, g, stop)
                     except ConcurrencyLimit as exc:
                         if later_warm:
@@ -1343,6 +1371,7 @@ class LocalMaster:
                     span("dispatch"),
                     transport_guard(partial(self._cancelled, did, gen, tid)),
                 ):
+                    observed_at = self.clock()
                     result = self.compute[offer.provider_id].ensure(
                         did, assignment, deadline, stop, device
                     )
@@ -1369,7 +1398,23 @@ class LocalMaster:
                     )
                 self.db.event("pending_verify", self.db.one(TASK, run))
                 return
-            if not self.activate(did, gen, result.backend_ref, asdict(result.offer)):
+            if not self.activate(
+                did, gen, result.backend_ref, asdict(result.offer), observed_at=observed_at
+            ):
+                # An ACK can race a confirmed release. Only a new inventory read
+                # can distinguish an old ACK from a genuinely late allocation.
+                released = self.db.one(DEV, did)
+                if released["device_released"] and released["generation"] == gen:
+                    stamp = self.clock()
+                    try:
+                        for item in self.compute[offer.provider_id].inspect(did):
+                            if item.device_lease_id == did and item.generation in (None, gen):
+                                self.release(
+                                    did, "LATE_CREATE", gen, late_ref=item.backend_ref, observed_at=stamp
+                                )
+                                break
+                    except (OSError, subprocess.SubprocessError, OrchError) as exc:
+                        self.db.event("inventory_error", released, error=type(exc).__name__)
                 return
             self.db.event(
                 "dispatch",
@@ -1418,7 +1463,9 @@ class LocalMaster:
             except Exception as exc:  # noqa: BLE001 - each release has its own durable intent
                 self.db.event("reconcile_error", {"device_lease_id": did}, error=type(exc).__name__)
 
-    def activate(self, did: str, gen: int, backend: str, offer: Json) -> bool:
+    def activate(
+        self, did: str, gen: int, backend: str, offer: Json, *, observed_at: float | None = None
+    ) -> bool:
         frozen: set[tuple[str, int]] = set()
         with self.db.transaction() as c:
             d = c.execute(DEV, (did,)).fetchone()
@@ -1431,7 +1478,11 @@ class LocalMaster:
             ).fetchone()
             now = self.clock()
             if d["device_released"]:
-                frozen = acquisition.freeze_late(c, did, backend, now)
+                if observed_at is None:
+                    return False
+                frozen = acquisition.freeze_late(c, did, backend, now, observed_at=observed_at)
+                if not frozen:
+                    return False
             elif cancelled and not d["release_requested"]:
                 self._release_intent(c, d, "STOP")
             late = d["release_requested"] or cancelled or now >= d["stop_by"]
@@ -1549,6 +1600,7 @@ class LocalMaster:
         grant = c.execute(GRANT, (t["grant_id"],)).fetchone()
         if (
             grant["status"] != "active"
+            or (grant["expires_at"] is not None and grant["expires_at"] <= self.clock())
             or not policy(grant).allow_auto_resume
             or not recovery.eligible(c, t, grant["max_retries_per_run"])
             or c.execute("SELECT 1 FROM run_acquisitions WHERE parent_run_id=?", (run,)).fetchone()
@@ -1744,7 +1796,9 @@ class LocalMaster:
             ):
                 raise StaleLease()
             policy(g).check_duration(d["stop_by"] + seconds - d["created_at"])
-            extra = admit(c, g, replace(current, account_balance=fresh.account_balance), seconds)
+            extra = admit(
+                c, g, replace(current, account_balance=fresh.account_balance), seconds, now=self.clock()
+            )
             c.execute(
                 "UPDATE device_leases SET stop_by=stop_by+?,worst_case_cost=worst_case_cost+? "
                 "WHERE device_lease_id=?",
@@ -1803,76 +1857,74 @@ class LocalMaster:
     def request_stop(self, run: str, keep_device: bool = False) -> Callable[[], bool]:
         with self.db.transaction() as c:
             chain = acquisition.chain(c, run)
-            c.executemany(
-                "UPDATE run_acquisitions SET cancel_requested=1 WHERE run_id=?",
-                [(r,) for r in chain[:-1]],
-            )
-            run = chain[-1]
-            # The task pointer and cancellation must be read from the same journal update.
-            cancelled = c.execute(
+            lineage = json.dumps(chain)
+            c.execute(
                 """UPDATE run_acquisitions SET cancel_requested=1,next_attempt_at=NULL,
                 last_reason=CASE WHEN state='ended' THEN last_reason ELSE 'STOP' END,
-                state='ended' WHERE run_id=? RETURNING active_task_lease_id""",
-                (run,),
-            ).fetchone()
-            if cancelled:
-                if cancelled[0] is None:
-                    return lambda: True
-                t = c.execute(
-                    "SELECT * FROM task_leases WHERE run_id=? AND task_lease_id=?", (run, cancelled[0])
-                ).fetchone()
-            else:
-                t = c.execute(TASK, (run,)).fetchone()
-            if not t:
+                state='ended' WHERE run_id IN (SELECT value FROM json_each(?))""",
+                (lineage,),
+            )
+            leaf = chain[-1]
+            q = c.execute(acquisition.RUN, (leaf,)).fetchone()
+            t = c.execute(TASK, (leaf,)).fetchone()
+            if not q and not t:
                 raise OrchError("Unknown run")
+            active = q["active_task_lease_id"] if q else t["task_lease_id"]
+            if active:
+                c.execute(
+                    """UPDATE task_leases SET stop_requested=1,task_result='stopped',reason_code='STOP'
+                    WHERE task_lease_id=? AND reason_code='CAPACITY_UNAVAILABLE'""",
+                    (active,),
+                )
+            # An unbound HANDOFF_RETRY still owns its aborted generation. Conversely
+            # an old task pointer confers no rights over a newer occupant of that D.
+            owned = c.execute(
+                """SELECT d.*,t.task_lease_id,t.phase AS task_phase,t.spec_json
+                FROM device_leases d JOIN task_leases t USING(device_lease_id,generation)
+                WHERE t.run_id IN (SELECT value FROM json_each(?)) AND NOT d.device_released
+                ORDER BY t.task_lease_id IS ? DESC""",
+                (lineage, active),
+            ).fetchall()
             if (
-                len(chain) > 1
+                not owned
+                and len(chain) == 1
+                and active
+                and t
                 and t["generation"] != c.execute(DEV, (t["device_lease_id"],)).fetchone()["generation"]
             ):
-                return lambda: True
-            # Persist cancellation even in the gap between a capacity failure and fallback.
-            c.execute(
-                """UPDATE task_leases SET stop_requested=1,
-                task_result=CASE WHEN reason_code='CAPACITY_UNAVAILABLE' THEN 'stopped' ELSE task_result END,
-                reason_code=CASE WHEN reason_code='CAPACITY_UNAVAILABLE' THEN 'STOP' ELSE reason_code END
-                WHERE task_lease_id=? AND (phase!='ended' OR reason_code='CAPACITY_UNAVAILABLE')""",
-                (t["task_lease_id"],),
-            )
-            graceful = False
-            if keep_device:
-                d = c.execute(DEV, (t["device_lease_id"],)).fetchone()
-                if t["generation"] != d["generation"]:
-                    raise StaleLease()
+                raise StaleLease()
+            releases = []
+            graceful = None
+            for d in owned:
+                fence = (d["device_lease_id"], d["generation"])
                 if (
-                    d["reusable"]
+                    keep_device
+                    and d["task_lease_id"] == active
+                    and d["reusable"]
                     and d["phase"] == "active"
                     and d["stop_by"] > self.clock()
                     and (
                         (d["keep_warm_until"] or 0) > self.clock()
-                        or (t["phase"] != "ended" and json.loads(t["spec_json"])["keep_warm_s"] > 0)
+                        or (d["task_phase"] != "ended" and json.loads(d["spec_json"])["keep_warm_s"] > 0)
                     )
                 ):
-                    graceful = True
-            if not graceful:
-                c.execute(
-                    """UPDATE task_leases SET phase='ended',task_result='stopped',reason_code='STOP',
-                    token_revoked=1,ended_at=?,log_gap=(receipt_ref IS NULL OR log_gap)
-                    WHERE task_lease_id=? AND phase!='ended'""",
-                    (self.clock(), t["task_lease_id"]),
-                )
-                c.execute(
-                    """UPDATE device_leases SET release_requested=1,phase='releasing',
-                    release_reason=coalesce(release_reason,'STOP'),keep_warm_until=NULL
-                    WHERE device_lease_id=? AND generation=? AND NOT device_released""",
-                    (t["device_lease_id"], t["generation"]),
-                )
-                retire_unstarted(c, self.clock())
+                    graceful = fence
+                    c.execute(
+                        "UPDATE task_leases SET stop_requested=1 WHERE task_lease_id=? AND phase!='ended'",
+                        (active,),
+                    )
+                else:
+                    self._release_intent(c, d, "STOP")
+                    releases.append(fence)
+            retire_unstarted(c, self.clock())
 
         def cleanup() -> bool:
             if graceful:
-                self._control(t["device_lease_id"], t["generation"])
-                return False
-            return self.release(t["device_lease_id"], "STOP", t["generation"])
+                self._control(*graceful)
+            clean = graceful is None
+            for did, gen in releases:
+                clean = self.release(did, "STOP", gen) and clean
+            return clean
 
         return cleanup
 
@@ -1883,7 +1935,7 @@ class LocalMaster:
         c.execute(
             """UPDATE device_leases SET release_requested=1,device_released=0,phase='releasing',
             last_seen_at=CASE WHEN backend_ref IS NOT NULL AND coalesce(release_reason,?)!='AGENT_LOST'
-              THEN max(coalesce(last_seen_at,0),min(?,stop_by)) ELSE last_seen_at END,
+              THEN max(coalesce(last_seen_at,0),?) ELSE last_seen_at END,
             release_reason=coalesce(release_reason,?),keep_warm_until=NULL WHERE device_lease_id=?""",
             (reason, self.clock(), reason, did),
         )
@@ -1912,11 +1964,18 @@ class LocalMaster:
         generation: int | None = None,
         *,
         late_ref: str | None = None,
+        observed_at: float | None = None,
         deadline_at: float | None = None,
         busy: bool = False,
     ) -> bool:
         cleanup = self.request_release(
-            did, reason, generation, late_ref=late_ref, deadline_at=deadline_at, busy=busy
+            did,
+            reason,
+            generation,
+            late_ref=late_ref,
+            observed_at=observed_at,
+            deadline_at=deadline_at,
+            busy=busy,
         )
         return cleanup()
 
@@ -1927,6 +1986,7 @@ class LocalMaster:
         generation: int | None = None,
         *,
         late_ref: str | None = None,
+        observed_at: float | None = None,
         deadline_at: float | None = None,
         busy: bool = False,
     ) -> Callable[[], bool]:
@@ -1943,7 +2003,11 @@ class LocalMaster:
             if d["device_released"] and late_ref is None:
                 return lambda: True
             if late_ref is not None and d["device_released"]:
-                frozen = acquisition.freeze_late(c, did, late_ref, self.clock())
+                if observed_at is None:
+                    return lambda: False
+                frozen = acquisition.freeze_late(c, did, late_ref, self.clock(), observed_at=observed_at)
+                if not frozen:
+                    return lambda: False
             self._release_intent(c, d, reason, busy)
             if not d["ensure_started"] and d["creation_state"] == "UNKNOWN" and late_ref is None:
                 retire_unstarted(c, self.clock())
@@ -2092,7 +2156,7 @@ class LocalMaster:
                 raise TimeoutError
             json.dumps(asdict(h), allow_nan=False)
             if h.free_disk_gb is not None and h.free_disk_gb < floor:
-                h = replace(h, healthy=False, reason="DISK")
+                h = replace(h, healthy=False, reason="DISK_LOW")
         except Exception:  # noqa: BLE001 - transport uncertainty does not diagnose GPU failure
             h = HealthResult(False, "PROBE_UNCERTAIN")
         self.diag.emit(
@@ -2183,7 +2247,7 @@ class LocalMaster:
                 self._release_intent(
                     c,
                     c.execute(DEV, (did,)).fetchone(),
-                    "DEVICE_UNHEALTHY" if not health.healthy else "DEADLINE",
+                    retirement(health) if not health.healthy else "DEADLINE",
                 )
         if retry:
             self.diag.emit("dispatch", "WARN", device=did, generation=gen, error_code="HANDOFF_RETRY")
@@ -2241,31 +2305,24 @@ class LocalMaster:
                         (t["task_lease_id"],),
                     )
                 else:
+                    retire_reason = retirement(health) if health and not health.healthy else None
                     if health:
                         self._record_health(c, did, health)
-                        if (
-                            not health.healthy
-                            and health.reason not in ("PROBE_UNCERTAIN", "UNREACHABLE")
-                            and reason == "EXIT_NONZERO"
-                        ):
-                            reason = "DEVICE_UNHEALTHY"
+                    if retire_reason == "DEVICE_UNHEALTHY" and reason == "EXIT_NONZERO":
+                        reason = retire_reason
                     c.execute(
                         """UPDATE task_leases SET phase='ended',task_result=?,reason_code=?,token_revoked=1,
                         ended_at=?,log_gap=(receipt_ref IS NULL OR log_gap),outputs_json=? WHERE task_lease_id=?""",
                         (result, reason, now, json.dumps(outputs), t["task_lease_id"]),
                     )
-                    recovery.record(c, t, d, result, reason, current)
+                    recovery.record(c, t, d, result, reason, current, retirement=retire_reason)
                     if eligible and health and health.healthy:
                         c.execute(
                             "UPDATE device_leases SET phase='active',keep_warm_until=? WHERE device_lease_id=?",
                             (until, did),
                         )
                         return
-                    release_reason = (
-                        "DEVICE_UNHEALTHY" if health and not health.healthy else reason or "COMPLETE"
-                    )
-                    if health and health.reason in ("PROBE_UNCERTAIN", "UNREACHABLE"):
-                        release_reason = health.reason
+                    release_reason = retire_reason or reason or "COMPLETE"
                     self._release_intent(c, c.execute(DEV, (did,)).fetchone(), release_reason)
                     break
             health = self._health(d, deep=result == "failed")
@@ -2399,25 +2456,52 @@ class LocalMaster:
 
     @scoped
     def reconcile(self, now: float | None = None, *, dispatch_due: bool = False) -> None:
-        first_future = None
+        initial_deadline = None
         if now is None:
-            first_future = self.db.one(
+            initial_deadline = self.db.one(
                 """SELECT min(min(stop_by,coalesce(keep_warm_until,stop_by))) AS due
                 FROM device_leases WHERE NOT release_requested AND NOT device_released
-                AND (ownership!='attached' OR billing_unit!='NONE' OR rate_per_hour>0)
-                AND min(stop_by,coalesce(keep_warm_until,stop_by))>?""",
-                self.clock(),
+                AND (ownership!='attached' OR billing_unit!='NONE' OR rate_per_hour>0)""",
             )["due"]
-        if first_future is None:
+        if initial_deadline is None:
             self._reconcile(now, dispatch_due)
         else:
-            with self._maintenance(first_future=first_future):
+            with self._maintenance(initial_deadline=initial_deadline):
                 self._reconcile(now, dispatch_due)
+
+    def _expire_unknown(self, did: str, gen: int, now: float) -> None:
+        # Never infer absence from an inconclusive inventory. Fence the
+        # original generation before cleanup, with no speculative successor.
+        with self.db.transaction() as c:
+            d = c.execute(DEV, (did,)).fetchone()
+            if d["generation"] != gen or d["release_requested"] or d["device_released"]:
+                return
+            t = c.execute(
+                "SELECT * FROM task_leases WHERE device_lease_id=? AND generation=?", (did, gen)
+            ).fetchone()
+            if not t or t["receipt_ref"] or t["phase"] == "ended":
+                return
+            if d["phase"] == "acquiring":
+                if now < d["create_by"] + d["visibility_grace_s"]:
+                    return
+                reason = "CREATE_EXPIRED"
+            elif t["phase"] == "running":
+                timeout = (
+                    json.loads(t["spec_json"]).get("heartbeat_timeout_s") or self.heartbeat_timeout_s
+                )
+                if now - (t["last_heartbeat_at"] or t["started_at"] or t["created_at"]) < timeout:
+                    return
+                reason = "AGENT_LOST"
+            else:
+                return
+            self._release_intent(c, d, reason)
+        self.release(did, reason, gen)
 
     def _reconcile(self, now: float | None, dispatch_due: bool) -> None:
         fixed = now
         now = self.clock() if fixed is None else fixed
         inventories: dict[str, dict[str, InspectResult]] = {}
+        observed: dict[str, float] = {}
         failures: dict[str, Exception] = {}
         frozen: set[tuple[str, int]] = set()
 
@@ -2427,6 +2511,7 @@ class LocalMaster:
             if provider_id not in inventories:
                 try:
                     provider = self.compute[provider_id]
+                    observed[provider_id] = self.clock()
                     if verify_until is None:
                         rows = provider.inspect(None)
                     else:
@@ -2444,18 +2529,22 @@ class LocalMaster:
                         for item in rows:
                             if c.execute(
                                 """SELECT 1 FROM device_leases WHERE device_lease_id=?
-                                AND provider_id=? AND device_released""",
-                                (item.device_lease_id, provider_id),
+                                AND provider_id=? AND device_released AND generation=coalesce(?,generation)""",
+                                (item.device_lease_id, provider_id, item.generation),
                             ).fetchone():
                                 affected.update(
                                     acquisition.freeze_late(
-                                        c, item.device_lease_id, item.backend_ref, self.clock()
+                                        c,
+                                        item.device_lease_id,
+                                        item.backend_ref,
+                                        self.clock(),
+                                        observed_at=observed[provider_id],
                                     )
                                 )
                         c.executemany(
                             """UPDATE device_leases SET creation_state='OBSERVED'
                             WHERE device_lease_id=? AND provider_id=? AND generation=coalesce(?, generation)
-                              AND creation_state!='OBSERVED'""",
+                              AND NOT device_released AND creation_state!='OBSERVED'""",
                             [(row.device_lease_id, provider_id, row.generation) for row in rows],
                         )
                     frozen.update(affected)
@@ -2599,17 +2688,7 @@ class LocalMaster:
                 except Exception:
                     if release_if_due(d):
                         continue
-                    task = self.db.one(
-                        "SELECT * FROM task_leases WHERE device_lease_id=? AND generation=?", did, gen
-                    )
-                    if task["phase"] in ("running", "finalizing"):
-                        timeout = (
-                            json.loads(task["spec_json"]).get("heartbeat_timeout_s")
-                            or self.heartbeat_timeout_s
-                        )
-                        last = task["last_heartbeat_at"] or task["started_at"] or task["created_at"]
-                        if now - last > timeout:
-                            self.finish(d, "lost", now, heartbeat_cutoff=now - timeout)
+                    self._expire_unknown(did, gen, now)
                     raise
                 if release_if_due(d):
                     continue
@@ -2640,9 +2719,16 @@ class LocalMaster:
                         self.release(did, "CREATE_EXPIRED", gen)
                     continue
                 if item.state == "unknown":
+                    self._expire_unknown(did, gen, now)
                     continue
-                if d["phase"] == "acquiring":
-                    self.activate(did, gen, item.backend_ref, json.loads(d["spec_requested_json"]))
+                if d["phase"] == "acquiring" and not self.activate(
+                    did,
+                    gen,
+                    item.backend_ref,
+                    json.loads(d["spec_requested_json"]),
+                    observed_at=observed[d["provider_id"]],
+                ):
+                    continue
                 with self.db.transaction() as c:
                     c.execute(
                         """UPDATE device_leases SET last_seen_at=max(coalesce(last_seen_at,0),?),
@@ -2760,9 +2846,17 @@ class LocalMaster:
                 due = min(due, q["acquire_by"])
             if runs is not None or due > now:
                 interval = min(interval, max(0.0, due - now))
-        verify = self.db.one("SELECT min(verify_until) AS due FROM task_leases WHERE phase!='ended'")[
-            "due"
-        ]
+        verify = self.db.one(
+            """SELECT min(CASE
+                WHEN t.verify_until IS NOT NULL THEN t.verify_until
+                WHEN d.phase='acquiring' THEN d.create_by+d.visibility_grace_s
+                WHEN t.phase='running' THEN coalesce(t.last_heartbeat_at,t.started_at,t.created_at)
+                    + coalesce(json_extract(t.spec_json,'$.heartbeat_timeout_s'),?)
+                END) AS due
+            FROM task_leases t JOIN device_leases d USING(device_lease_id,generation)
+            WHERE t.phase!='ended' AND NOT d.release_requested""",
+            self.heartbeat_timeout_s,
+        )["due"]
         if verify is not None:
             interval = min(interval, max(0.0, verify - now))
         return probe_delay(self.db, now, interval)

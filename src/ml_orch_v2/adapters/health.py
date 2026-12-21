@@ -4,6 +4,7 @@ import inspect
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -69,10 +70,21 @@ def probe(
     except (FileNotFoundError, subprocess.CalledProcessError):
         return free, False
     rows = [r for r in result.splitlines() if r.strip()]
+
+    def matches(row: str) -> bool:
+        index, _, name = row.partition(",")
+        if not index.strip().isdigit() or not name.strip():
+            return False
+        model = hardware.casefold().strip()
+        if model in ("gpu", "cuda", "nvidia"):
+            return True
+        aliases = ("g4", "rtx pro 6000") if model == "g4" else (model,)
+        return any(re.search(r"\b" + re.escape(alias) + r"\b", name.casefold()) for alias in aliases)
+
     if (
         not rows
         or "ERR!" in result.upper()
-        or any(not r.partition(",")[0].strip().isdigit() for r in rows)
+        or not all(matches(row) for row in rows)
         or (visible and len(rows) != len(visible.split(",")))
     ):
         return free, False
@@ -85,7 +97,7 @@ def probe(
 
 
 def source(path: str, hardware: str, gpus: tuple[int, ...] | None, deep: bool) -> str:
-    return f"""import os,shutil,subprocess,sys,json
+    return f"""import os,re,shutil,subprocess,sys,json,time
 TPU_PREFIXES={TPU_PREFIXES!r}
 CUDA={CUDA!r}
 {inspect.getsource(probe)}

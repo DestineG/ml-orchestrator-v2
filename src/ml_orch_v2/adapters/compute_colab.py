@@ -416,6 +416,8 @@ class ColabAdapter(DetachedLease):
             else:
                 if not (slot / "active").exists():
                     continue
+                if int(slot.name) >= 2:
+                    status = "unknown"
                 gone = slot / "absent"
                 if not gone.exists():
                     gone.touch()

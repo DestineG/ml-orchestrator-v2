@@ -71,6 +71,7 @@ def test_late_history_fences_replacement_while_ensure_is_blocked(tmp_path, monke
             assert q["state"] == "ended" and q["cancel_requested"]
             assert peer.db.one(TASK, run)["token_revoked"]
         finally:
+            clock.now += 1
             ack.set()
         assert future.result()["phase"] == "ended"
     assert new not in cloud.allocations and peer.db.one(DEV, new)["device_released"]
@@ -83,8 +84,9 @@ def test_late_history_fences_replacement_while_ensure_is_blocked(tmp_path, monke
 
 
 def test_late_history_without_active_task_and_trigger_fence(tmp_path, monkeypatch):
-    m, cloud, _ = setup_cloud(tmp_path)
+    m, cloud, clock = setup_cloud(tmp_path)
     run = m.submit("g", SPEC)["run"]
+    clock.now += 1
     cloud.late_create(cloud.calls[0][0])
     monkeypatch.setattr(cloud, "release", lambda *a: ReleaseResult(False))
     m.reconcile()
@@ -169,12 +171,13 @@ def test_same_device_release_overtakes_blocked_oauth(tmp_path, monkeypatch):
 
 
 def test_one_reconcile_reaps_late_device_and_running_replacement(tmp_path):
-    m, cloud, _ = setup_cloud(tmp_path)
+    m, cloud, clock = setup_cloud(tmp_path)
     cloud.faults["H100"] = "running"
     task = m.submit("g", PAIR)
     (old, first), (live, second) = cloud.calls
     assert (first, second) == ("G4", "H100")
     assert task["device_lease"] == live and task["phase"] == "running"
+    clock.now += 1
     cloud.late_create(old)
     assert set(cloud.allocations) == {old, live}
     m.reconcile()
