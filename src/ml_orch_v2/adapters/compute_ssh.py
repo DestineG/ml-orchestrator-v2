@@ -118,24 +118,26 @@ class SSHAdapter(DetachedLease):
                     raise CapacityBusy("GPU slot occupied")
                 if reuse_device and (
                     reuse_device != did
-                    or self.state(slot.parent / str(int(slot.name) - 1)) != "finished"
+                    or not (slot.parent / str(int(slot.name) - 1) / "aborted").exists()
+                    and self.state(slot.parent / str(int(slot.name) - 1)) != "finished"
                 ):
                     raise CapacityUnavailable("slot not clean")
                 if (slot.parent / "release").exists():
                     raise CapacityUnavailable("released")
                 write_marker(owner, spec.fence)
-                try:
-                    self.start(slot, spec, stop_by, self.gpus)
-                finally:
-                    # A dropped acknowledgement still requires a remote inventory check.
-                    mark(slot, did)
+            try:
+                self.start(slot, spec, stop_by, self.gpus, create_by=create_by)
+            finally:
+                with slot_lock(slot.parent):
+                    if not (slot.parent / "release").exists():
+                        mark(slot, did)
         return EnsureResult(did, self.offer)
 
     def inspect(self, device_lease_id: str | None = None) -> list[InspectResult]:
         return [
             InspectResult(s.parent.name, s.parent.name, self.state(s), generation=int(s.name))
             for s in slots(self.root, device_lease_id)
-            if (s / "active").exists()
+            if (s / "active").exists() or int(s.name) > 1
         ]
 
     def release(self, device_lease_id: str, backend_ref: str | None = None) -> ReleaseResult:
@@ -158,6 +160,10 @@ root.mkdir(parents=True,exist_ok=True)
 (root/'release').touch()
 for slot in root.iterdir():
     if not slot.name.isdecimal(): continue
+    guard=(slot/'.boot.lock').open('a')
+    if os.name!='nt':
+        import fcntl
+        fcntl.flock(guard,fcntl.LOCK_EX)
     for marker in ('child_pgid','pid'):
         try:
             pid=int((slot/marker).read_text())

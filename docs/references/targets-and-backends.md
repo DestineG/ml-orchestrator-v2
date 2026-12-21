@@ -70,3 +70,6 @@ transfer_timeout_s = 300.0
 | `TaskSpec` | `download_workers` / `input_stall_s` | `4` (1–16) / `120` | Parallel input staging and per-stream stall timeout |
 | `TaskSpec` | `retry_backoff_s` / `final_ckpt_grace_s` | `[1,2,4,8,16]` / `30` | Transfer retry schedule & non-zero exit checkpoint drain grace |
 | `TaskSpec` | `heartbeat_interval_s` / `checkpoint_keep` | `15` / `3` | Heartbeat cadence and retained checkpoint count (pinned preserved) |
+
+### Warm slots
+A failed trainer can leave a reusable slot healthy. Set `keep_warm_s` within the grant window. The master waits for cleanup, checks disk and GPU visibility and, after a failed task, tests a small CUDA allocation in an isolated process. CPU and TPU targets skip CUDA. Slurm requires a reusable job with `srun --overlap`. SSH retries exit 255 twice under a per-generation launch lock. An uncertain launch remains under observation until the trainer is found or a locked abort proves it never started.

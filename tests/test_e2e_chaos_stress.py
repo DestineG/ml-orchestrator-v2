@@ -70,7 +70,13 @@ def test_cli_real_lifecycle(tmp_path):
     prefix = ["ml-orch-v2", "--json", "--root", str(state)]
 
     def cli(*args):
-        p = subprocess.run([*prefix, *args], capture_output=True, timeout=40, check=False)
+        p = subprocess.run(
+            [*prefix, *args],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            capture_output=True,
+            timeout=40,
+            check=False,
+        )
         assert p.returncode == 0, (p.stdout, p.stderr)
         response = json.loads(p.stdout)
         assert response["v"] == 1 and response["ok"] and not response["error"]
@@ -126,7 +132,9 @@ def test_cli_real_lifecycle(tmp_path):
     # Keep a synchronous caller waiting while sibling CLIs extend and stop its running task.
     spec = job("import time; print('active',flush=True); time.sleep(20)")
     with subprocess.Popen(
-        [*prefix, "run", "submit", "g", json.dumps(spec)], stdout=subprocess.PIPE
+        [*prefix, "run", "submit", "g", json.dumps(spec)],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        stdout=subprocess.PIPE,
     ) as owner:
         try:
 
@@ -166,6 +174,7 @@ def rpc(tmp_path):
     replies = Queue()
     with subprocess.Popen(
         ["ml-orch-v2-mcp", "--root", str(tmp_path)],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -473,7 +482,11 @@ local=m.compute["local"]
 spec=TaskSpec((sys.executable,"-c","pass"))
 """
     p = subprocess.run(
-        [PY, "-c", setup + program, str(tmp_path)], capture_output=True, check=False, timeout=25
+        [PY, "-c", setup + program, str(tmp_path)],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        capture_output=True,
+        check=False,
+        timeout=25,
     )
     assert p.returncode == expected, p.stderr
 
@@ -870,6 +883,7 @@ def test_remote_missing_output_preserves_later_files_and_clean_agent_exit(tmp_pa
         # Run the standalone supervisor with the actual detached assignment.
         proc = subprocess.run(
             [PY, "-I", AGENT],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             check=False,
             cwd=slot,
             input=json.dumps(assignment_from_stdin(input)),
@@ -917,7 +931,12 @@ from pathlib import Path
 from ml_orch_v2.agent.node_agent import Agent
 Agent({'fence':'d:1:t','access_plan':{'stores':[{'namespace':'out'}]},'task':{'receipt_grace_s':0.15},'stop_by':time.time()+600},Path(sys.argv[1])).guard()
 """
-    proc = subprocess.run([PY, "-c", script, str(slot)], check=False, timeout=4)
+    proc = subprocess.run(
+        [PY, "-c", script, str(slot)],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        check=False,
+        timeout=4,
+    )
     assert proc.returncode == 1 and (slot / "lost").is_file()
     assert (slot / "sandbox/control/STOP").is_file()
 
@@ -928,6 +947,7 @@ def test_cli_attribute_error_is_json(tmp_path):
     )
     proc = subprocess.run(
         ["ml-orch-v2", "--root", str(tmp_path), "--json", "events"],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         check=False,
         capture_output=True,
         text=True,

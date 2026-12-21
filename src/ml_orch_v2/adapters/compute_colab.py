@@ -15,6 +15,7 @@ from ..types import (
     EnsureResult,
     EnsureSpec,
     HardwareNeeds,
+    HealthResult,
     InspectResult,
     Offer,
     PendingVerify,
@@ -187,6 +188,34 @@ class ColabAdapter(DetachedLease):
                 raise OSError("unrecognized Colab sessions output")
         return names
 
+    def warm_sessions(self) -> set[str]:
+        for delay in (0, 2, 4):
+            if delay:
+                time.sleep(delay)
+            try:
+                return self.sessions()
+            except (OSError, subprocess.SubprocessError):
+                if delay == 4:
+                    raise
+        raise OSError("sessions unavailable")
+
+    def health_check(
+        self,
+        device_lease_id: str,
+        *,
+        hardware: str = "",
+        min_free_disk_gb: float = 0.0,
+        deep: bool = False,
+    ) -> HealthResult:
+        try:
+            if device_lease_id in self.warm_sessions():
+                return super().health_check(
+                    device_lease_id, hardware=hardware, min_free_disk_gb=min_free_disk_gb, deep=deep
+                )
+        except Exception:  # noqa: BLE001 - unknown session health
+            return HealthResult(False, "UNHEALTHY", checked_at=time.time())
+        return HealthResult(False, "UNHEALTHY", checked_at=time.time())
+
     def ensure(
         self,
         device_lease_id: str,
@@ -215,19 +244,20 @@ class ColabAdapter(DetachedLease):
             old_endpoint, endpoint = previous / "endpoint", slot / "endpoint"
             try:
                 if (
-                    not (previous / "active").exists()
-                    or did not in self.sessions()
+                    not ((previous / "active").exists() or (previous / "aborted").exists())
+                    or did not in self.warm_sessions()
                     or (
                         old_endpoint.exists()
                         and endpoint.exists()
                         and old_endpoint.read_text() != endpoint.read_text()
                     )
-                    or self.state(previous) != "finished"
+                    or not (previous / "aborted").exists()
+                    and self.state(previous) != "finished"
                 ):
                     raise CapacityUnavailable("Colab session absent or not clean")
             except (OSError, subprocess.SubprocessError) as exc:
                 (slot / "pending").unlink(missing_ok=True)
-                raise CapacityUnavailable("cannot verify warm session") from exc
+                raise PendingVerify(name) from exc
             except CapacityUnavailable:
                 (slot / "pending").unlink(missing_ok=True)
                 raise
@@ -261,7 +291,9 @@ class ColabAdapter(DetachedLease):
                 )
                 unexpected_out = any(
                     line.strip()
-                    and not line.strip().lower().startswith(("[colab]", "error:", "create failed:", "creation failed:"))
+                    and not line.strip()
+                    .lower()
+                    .startswith(("[colab]", "error:", "create failed:", "creation failed:"))
                     and not re.search(refusal_re, line, re.IGNORECASE)
                     for line in out_clean.splitlines()
                 )
@@ -291,14 +323,15 @@ class ColabAdapter(DetachedLease):
             failure = None
             if not (slot.parent / "release").exists() and time.time() < stop_by:
                 try:
-                    self.start(slot, spec, stop_by)
+                    self.start(slot, spec, stop_by, create_by=create_by)
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                     failure = exc
             with slot_lock(slot.parent):
                 mark(slot, name)
                 late = (slot.parent / "release").exists() or time.time() >= stop_by
             if late:
-                self.release(did, name)
+                if gen == 1:
+                    self.release(did, name)
                 raise PendingVerify(name)
             if failure is not None:
                 # Loss of the SSH acknowledgement does not prove the agent failed.
@@ -307,7 +340,8 @@ class ColabAdapter(DetachedLease):
                 except (OSError, subprocess.SubprocessError):
                     raise PendingVerify(name) from failure
                 if state not in ("running", "finished"):
-                    self.release(did, name)
+                    if gen == 1:
+                        self.release(did, name)
                     raise PendingVerify(name) from failure
         return EnsureResult(name, spec.offer)
 
@@ -323,8 +357,8 @@ class ColabAdapter(DetachedLease):
         ], "root@" + name
 
     def inspect(self, device_lease_id: str | None = None) -> list[InspectResult]:
-        sessions = self.sessions()
         known = slots(self.root, device_lease_id)
+        sessions = self.warm_sessions() if any(int(s.name) > 1 for s in known) else self.sessions()
         for slot in known:
             if slot.parent.name in sessions:
                 (slot / "absent").unlink(missing_ok=True)
@@ -337,7 +371,7 @@ class ColabAdapter(DetachedLease):
         for slot in known:
             did = slot.parent.name
             status = "running"
-            if did in sessions and not (slot / "active").exists():
+            if did in sessions and int(slot.name) == 1 and not (slot / "active").exists():
                 if not (slot / "uncertain").exists() and pending(slot):
                     continue
                 with slot_lock(slot.parent):
@@ -349,6 +383,9 @@ class ColabAdapter(DetachedLease):
             elif did in sessions:
                 try:
                     status = self.state(slot)
+                    if status in ("running", "finished") and not (slot / "active").exists():
+                        with slot_lock(slot.parent):
+                            mark(slot, "orch-" + did)
                 except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
                     status = "unknown"
             else:

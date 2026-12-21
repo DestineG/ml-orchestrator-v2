@@ -19,7 +19,15 @@ from urllib.parse import urlsplit
 
 from ..agent.node_agent import lock_agent
 from ..diagnostics import span
-from ..types import CapacityUnavailable, EnsureSpec, Json, PendingVerify
+from ..types import (
+    CapacityUnavailable,
+    EnsureSpec,
+    HealthResult,
+    Json,
+    PendingVerify,
+    WarmHandoffUnstarted,
+)
+from . import health
 from .compute_local import AGENT, control
 
 
@@ -89,6 +97,7 @@ def run(
                     capture_output=True,
                     timeout=timeout,
                     pass_fds=(fd.fileno(),),
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     check=False,
                 )
         return subprocess.run(
@@ -300,12 +309,27 @@ with tempfile.NamedTemporaryFile(dir=".",suffix=".py",delete_on_close=False) as 
         with boot:
             rc=subprocess.run([sys.executable,"-I",source.name],cwd=slot,input=data,stderr=boot,creationflags=flags).returncode
         if rc or not listener or not (slot/"clean").exists(): sys.exit(rc)
-        slot=slot.parent/str(int(slot.name)+1)
-        with listener.accept() as conn:
-            data=conn.recv_bytes()
-            if (slot.parent/"release").exists() or json.loads(data)["fence"]!=(slot/"task").read_text():
-                raise SystemExit(1)
-            conn.send_bytes(b"ok")
+        while True:
+            with listener.accept() as conn, (slot.parent/".lock").open("a+b") as lock:
+                data=conn.recv_bytes()
+                if os.name=="nt":
+                    import msvcrt
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(),msvcrt.LK_LOCK,1)
+                else:
+                    import fcntl
+                    fcntl.flock(lock,fcntl.LOCK_EX)
+                did,generation,task=json.loads(data)["fence"].split(":")
+                target=slot.parent/str(int(generation))
+                if (slot.parent/"release").exists(): raise SystemExit(1)
+                if (int(generation)<=int(slot.name) or (target/"aborted").exists()
+                    or json.loads(data)["fence"]!=(target/"task").read_text()):
+                    continue
+                (target/"accepted").touch()
+                slot=target
+                try: conn.send_bytes(b"ok")
+                except OSError: pass
+                break
 ML_ORCH_AGENT
 """)
     script.assignment = batch_assignment(slot, spec, stop_by)
@@ -326,6 +350,24 @@ os.umask(0o077)
 root=Path({remote_root!r}).expanduser().resolve()/{slot.parent.name!r}
 slot=root/{slot.name!r}
 slot.mkdir(parents=True,exist_ok=True)
+guard=(slot/'.boot.lock').open('a')
+fcntl.flock(guard,fcntl.LOCK_EX)
+if (root/'release').exists() or (slot/'aborted').exists() or time.time()>={stop_by!r}: sys.exit(1)
+fence=slot/'fence'
+if fence.exists() and fence.read_text()!={spec.fence!r}: sys.exit(1)
+def started():
+    if fence.exists():
+        print('ALREADY_STARTED')
+        sys.exit(0)
+    sys.exit(3)
+if (slot/'clean').exists(): started()
+if (slot/'alive').exists():
+    with (slot/'alive').open('r+b') as marker:
+        try: fcntl.flock(marker,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError: started()
+if any((slot/p).exists() for p in ('alive','pid','sandbox','launching')):
+    print('ALREADY_DEAD')
+    sys.exit(3)
 locks=[]
 for gpu in {gpus or ()!r}:
     lock_dir=Path.home()/'.ml-orch-v2'
@@ -333,13 +375,15 @@ for gpu in {gpus or ()!r}:
     locks.append((lock_dir/f'gpu-{{gpu}}').open('a'))
     fcntl.flock(locks[-1],fcntl.LOCK_EX|fcntl.LOCK_NB)
 if (root/'release').exists() or time.time()>={stop_by!r}: sys.exit(1)
+fence.write_text({spec.fence!r})
+(slot/'launching').touch()
 r,w=os.pipe()
 null=subprocess.DEVNULL
 try: boot=(slot/"agent_boot.log").open("ab")
 except OSError: boot=open(os.devnull,"ab")
 with boot:
     child=subprocess.Popen([sys.executable,'-I','-c',{AGENT.read_text(encoding="utf8")!r},str(r)],
-    cwd=slot,start_new_session=True,stdin=null,stdout=null,stderr=boot,
+    cwd=slot,start_new_session=True,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0),stdin=null,stdout=null,stderr=boot,
     pass_fds=(r,*(f.fileno() for f in locks)))
 os.close(r)
 (slot/'pid').write_text(str(child.pid))
@@ -373,7 +417,9 @@ class DetachedLease:
     def connection(self, did: str) -> tuple[list[str], str]:
         raise NotImplementedError
 
-    def execute(self, did: str, source: str) -> str:
+    def execute(
+        self, did: str, source: str, *, retry: bool = False, deadline: float | None = None
+    ) -> str:
         ssh, host = self.connection(did)
         command = [
             *ssh,
@@ -384,17 +430,103 @@ class DetachedLease:
             "-I",
             "-",
         ]
-        reply = invoke("ssh", self.runner, command, input=source, timeout=self.remote.control_timeout_s)
-        if reply.returncode:
-            raise OSError("remote control unavailable")
-        return reply.stdout.strip()
+        for delay in (0, 2, 4):
+            if deadline is not None and (
+                time.time() + delay >= deadline or (lease(self.root, did) / "release").exists()
+            ):
+                break
+            if delay:
+                time.sleep(delay)
+            timeout = self.remote.control_timeout_s
+            if deadline is not None:
+                timeout = min(timeout, deadline - time.time())
+                if timeout <= 0 or (lease(self.root, did) / "release").exists():
+                    break
+            reply = invoke("ssh", self.runner, command, input=source, timeout=timeout)
+            if not reply.returncode:
+                return reply.stdout.strip()
+            if not retry or reply.returncode != 255:
+                break
+        raise OSError("remote control unavailable")
 
     def start(
-        self, slot: Path, spec: EnsureSpec, stop_by: float, gpus: tuple[int, ...] | None = None
+        self,
+        slot: Path,
+        spec: EnsureSpec,
+        stop_by: float,
+        gpus: tuple[int, ...] | None = None,
+        *,
+        create_by: float | None = None,
     ) -> None:
-        self.execute(
-            slot.parent.name, bootstrap(slot, spec, stop_by, gpus, remote_root=self.remote.remote_root)
-        )
+        did = slot.parent.name
+        try:
+            self.execute(
+                did,
+                bootstrap(slot, spec, stop_by, gpus, remote_root=self.remote.remote_root),
+                retry=True,
+                deadline=min(create_by or stop_by, stop_by),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            if int(slot.name) == 1:
+                raise
+            try:
+                state = self.state(slot)
+                if state in ("running", "finished"):
+                    return
+                if state == "unstarted" and self.abort_unstarted(did, int(slot.name)):
+                    raise WarmHandoffUnstarted(did) from exc
+            except (OSError, subprocess.SubprocessError):
+                pass
+            raise PendingVerify(did) from exc
+
+    def abort_unstarted(self, device_lease_id: str, generation: int) -> bool:
+        if generation < 2:
+            return False
+        slot = lease(self.root, device_lease_id) / str(generation)
+        if (slot / "aborted").exists():
+            return True
+        try:
+            answer = self.execute(
+                device_lease_id,
+                f"""import fcntl,os
+from pathlib import Path
+os.umask(0o077)
+slot=Path({self.remote.remote_root!r}).expanduser()/{device_lease_id!r}/{str(generation)!r}
+slot.mkdir(exist_ok=True,parents=True)
+with (slot/'.boot.lock').open('a') as lock:
+    fcntl.flock(lock,fcntl.LOCK_EX)
+    if not any((slot/p).exists() for p in ('alive','pid','sandbox','clean','launching')):
+        (slot/'aborted').touch()
+        print('aborted')
+""",
+            )
+            if answer == "aborted":
+                slot.mkdir(parents=True, exist_ok=True)
+                (slot / "aborted").touch()
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return False
+
+    def health_check(
+        self,
+        device_lease_id: str,
+        *,
+        hardware: str = "",
+        min_free_disk_gb: float = 0.0,
+        deep: bool = False,
+    ) -> HealthResult:
+        try:
+            lease(self.root, device_lease_id)
+            source = health.source(
+                f"{self.remote.remote_root}/{device_lease_id}",
+                hardware,
+                getattr(self, "gpus", None),
+                deep,
+            )
+            return health.result(self.execute(device_lease_id, source, retry=True), min_free_disk_gb)
+        except Exception:  # noqa: BLE001 - probes fail closed
+            return health.failed()
 
     def send_control(self, did: str, gen: int, payload: Json) -> None:
         lease(self.root, did)
@@ -414,9 +546,11 @@ elif (slot/'alive').exists():
         try: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError: print('running')
         else: print('lost')
-else: print('lost')
+elif any((slot/p).exists() for p in ('pid','sandbox','launching')): print('lost')
+else: print('unstarted')
 """,
+            retry=True,
         )
-        if result not in ("running", "finished", "lost"):
+        if result not in ("running", "finished", "lost", "unstarted"):
             raise OSError("missing remote process state")
         return result

@@ -66,7 +66,8 @@ print("password=private")
 
 def test_no_warm_slot_with_missing_output(master):
     result = run(master, task("pass", required_outputs=("missing",), keep_warm_s=10))
-    assert result["reason"] == "MISSING_OUTPUT" and result["device_released"]
+    assert result["reason"] == "MISSING_OUTPUT" and not result["device_released"]
+    assert master.release(result["device_lease"])
 
 
 def test_hotfix_resume_different_code(master):
@@ -141,7 +142,13 @@ def cli_at(tmp_path):
     cli = ["ml-orch-v2", "--root", str(tmp_path), "--json"]
 
     def call(*args):
-        p = subprocess.run([*cli, *args], capture_output=True, timeout=15, check=False)
+        p = subprocess.run(
+            [*cli, *args],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
         result = json.loads(p.stdout)
         assert result["v"] == 1 and result["ok"] == (p.returncode == 0)
         return result

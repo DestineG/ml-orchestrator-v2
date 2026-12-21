@@ -33,6 +33,19 @@ class WarmDeviceUnavailable(CapacityUnavailable):
     hint = "Wait for a compatible warm device or use reuse_policy=prefer."
 
 
+class WarmHandoffUnstarted(OrchError):
+    """A remote abort fence proved no trainer ran for this generation."""
+
+
+@dataclass(frozen=True)
+class HealthResult:
+    healthy: bool
+    reason: str | None = None
+    free_disk_gb: float | None = None
+    gpu_ok: bool | None = None
+    checked_at: float | None = None
+
+
 class PendingVerify(OrchError):
     code = "PENDING_VERIFY"
 

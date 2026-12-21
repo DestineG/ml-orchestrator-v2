@@ -9,6 +9,7 @@ from ..types import (
     EnsureResult,
     EnsureSpec,
     HardwareNeeds,
+    HealthResult,
     InspectResult,
     Offer,
     PendingVerify,
@@ -18,8 +19,11 @@ from .compute_local import LocalProcessCompute
 
 
 class MockCloudCompute(LocalProcessCompute):
-    def __init__(self, root: Path, faults: dict[str, str] | None = None):
+    def __init__(
+        self, root: Path, faults: dict[str, str] | None = None, *, unhealthy: set[str] | None = None
+    ):
         super().__init__(root)
+        self.unhealthy = unhealthy if unhealthy is not None else set()
         self.faults = faults or {}
         self.catalog = [
             Offer("mock", gpu, ram, 100, "CU", rate, 100, "ephemeral")
@@ -29,6 +33,22 @@ class MockCloudCompute(LocalProcessCompute):
         self.pending: dict[str, float] = {}
         self.allocations: dict[str, str] = {}
         self.actual_cost: float | None = None
+
+    def abort_unstarted(self, device_lease_id: str, generation: int) -> bool:
+        if generation >= 2 and self.allocations.get(device_lease_id) == "unstarted":
+            return True
+        return super().abort_unstarted(device_lease_id, generation)
+
+    def health_check(
+        self,
+        device_lease_id: str,
+        *,
+        hardware: str = "",
+        min_free_disk_gb: float = 0.0,
+        deep: bool = False,
+    ) -> HealthResult:
+        bad = device_lease_id in self.unhealthy or self.faults.get(hardware) == "unhealthy"
+        return HealthResult(not bad, "UNHEALTHY" if bad else None, checked_at=time.time())
 
     def offers(self, needs: HardwareNeeds) -> list[Offer]:
         return self.catalog

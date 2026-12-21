@@ -57,6 +57,7 @@ from .types import (
     Grant,
     GrantPolicy,
     HardwareNeeds,
+    HealthResult,
     InspectResult,
     Json,
     NoCompatibleAccess,
@@ -69,6 +70,7 @@ from .types import (
     StaleLease,
     TaskSpec,
     WarmDeviceUnavailable,
+    WarmHandoffUnstarted,
 )
 
 type ArtifactRow = tuple[str, str, str, str, str, int, str, float]
@@ -79,7 +81,7 @@ GRANT = "SELECT * FROM grants WHERE grant_id=?"
 WARM = """SELECT d.* FROM device_leases d JOIN task_leases t USING(device_lease_id,generation)
     WHERE d.grant_id=? AND d.reusable AND d.phase='active' AND NOT d.release_requested
     AND d.keep_warm_until>? AND d.stop_by>=? AND t.phase='ended' AND t.token_revoked
-    AND t.task_result IN ('succeeded','stopped')"""
+    AND t.task_result IN ('succeeded','stopped','failed')"""
 type Candidate = tuple[Offer, str | None, int | None]
 
 
@@ -129,6 +131,18 @@ def retire_unstarted(c: sqlite3.Connection, now: float) -> None:
     )
 
 
+def retry_usage(c: sqlite3.Connection, root: str, current: str | None = None) -> int:
+    return int(
+        c.execute(
+            """SELECT count(DISTINCT CASE WHEN t.run_id!=root_run_id AND t.run_id IS NOT ? THEN t.run_id END)
+        + count(CASE WHEN reason_code='HANDOFF_UNSTARTED' THEN 1 END)
+        FROM task_leases t JOIN device_leases d USING(device_lease_id)
+        WHERE root_run_id=? AND d.creation_state!='NEVER_CREATED' AND (t.ensure_started OR t.phase!='ended')""",
+            (current, root),
+        ).fetchone()[0]
+    )
+
+
 def retry_root(
     c: sqlite3.Connection, grant: sqlite3.Row | Json, parent: str, current: str | None = None
 ) -> str:
@@ -142,13 +156,7 @@ def retry_root(
     if row["grant_id"] != grant["grant_id"]:
         raise OrchError("invalid parent run")
     root = str(row["root_run_id"] or parent)
-    count = c.execute(
-        """SELECT count(DISTINCT t.run_id) FROM task_leases t JOIN device_leases d USING(device_lease_id)
-        WHERE t.grant_id=? AND root_run_id=? AND t.run_id!=root_run_id
-        AND t.run_id IS NOT ? AND d.creation_state!='NEVER_CREATED'
-        AND (t.ensure_started OR t.phase!='ended')""",
-        (grant["grant_id"], root, current),
-    ).fetchone()[0]
+    count = retry_usage(c, root, current)
     if count >= grant["max_retries_per_run"]:
         raise OrchError("retry limit")
     return root
@@ -680,7 +688,9 @@ class LocalMaster:
                             or item.backend_ref != row["backend_ref"]
                         ):
                             continue
-                        if item.state == "finished":
+                        if item.state == "finished" or (
+                            item.state == "unstarted" and gen >= 2 and row["handoff_until"]
+                        ):
                             result.append((reused(offer), did, gen))
                         elif item.state == "lost" and retire_lost and spec.reuse_policy == "prefer":
                             try:
@@ -1063,7 +1073,8 @@ class LocalMaster:
                     gen, stop = old["generation"] + 1, old["stop_by"]
                     deadline = min(deadline, stop)
                     c.execute(
-                        """UPDATE device_leases SET generation=?,keep_warm_until=NULL,
+                        """UPDATE device_leases SET generation=?,handoff_until=keep_warm_until,keep_warm_until=NULL,
+                              health_checked_at=NULL,health_json=NULL,
                               phase='acquiring',create_by=? WHERE device_lease_id=?""",
                         (gen, deadline, did),
                     )
@@ -1191,6 +1202,9 @@ class LocalMaster:
                     result = self.compute[offer.provider_id].ensure(
                         did, assignment, deadline, stop, device
                     )
+            except WarmHandoffUnstarted:
+                self._unstarted(did, gen)
+                return
             except CapacityUnavailable as exc:
                 warm_fallback = (
                     device is not None and reuse_device is None and spec.reuse_policy == "prefer"
@@ -1716,57 +1730,179 @@ class LocalMaster:
             self.diag.emit("release", "WARN", error_code="PENDING_VERIFY", duration_ms=elapsed, **ids)
         return proof.clean
 
-    def finish(self, d: Json, state: str, now: float, *, heartbeat_cutoff: float | None = None) -> None:
-        did, gen = d["device_lease_id"], d["generation"]
+    def _health(self, d: Json, deep: bool = False) -> HealthResult:
+        did = d["device_lease_id"]
+        start = monotonic()
+        try:
+            hardware = json.loads(d["spec_actual_json"] or d["spec_requested_json"])["hardware"]
+            h = self.compute[d["provider_id"]].health_check(did, hardware=hardware, deep=deep)
+            if not isinstance(h, HealthResult):
+                raise TypeError("missing health")
+            json.dumps(asdict(h), allow_nan=False)
+        except Exception:  # noqa: BLE001 - probes fail closed
+            h = HealthResult(False, "UNHEALTHY")
+        self.diag.emit(
+            "health_check",
+            "INFO" if h.healthy else "WARN",
+            device=did,
+            generation=d["generation"],
+            duration_ms=round((monotonic() - start) * 1000),
+            error_code=None if h.healthy else "UNHEALTHY",
+        )
+        return replace(h, checked_at=self.clock())
+
+    @staticmethod
+    def _record_health(c: sqlite3.Connection, did: str, h: HealthResult) -> None:
+        c.execute(
+            "UPDATE device_leases SET health_json=?,health_checked_at=? WHERE device_lease_id=?",
+            (json.dumps(asdict(h)), h.checked_at, did),
+        )
+
+    def _unstarted(self, did: str, gen: int) -> bool:
+        d = self.db.one(DEV, did)
+        if gen < 2 or d["generation"] != gen or d["phase"] != "acquiring" or d["release_requested"]:
+            return False
+        if not self.compute[d["provider_id"]].abort_unstarted(did, gen):
+            return False
+        health = self._health(d)
         with self.db.transaction() as c:
+            now = self.clock()
+            d = dict(c.execute(DEV, (did,)).fetchone())
             t = c.execute(
                 "SELECT * FROM task_leases WHERE device_lease_id=? AND generation=?", (did, gen)
             ).fetchone()
-            if t["phase"] == "ended":
-                return
-            d = dict(c.execute(DEV, (did,)).fetchone())
-            spec = json.loads(t["spec_json"])
-            # A heartbeat may have committed between inspection and finalization.
             if (
-                heartbeat_cutoff is not None
-                and t["last_heartbeat_at"] is not None
-                and t["last_heartbeat_at"] > heartbeat_cutoff
+                d["generation"] != gen
+                or d["release_requested"]
+                or d["phase"] != "acquiring"
+                or t["phase"] != "acquiring"
+                or t["receipt_ref"]
+                or t["latest_ckpt_ref"]
+                or t["last_heartbeat_at"]
             ):
-                return
-            outputs = {
-                (json.loads(a["meta_json"] or "{}").get("name") or artifact_name(a["uri"])): a[
-                    "artifact_ref"
-                ]
-                for a in c.execute(
-                    "SELECT * FROM artifacts WHERE producer_task_lease_id=? AND kind='output'",
-                    (t["task_lease_id"],),
-                )
-            }
-            result, reason = classify(t, state, outputs)
+                return False
+            q = c.execute(acquisition.RUN, (t["run_id"],)).fetchone()
+            g = c.execute(GRANT, (d["grant_id"],)).fetchone()
+            if (
+                not q
+                or q["cancel_requested"]
+                or q["active_task_lease_id"] != t["task_lease_id"]
+                or g["status"] != "active"
+            ):
+                return False
+            self._record_health(c, did, health)
+            until = min(d["handoff_until"] or 0, d["stop_by"], g["expires_at"] or math.inf)
+            warm = health.healthy and until > now and policy(g).allow_reuse
+            used = retry_usage(c, q["root_run_id"])
+            retry = used < g["max_retries_per_run"] and (warm or not q["reuse_device"])
+            timeout = q["acquire_by"] > q["started_at"] and q["acquire_by"] <= now + 2
+            if timeout:
+                retry = False
             c.execute(
-                """UPDATE task_leases SET phase='ended',task_result=?,reason_code=?,token_revoked=1,
-                      ended_at=?,log_gap=(receipt_ref IS NULL OR log_gap),outputs_json=? WHERE task_lease_id=?""",
-                (result, reason, now, json.dumps(outputs), t["task_lease_id"]),
+                """UPDATE task_leases SET phase='ended',task_result='failed',reason_code='HANDOFF_UNSTARTED',
+                ended_at=?,token_revoked=1 WHERE task_lease_id=?""",
+                (now, t["task_lease_id"]),
             )
-            until = d["keep_warm_until"] or min(d["stop_by"], now + spec["keep_warm_s"])
-            if (
-                result in ("succeeded", "stopped")
-                and state == "finished"
-                and d["reusable"]
-                and until > now
-            ):
+            if retry:
                 c.execute(
-                    "UPDATE device_leases SET keep_warm_until=? WHERE device_lease_id=?",
+                    """UPDATE run_acquisitions SET state='waiting_capacity',active_task_lease_id=NULL,
+                    next_attempt_at=?,last_reason='HANDOFF_RETRY' WHERE run_id=?""",
+                    (now + 2, q["run_id"]),
+                )
+            else:
+                c.execute(
+                    "UPDATE run_acquisitions SET state='ended',last_reason=? WHERE run_id=?",
+                    ("ACQUIRE_TIMEOUT" if timeout else "HANDOFF_UNSTARTED", q["run_id"]),
+                )
+            if warm:
+                c.execute(
+                    "UPDATE device_leases SET phase='active',keep_warm_until=? WHERE device_lease_id=?",
                     (until, did),
                 )
-                return
-            # A crash before the provider call must still leave cleanup discoverable.
-            c.execute(
-                """UPDATE device_leases SET release_requested=1,phase='releasing',
-                        release_reason=coalesce(release_reason,?) WHERE device_lease_id=?""",
-                (reason or "COMPLETE", did),
-            )
-        self.release(did, reason or "COMPLETE", gen)
+            else:
+                self._release_intent(
+                    c,
+                    c.execute(DEV, (did,)).fetchone(),
+                    "DEVICE_UNHEALTHY" if not health.healthy else "DEADLINE",
+                )
+        if retry:
+            self.diag.emit("dispatch", "WARN", device=did, generation=gen, error_code="HANDOFF_RETRY")
+        if not warm:
+            self.release(did, "HANDOFF_UNSTARTED", gen)
+        return True
+
+    def finish(self, d: Json, state: str, now: float, *, heartbeat_cutoff: float | None = None) -> None:
+        did, gen = d["device_lease_id"], d["generation"]
+        health = None
+        # A crash between the two transactions leaves the receipt in finalizing.
+        while True:
+            with self.db.transaction() as c:
+                t = c.execute(
+                    "SELECT * FROM task_leases WHERE device_lease_id=? AND generation=?", (did, gen)
+                ).fetchone()
+                d = dict(c.execute(DEV, (did,)).fetchone())
+                if t["phase"] == "ended" or d["generation"] != gen or d["device_released"]:
+                    return
+                if (
+                    heartbeat_cutoff is not None
+                    and t["last_heartbeat_at"] is not None
+                    and t["last_heartbeat_at"] > heartbeat_cutoff
+                ):
+                    return
+                outputs = {
+                    (json.loads(a["meta_json"] or "{}").get("name") or artifact_name(a["uri"])): a[
+                        "artifact_ref"
+                    ]
+                    for a in c.execute(
+                        "SELECT * FROM artifacts WHERE producer_task_lease_id=? AND kind='output'",
+                        (t["task_lease_id"],),
+                    )
+                }
+                result, reason = classify(t, state, outputs)
+                grant = c.execute(GRANT, (d["grant_id"],)).fetchone()
+                until = min(
+                    d["stop_by"],
+                    grant["expires_at"] or math.inf,
+                    d["keep_warm_until"] or now + json.loads(t["spec_json"])["keep_warm_s"],
+                )
+                current = max(now, self.clock())
+                eligible = (
+                    result != "lost"
+                    and state == "finished"
+                    and d["reusable"]
+                    and not d["release_requested"]
+                    and grant["status"] == "active"
+                    and policy(grant).allow_reuse
+                    and until > current
+                )
+                if eligible and health is None:
+                    c.execute(
+                        "UPDATE task_leases SET phase='finalizing' WHERE task_lease_id=?",
+                        (t["task_lease_id"],),
+                    )
+                else:
+                    if health:
+                        self._record_health(c, did, health)
+                        if not health.healthy and reason == "EXIT_NONZERO":
+                            reason = "DEVICE_UNHEALTHY"
+                    c.execute(
+                        """UPDATE task_leases SET phase='ended',task_result=?,reason_code=?,token_revoked=1,
+                        ended_at=?,log_gap=(receipt_ref IS NULL OR log_gap),outputs_json=? WHERE task_lease_id=?""",
+                        (result, reason, now, json.dumps(outputs), t["task_lease_id"]),
+                    )
+                    if eligible and health and health.healthy:
+                        c.execute(
+                            "UPDATE device_leases SET phase='active',keep_warm_until=? WHERE device_lease_id=?",
+                            (until, did),
+                        )
+                        return
+                    release_reason = (
+                        "DEVICE_UNHEALTHY" if health and not health.healthy else reason or "COMPLETE"
+                    )
+                    self._release_intent(c, c.execute(DEV, (did,)).fetchone(), release_reason)
+                    break
+            health = self._health(d, deep=result == "failed")
+        self.release(did, release_reason, gen)
 
     def _control(self, did: str, gen: int) -> None:
         rows = self.db.rows(
@@ -2069,6 +2205,21 @@ class LocalMaster:
                     continue
                 if item.generation is not None and item.generation != gen:
                     if now >= d["create_by"] + d["visibility_grace_s"]:
+                        self.release(did, "CREATE_EXPIRED", gen)
+                    continue
+                if item.state == "unstarted":
+                    if gen >= 2 and d["phase"] == "acquiring":
+                        if now < d["create_by"] and not self.db.rows(
+                            """SELECT 1 FROM run_acquisitions q JOIN task_leases t ON t.task_lease_id=q.active_task_lease_id WHERE t.device_lease_id=? AND t.generation=? AND q.state='pending_verify'""",
+                            did,
+                            gen,
+                        ):
+                            continue
+                        if self._unstarted(did, gen):
+                            continue
+                        if now >= d["create_by"] + d["visibility_grace_s"]:
+                            self.release(did, "CREATE_EXPIRED", gen)
+                    elif gen == 1 and now >= d["create_by"] + d["visibility_grace_s"]:
                         self.release(did, "CREATE_EXPIRED", gen)
                     continue
                 if item.state == "unknown":

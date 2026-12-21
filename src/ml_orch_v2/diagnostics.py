@@ -22,8 +22,8 @@ from .db import Database
 from .types import BudgetExceeded, Json
 
 LEVELS = ("OFF", "ERROR", "WARN", "INFO", "DEBUG")
-OPS = "seal plan admit dispatch reconcile release colab rclone ssh sbatch squeue scancel srun oauth status terminal download verify run checkpoint outputs finalize http".split()  # noqa: SIM905
-CODES = "IO TIMEOUT EXIT INVALID RETRY FAILED MISSING CAPACITY_UNAVAILABLE PENDING_VERIFY BUDGET_EXCEEDED BALANCE_BELOW_FLOOR CONCURRENCY_LIMIT READ_ONLY_VIOLATION".split()  # noqa: SIM905
+OPS = "health_check seal plan admit dispatch reconcile release colab rclone ssh sbatch squeue scancel srun oauth status terminal download verify run checkpoint outputs finalize http".split()  # noqa: SIM905
+CODES = "UNHEALTHY HANDOFF_RETRY IO TIMEOUT EXIT INVALID RETRY FAILED MISSING CAPACITY_UNAVAILABLE PENDING_VERIFY BUDGET_EXCEEDED BALANCE_BELOW_FLOOR CONCURRENCY_LIMIT READ_ONLY_VIOLATION".split()  # noqa: SIM905
 NUMBERS = "v ts generation seq diag_seq attempt retry duration_ms bytes acked_bytes files rc http_status backoff_ms release_confirm_ms dropped_events".split()  # noqa: SIM905
 ENUMS = {"op": OPS, "error_code": CODES, "level": LEVELS, "side": ("node", "master")}
 GROUPS = {

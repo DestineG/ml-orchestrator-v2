@@ -654,3 +654,23 @@ def test_provider_and_rclone_commands_keep_windows_silent(monkeypatch):
     remote.run(["colab", "sessions"], timeout=1)
     RcloneTransport().call("about", "test:", "--json")
     assert flags == [0x08000000] * 2
+
+
+def test_receipt_lookup_during_first_heartbeat_mkdir(tmp_path, http_root, monkeypatch):
+    path = tmp_path / "bucket" / "runs" / "task" / "terminal.json"
+    cls = type(path)
+    resolve = cls.resolve
+    seen = []
+
+    def racing(p, *args, **kw):
+        if p == path and not seen:
+            seen.append(p)
+            p.parent.mkdir(parents=True)
+            if sys.platform == "win32":
+                return cls("\\\\?\\" + str(p))
+        return resolve(p, *args, **kw)
+
+    monkeypatch.setattr(cls, "resolve", racing)
+    with pytest.raises(FileNotFoundError), request("GET", http_root + "/runs/task/terminal.json", "", 3):
+        pytest.fail("missing receipt returned a body")
+    assert seen == [path]

@@ -203,7 +203,10 @@ def test_release_terminates_wedged_local_supervisor(tmp_path):
     provider = LocalProcessCompute(tmp_path)
     slot = tmp_path / "d" / "1"
     slot.mkdir(parents=True)
-    with subprocess.Popen([sys.executable, "-c", "import time;time.sleep(20)"]) as child:
+    with subprocess.Popen(
+        [sys.executable, "-c", "import time;time.sleep(20)"],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    ) as child:
         provider.children[slot] = child
         try:
             assert provider.release("d").clean

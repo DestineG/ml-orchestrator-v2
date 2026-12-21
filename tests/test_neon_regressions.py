@@ -77,7 +77,12 @@ assert not p.children and p.inspect(sys.argv[2])[0].state=="running"
 assert p.release(sys.argv[2]).clean
 assert not p.inspect(sys.argv[2])
 """
-    subprocess.run([PY, "-c", script, str(root), did], check=True, timeout=8)
+    subprocess.run(
+        [PY, "-c", script, str(root), did],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        check=True,
+        timeout=8,
+    )
 
 
 def test_cross_process_reap_real_agent_and_wedged_startup(tmp_path):
@@ -101,7 +106,10 @@ def test_cross_process_reap_real_agent_and_wedged_startup(tmp_path):
     slot = tmp_path / "stuck/1"
     slot.mkdir(parents=True)
     with subprocess.Popen(
-        [getattr(sys, "_base_executable", PY), "-I", "-B", str(AGENT)], cwd=slot, stdin=subprocess.PIPE
+        [getattr(sys, "_base_executable", PY), "-I", "-B", str(AGENT)],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        cwd=slot,
+        stdin=subprocess.PIPE,
     ) as p:
         try:
             (slot / "pid").write_text(str(p.pid))
@@ -161,6 +169,7 @@ def test_no_wait_detached_receipt_after_reconcile(tmp_path):
     def cli(*args):
         output = subprocess.run(
             ["ml-orch-v2", "--root", str(tmp_path), "--json", *args],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             check=True,
             capture_output=True,
             timeout=12,
@@ -233,6 +242,7 @@ def test_mcp_subprocess_export_root_and_no_overwrite(tmp_path):
     )
     p = subprocess.run(
         ["ml-orch-v2-mcp", "--root", str(state)],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         input='{"jsonrpc":"2.0","id":"init","method":"initialize"}\n' + payload + "\n\n",
         capture_output=True,
         text=True,

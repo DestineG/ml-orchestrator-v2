@@ -144,8 +144,9 @@ CREATE INDEX IF NOT EXISTS idx_acquire_due ON run_acquisitions(state,next_attemp
 
 -- All terminal paths (including stop, release and receipt recovery) share this fence.
 DROP TRIGGER IF EXISTS acquisition_phase;
-CREATE TRIGGER IF NOT EXISTS acquisition_phase_v2 AFTER UPDATE OF phase ON task_leases
-WHEN NEW.phase IN ('running','ended')
+DROP TRIGGER IF EXISTS acquisition_phase_v2;
+CREATE TRIGGER IF NOT EXISTS acquisition_phase_v3 AFTER UPDATE OF phase ON task_leases
+WHEN NEW.phase IN ('running','ended') AND NEW.reason_code IS NOT 'HANDOFF_UNSTARTED'
 BEGIN
     UPDATE run_acquisitions SET state=NEW.phase, last_reason=NEW.reason_code
     WHERE active_task_lease_id=NEW.task_lease_id AND NOT cancel_requested
@@ -237,6 +238,14 @@ class Database:
                 with suppress(OSError):
                     path.chmod(0o600)
             conn.executescript("BEGIN IMMEDIATE;" + SCHEMA)
+            device_columns = {r[1] for r in conn.execute("PRAGMA table_info(device_leases)")}
+            for name, kind in (
+                ("health_json", "TEXT"),
+                ("health_checked_at", "REAL"),
+                ("handoff_until", "REAL"),
+            ):
+                if name not in device_columns:
+                    conn.execute(f"ALTER TABLE device_leases ADD COLUMN {name} {kind}")
             # Older reservations may already have reached the provider.
             if "ensure_started" not in {r[1] for r in conn.execute("PRAGMA table_info(device_leases)")}:
                 conn.execute(

@@ -63,6 +63,8 @@ class Commands:
             if not self.linger:
                 self.sessions.discard(argv[3])
             self.done.set()
+        elif argv[0] in ("ssh", "srun") and "def probe(" in (input or ""):
+            out = "[100,true]"
         elif argv[0] == "ssh":
             assert "-R" not in argv
             if "start_new_session=True" in input:
@@ -317,6 +319,7 @@ def test_cli_workflow(tmp_path):
     def cli(*args):
         p = subprocess.run(
             ["ml-orch-v2", "--json", "--root", str(tmp_path), *args],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             capture_output=True,
             timeout=20,
             check=True,
@@ -355,6 +358,7 @@ def test_mcp_stdio(tmp_path):
     ]
     proc = subprocess.run(
         ["ml-orch-v2-mcp", "--root", str(tmp_path)],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         input="\n".join(messages) + "\n",
         capture_output=True,
         text=True,

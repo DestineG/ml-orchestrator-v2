@@ -640,6 +640,7 @@ def test_slurm_bootstrap_runs_standalone_and_strips_launch_environment(tmp_path)
     source = script.split("\n", 2)[2].rsplit("ML_ORCH_AGENT", 1)[0]
     subprocess.run(
         [sys.executable, "-I", "-"],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         input=source,
         text=True,
         env=os.environ | {"ORCH_INIT": script.assignment},
@@ -660,6 +661,7 @@ def test_remote_control_uses_short_connection_and_generation_directory(tmp_path)
         assert "-R" not in argv and timeout == 3
         return subprocess.run(
             [sys.executable, "-I", "-"],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             input=input,
             text=True,
             timeout=timeout,

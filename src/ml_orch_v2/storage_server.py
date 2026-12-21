@@ -15,7 +15,7 @@ from typing import BinaryIO, cast
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .adapters.storage_local import LocalFSStorage
-from .agent.node_agent import CHUNK, atomic_copy, replace_file
+from .agent.node_agent import CHUNK, atomic_copy, replace_file, resolve_path
 from .http_scope import authorized
 from .protocols import SMALL, component
 from .types import ReadOnlyViolationError
@@ -166,7 +166,8 @@ def server(
                     self.send_error(403)
                     return
                 path = root.joinpath(*parts)
-                if path.resolve() != path:
+                # A first heartbeat can create this namespace during a receipt lookup.
+                if resolve_path(path) != path:
                     raise ReadOnlyViolationError()
                 if self.command == "OPTIONS":
                     self.send_response(204)

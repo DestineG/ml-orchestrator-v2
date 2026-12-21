@@ -23,11 +23,13 @@ from ..types import (
     EnsureResult,
     EnsureSpec,
     HardwareNeeds,
+    HealthResult,
     InspectResult,
     Json,
     Offer,
     ReleaseResult,
 )
+from . import health
 
 STARTUP_LIMIT_S = 30.0
 AGENT = Path(__file__).resolve().parents[1] / "agent/node_agent.py"
@@ -159,6 +161,36 @@ class LocalProcessCompute:
         self.root.mkdir(parents=True, exist_ok=True)
         self.children: dict[Path, subprocess.Popen[bytes]] = {}
 
+    def health_check(
+        self,
+        device_lease_id: str,
+        *,
+        hardware: str = "",
+        min_free_disk_gb: float = 0.0,
+        deep: bool = False,
+    ) -> HealthResult:
+        try:
+            path = self.root / component(device_lease_id)
+            return health.result(
+                health.probe(str(path), hardware or self.hardware, self.gpus or (), deep),
+                min_free_disk_gb,
+            )
+        except Exception:  # noqa: BLE001 - probes fail closed
+            return health.failed()
+
+    def abort_unstarted(self, device_lease_id: str, generation: int) -> bool:
+        # mkdir is the local launch claim. Never infer absence from an empty slot.
+        slot = self.root / component(device_lease_id) / str(generation)
+        if generation < 2 or not slot.parent.is_dir():
+            return False
+        try:
+            slot.mkdir()
+        except FileExistsError:
+            return (slot / "aborted").exists()
+        (slot / "aborted").touch()
+        (slot / "clean").touch()
+        return True
+
     def offers(self, needs: HardwareNeeds) -> list[Offer]:
         ram = system_ram_gb() if self.ram_gb is None else self.ram_gb
         disk = shutil.disk_usage(self.root).free / 2**30 if self.disk_gb is None else self.disk_gb
@@ -193,6 +225,8 @@ class LocalProcessCompute:
         try:
             slot.mkdir()
         except FileExistsError:
+            if (slot / "aborted").exists():
+                raise CapacityUnavailable("aborted")
             return result
         deadline = min(create_by, stop_by, time.time() + STARTUP_LIMIT_S)
         (slot / "creating").write_text(str(deadline))
@@ -207,7 +241,7 @@ class LocalProcessCompute:
                     start_new_session=sys.platform != "win32",
                     creationflags=(
                         vars(subprocess)["CREATE_NEW_PROCESS_GROUP"]
-                        | vars(subprocess)["CREATE_NO_WINDOW"]
+                        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
                     )
                     if sys.platform == "win32"
                     else 0,

@@ -173,7 +173,7 @@ def launch(command: list[str], root: Path, env: Json) -> tuple[Popen[bytes], Cal
     if sys.platform == "win32":
         import ctypes
 
-        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "CREATE_NO_WINDOW", 0)
         proc = Popen(command, cwd=cwd, env=env, creationflags=flags, **io)
         kernel = ctypes.WinDLL("kernel32")
         kernel.CreateJobObjectW.restype = ctypes.c_void_p
@@ -194,7 +194,12 @@ def launch(command: list[str], root: Path, env: Json) -> tuple[Popen[bytes], Cal
     else:
         # A dedicated group leader gets EOF even when the supervisor dies by SIGKILL.
         watch = "import os,signal; os.read(0,1); os.killpg(0,signal.SIGKILL)"
-        leader = Popen([sys.executable, "-IS", "-c", watch], stdin=PIPE, process_group=0)
+        leader = Popen(
+            [sys.executable, "-IS", "-c", watch],
+            stdin=PIPE,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            process_group=0,
+        )
 
         def kill() -> None:
             assert leader.stdin
@@ -210,7 +215,14 @@ def launch(command: list[str], root: Path, env: Json) -> tuple[Popen[bytes], Cal
                     "and os.execvpe(sys.argv[2],sys.argv[2:],os.environ); sys.exit(1)"
                 )
                 command = [sys.executable, "-IS", "-c", setup, str(os.getpid()), *command]
-            proc = Popen(command, cwd=cwd, env=env, process_group=leader.pid, **io)
+            proc = Popen(
+                command,
+                cwd=cwd,
+                env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                process_group=leader.pid,
+                **io,
+            )
             (root.parent / "child_pgid").write_text(str(leader.pid))
         except (OSError, ValueError):
             kill()

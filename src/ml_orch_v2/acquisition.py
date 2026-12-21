@@ -145,7 +145,7 @@ def safe_history(c: sqlite3.Connection, run: str, current: str | None = None) ->
     # zero-cost absence proof. A live historical device always vetoes a new one.
     conflict = c.execute(
         """SELECT 1 FROM task_leases t JOIN device_leases d USING(device_lease_id)
-        WHERE t.run_id=? AND t.task_lease_id IS NOT ? AND (NOT d.device_released
+        WHERE t.run_id=? AND t.task_lease_id IS NOT ? AND NOT (t.generation>=2 AND t.reason_code IS 'HANDOFF_UNSTARTED') AND (NOT d.device_released
         OR d.release_reason='LATE_CREATE' OR (t.generation=1 AND (d.creation_state='OBSERVED'
         OR (d.creation_state!='NEVER_CREATED' AND d.actual_cost IS NOT 0.0)))) LIMIT 1""",
         (run, current),

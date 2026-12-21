@@ -13,12 +13,14 @@ from ..types import (
     EnsureResult,
     EnsureSpec,
     HardwareNeeds,
+    HealthResult,
     InspectResult,
     Json,
     Offer,
     PendingVerify,
     ReleaseResult,
 )
+from . import health
 from .compute_local import clear_cache
 from .remote import (
     RemoteConfig,
@@ -107,6 +109,52 @@ class SlurmAdapter:
             account_balance=account_balance,
         )
         self.root, self.runner, self.partition = root, runner, partition
+
+    def health_check(
+        self,
+        device_lease_id: str,
+        *,
+        hardware: str = "",
+        min_free_disk_gb: float = 0.0,
+        deep: bool = False,
+    ) -> HealthResult:
+        if not self.offer.reusable:
+            return health.failed()
+        try:
+            device = lease(self.root, device_lease_id)
+            cluster, job = self._identity(device / "1")
+            source = health.source(
+                str(device.resolve()),
+                hardware or self.offer.hardware,
+                None if self.gpu_count else (),
+                deep,
+            )
+            return health.result(
+                checked(
+                    invoke(
+                        "srun",
+                        self.runner,
+                        self._step(cluster, job),
+                        input=source,
+                        timeout=min(20, self.control_timeout_s),
+                    )
+                ),
+                min_free_disk_gb,
+            )
+        except Exception:  # noqa: BLE001 - probes fail closed
+            return health.failed()
+
+    def abort_unstarted(self, device_lease_id: str, generation: int) -> bool:
+        if generation < 2 or not self.offer.reusable:
+            return False
+        slot = lease(self.root, device_lease_id) / str(generation)
+        with slot_lock(slot.parent):
+            if not slot.is_dir() or any(
+                (slot / p).exists() for p in ("accepted", "active", "alive", "clean", "sandbox")
+            ):
+                return False
+            (slot / "aborted").touch()
+            return True
 
     def offers(self, needs: HardwareNeeds) -> list[Offer]:
         return [self.offer]
@@ -224,7 +272,7 @@ class SlurmAdapter:
             previous = slot.parent / str(int(slot.name) - 1)
             if (
                 not job
-                or not (previous / "clean").exists()
+                or not ((previous / "clean").exists() or (previous / "aborted").exists())
                 or self.queue(cluster).get((cluster, job)) != (did, "RUNNING")
             ):
                 raise CapacityUnavailable("allocation is not ready")
@@ -366,6 +414,15 @@ with Client(Path('handoff').read_text()) as conn:
                     # A running allocation alone does not prove srun delivered a new task.
                     if generation > 1 and not (current / "active").exists():
                         if not (current / "alive").exists() and not (current / "clean").exists():
+                            if phase == "running":
+                                rows.append(
+                                    InspectResult(
+                                        did,
+                                        job,
+                                        "unstarted",
+                                        generation=generation,
+                                    )
+                                )
                             continue
                         mark(current, job)
                     if phase == "running" and (current / "clean").exists():

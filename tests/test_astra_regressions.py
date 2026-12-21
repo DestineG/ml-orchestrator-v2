@@ -315,7 +315,12 @@ wf=WorkflowEngine(m)
 wf.create('w','g',{'a':{'command':[sys.executable,'-c','pass'],'inputs':[str(root/'inputs/value')]}})
 wf.tick('w')
 """
-    p = subprocess.run([PY, "-c", child, str(tmp_path)], timeout=12, check=False)
+    p = subprocess.run(
+        [PY, "-c", child, str(tmp_path)],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        timeout=12,
+        check=False,
+    )
     assert p.returncode == 47
     source.write_text("second")
     with closing(LocalMaster(tmp_path, compute={})) as m:
@@ -363,6 +368,7 @@ def test_mcp_requires_valid_initialize_and_id_before_mutation(tmp_path):
     ]
     result = subprocess.run(
         ["ml-orch-v2-mcp", "--root", str(tmp_path)],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         input="".join(lines),
         capture_output=True,
         text=True,
@@ -384,6 +390,7 @@ def test_mcp_stop_and_ping_bypass_blocked_wait(tmp_path):
     replies = Queue()
     with subprocess.Popen(
         ["ml-orch-v2-mcp", "--root", str(tmp_path)],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
@@ -452,6 +459,7 @@ def test_revoked_assignment_never_launches_trainer(tmp_path):
         slot.mkdir()
         subprocess.run(
             [PY, "-I", node_agent.__file__],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             cwd=slot,
             check=True,
             timeout=6,

@@ -16,6 +16,7 @@ from .types import (
     EnsureResult,
     EnsureSpec,
     HardwareNeeds,
+    HealthResult,
     InspectResult,
     Json,
     ListPage,
@@ -65,6 +66,15 @@ def stream_to(source: BinaryIO, dest: Path) -> str:
 class ComputeAdapter(Protocol):
     capabilities: ComputeCapabilities
 
+    def health_check(
+        self,
+        device_lease_id: str,
+        *,
+        hardware: str = "",
+        min_free_disk_gb: float = 0.0,
+        deep: bool = False,
+    ) -> HealthResult: ...
+    def abort_unstarted(self, device_lease_id: str, generation: int) -> bool: ...
     def send_control(self, did: str, gen: int, payload: Json) -> None: ...
     def offers(self, needs: HardwareNeeds) -> list[Offer]: ...
     def ensure(

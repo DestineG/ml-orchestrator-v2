@@ -4,7 +4,7 @@
 
 ## P0 · 架构级改进
 
-### 1. 彻底解耦 `D`（设备租约）与 `T`（任务租约）的生死判定，引入设备级健康检验
+### [x] 1. 彻底解耦 `D`（设备租约）与 `T`（任务租约）的生死判定，引入设备级健康检验
 - **现场现象**：`M2` 在 Pro6000 上完成 44.65 GB 拉取（240s，0 重试）并稳定训练 30.2 分钟、提交 457.8 MB 断点（15.95s）后，训练子进程因偶发 `CUDA error: an illegal memory access` 退出 `exit_code = 1`。`master.py` 因 `task_result == "failed"` 直接跳过 `keep_warm_s` 杀掉整个 VM，导致盘内 44.65 GB `D/_cache/` 被连带销毁，续跑被迫重新抢卡并重下 44.65 GB。
 - **架构根因**：违背 D/T 双租约分离原则——把“进程报错（`T` 失败）”直接等同于“机器死亡（`D` 故障）”。
 - **目标设计**：
@@ -26,7 +26,7 @@
 ### 4. 大卡场景下缩短默认断点发布间隔（业务/模板建议）
 - **实测数据**：457.8 MB 断点直传 Drive 仅需 **15.95 秒**（0 重试），而 `repro_v3_mlorch_wrapper.py` 默认 `MLR_CKPT_MIN_INTERVAL_S = 900`（15 分钟）。在高速卡上可将业务断点间隔调至 **5–8 分钟**，大幅降低突发故障回退损失。
 
-### 5. `compute_colab.py` 在 503 后核验 `sessions()` 遇瞬时网络抖动无重试，误将干净 503 升级为 `CREATE_EXPIRED` 并消耗重试额度
+### [x] 5. `compute_colab.py` 在 503 后核验 `sessions()` 遇瞬时网络抖动无重试，误将干净 503 升级为 `CREATE_EXPIRED` 并消耗重试额度
 - **现场现象**：第 3 轮抢 `G4` 返回干净 503 后，紧随其后的 `colab sessions` 核验遭遇一次 4.3 秒的瞬时网络/代理抖动（`rc=1`），`ensure()` 直接抛出 `IO` → 进入 `PendingVerify` → 420 秒后 `CREATE_EXPIRED`（0 CU），白白消耗了 1 次 `max_retries_per_run` 额度并导致整条工作流撞 `retry limit` 停机。
 - **目标修复**：503 拒配后调用 `self.sessions()` 做残留核验时，增加有界短重试（如 2–3 次、间隔 2s），过滤瞬时网络/代理抖动，避免将干净 503 误升级为 `PendingVerify / CREATE_EXPIRED`。
 
@@ -34,7 +34,7 @@
 - **现场现象**：排队抢卡期间用户要求扩大剩余等待窗口时，`run extend` 目前仅支持已绑定活跃设备的 `stop_by`，对 `waiting_capacity` 排队 Run 报 `StaleLease`，被迫先 `run stop` 等在途建机收尾后再 `wf patch --retry`。
 - **目标修复**：`run extend RUN --acquire-timeout +S`（或扩展 `acquire_by`）允许在排队态直接原子延长等待窗口，不中断在途抢卡。
 
-### 7. 热复用交接（`generation >= 2`）期间瞬态 SSH 抖动（`rc=255`）直接触发 `AGENT_LOST` 并杀机，未自动重试
+### [x] 7. 热复用交接（`generation >= 2`）期间瞬态 SSH 抖动（`rc=255`）直接触发 `AGENT_LOST` 并杀机，未自动重试
 - **现场现象**：2026-12-21 `15:03:56`，`M3` 在 `L4`（`dfdb2df32d4a26cce9f34`，已稳跑 9.5 小时）上成功后，紧接着 `E2` 热交接（`generation=3`）在 `ssh` 拉起 `node.py` 的瞬间遇到 1 次 20 秒 Colab SSH 隧道抖动（`rc=255`），`dispatch` 进入 `PENDING_VERIFY`；尽管随后 1 分钟 `reconcile` 探测 `ssh rc=0` 证明 VM 仍然存活，但因 `gen=3` 未启动且无自动重试，`reconcile` 直接判 `AGENT_LOST` 并释放整台 VM（销毁 44 GB `D/_cache/`）且终止工作流，需人工 `wf patch --retry` 才续跑 `E2 → E3`。
 - **目标修复**：
   1. 在 `dispatch` 的 SSH 上传/启动步骤增加 2–3 次幂等短重试（检查远端同代 `pid`/状态避免重复拉起）；
