@@ -58,6 +58,7 @@ from .types import (
     GrantPolicy,
     HardwareNeeds,
     HealthResult,
+    IdempotencyConflict,
     InspectResult,
     Json,
     NoCompatibleAccess,
@@ -646,7 +647,7 @@ class LocalMaster:
         def reused(o: Offer) -> Offer:
             if (
                 o.reusable
-                and spec.input_cache == "auto"
+                and spec.input_cache != "off"
                 and spec.input_cache_max_bytes != 0
                 and spec.inputs
             ):
@@ -1029,6 +1030,7 @@ class LocalMaster:
                     or not acquisition.safe_history(c, run)
                 ):
                     return
+                q["acquire_by"] = live["acquire_by"]
                 stop = now + spec.duration_s
                 create_window = max(
                     spec.create_timeout_s,
@@ -1180,6 +1182,15 @@ class LocalMaster:
             )
             # Serialize the last cancellable point with stop/revoke and late inventory.
             with self.db.transaction() as c:
+                # Binding may have overlapped an extension. Retain provider and device limits.
+                live = c.execute(acquisition.RUN, (run,)).fetchone()
+                if live["acquire_by"] != q["acquire_by"]:
+                    q["acquire_by"] = live["acquire_by"]
+                    deadline = min(stop, now + create_window, q["acquire_by"])
+                    c.execute(
+                        "UPDATE device_leases SET create_by=? WHERE device_lease_id=? AND generation=? AND phase='acquiring'",
+                        (deadline, did, gen),
+                    )
                 expired = self.clock() >= deadline
                 launch = (
                     not expired
@@ -1391,7 +1402,68 @@ class LocalMaster:
             reuse_policy=reuse_policy,
         )
 
-    def extend(self, run: str, seconds: float) -> None:
+    def _extend_acquisition(self, run: str, delta: float, key: str | None) -> None:
+        with self.db.transaction() as c:
+            now = self.clock()
+            acquisition.expire(c, now)
+            q = c.execute(acquisition.RUN, (run,)).fetchone()
+            if not q:
+                raise StaleLease()
+            if key is not None:
+                prior = c.execute(
+                    "SELECT seconds FROM acquisition_extensions WHERE run_id=? AND request_key=?",
+                    (run, key),
+                ).fetchone()
+                if prior:
+                    if prior[0] != delta:
+                        raise IdempotencyConflict("extension key conflict")
+                    return
+            g = c.execute(GRANT, (q["grant_id"],)).fetchone()
+            by = max(q["acquire_by"], now) + delta
+            if (
+                q["state"] not in ("waiting_capacity", "acquiring")
+                or q["cancel_requested"]
+                or (q["acquire_by"] > q["started_at"] and now >= q["acquire_by"])
+            ):
+                # Commit expiry before reporting that this run can no longer be extended.
+                stale = True
+            else:
+                stale = False
+                if g["status"] != "active" or not policy(g).allow_extension:
+                    raise OrchError("grant forbids extension")
+                duration = json.loads(q["spec_json"])["duration_s"]
+                if not math.isfinite(by) or (
+                    g["expires_at"] is not None and by + duration > g["expires_at"]
+                ):
+                    raise OrchError("grant expires before stop_by")
+                if key is not None:
+                    c.execute("INSERT INTO acquisition_extensions VALUES(?,?,?)", (run, key, delta))
+                c.execute("UPDATE run_acquisitions SET acquire_by=? WHERE run_id=?", (by, run))
+                c.execute(
+                    "INSERT INTO events(ts,grant_id,run_id,event_type,payload_json) VALUES(?,?,?,'acquire_extended',?)",
+                    (now, q["grant_id"], run, json.dumps({"acquire_by": by, "seconds": delta})),
+                )
+        if stale:
+            raise StaleLease()
+
+    def extend(
+        self,
+        run: str,
+        seconds: float | None = None,
+        *,
+        acquire_timeout_s: float | None = None,
+        request_key: str | None = None,
+    ) -> None:
+        if (seconds is None) == (acquire_timeout_s is None):
+            raise OrchError("specify exactly one of seconds or acquire_timeout_s")
+        if acquire_timeout_s is not None:
+            if type(acquire_timeout_s) not in (float, int) or not 0 < acquire_timeout_s < math.inf:
+                raise OrchError("invalid acquisition extension")
+            self._extend_acquisition(run, acquire_timeout_s, request_key)
+            return
+        if request_key is not None:
+            raise OrchError("extension keys require acquire_timeout_s")
+        assert seconds is not None
         if self._unbound(run):
             raise StaleLease()
         t = self.db.one(TASK, run)

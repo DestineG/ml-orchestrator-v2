@@ -28,7 +28,7 @@ NUMBERS = "v ts generation seq diag_seq attempt retry duration_ms bytes acked_by
 ENUMS = {"op": OPS, "error_code": CODES, "level": LEVELS, "side": ("node", "master")}
 GROUPS = {
     "phases_ms": "download verify run outputs finalize",
-    "transfer": "download_bytes upload_bytes retry_bytes retries goodput_mib_s cache_hits cache_hit_bytes",
+    "transfer": "download_bytes upload_bytes retry_bytes retries goodput_mib_s cache_hits cache_hit_bytes cache_fast_hits cache_rehash_bytes cache_invalidations",
     "checkpoint": "committed superseded max_upload_ms max_stall_ms",
     "http": "success resume auth missing range throttle server other",
 }

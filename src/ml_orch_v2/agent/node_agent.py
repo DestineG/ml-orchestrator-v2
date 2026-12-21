@@ -7,6 +7,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -301,7 +302,30 @@ def replace_file(temp: Path | str, path: Path) -> None:
             time.sleep(0.01)
 
 
-def atomic_copy(path: Path, src: BinaryIO, size: int | None = None) -> None:
+class Digests:
+    def __init__(self) -> None:
+        self.sha = hashlib.sha256()
+        self.md5 = hashlib.md5(usedforsecurity=False)
+
+    def update(self, block: bytes) -> None:
+        self.sha.update(block)
+        self.md5.update(block)
+
+    def pair(self) -> tuple[str, str]:
+        return self.sha.hexdigest(), self.md5.hexdigest()
+
+
+def hash_file(path: Path, hashes: Digests | None = None) -> tuple[str, str]:
+    hashes = hashes or Digests()
+    with path.open("rb") as stream:
+        while block := stream.read(BLOCK):
+            hashes.update(block)
+    return hashes.pair()
+
+
+def atomic_copy(
+    path: Path, src: BinaryIO, size: int | None = None, *, hashes: Digests | None = None
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.parent.resolve() != path.parent or path.is_symlink():
         raise ValueError("unsafe destination")
@@ -316,6 +340,8 @@ def atomic_copy(path: Path, src: BinaryIO, size: int | None = None) -> None:
                         raise ConnectionError("short write")
                     break
                 tmp.write(block)
+                if hashes:
+                    hashes.update(block)
                 if size is not None:
                     size -= len(block)
             tmp.flush()
@@ -451,15 +477,16 @@ def renewed(plan: Json, token: str, timeout: float) -> bool:
     return bool(token and plan.get("access_token") != token)
 
 
-def download(plan: Json, item: Json, path: Path, timeout: float) -> None:
+def download(plan: Json, item: Json, path: Path, timeout: float) -> tuple[str, str]:
     timeout = min(timeout, plan.get("transfer_timeout_s", timeout))
     for delay in backoff():
         token = ""
+        hashes = Digests()
         remaining(timeout)
         try:
             if plan["driver"] == "posix":
                 with Path(item["uri"]).open("rb") as src:
-                    atomic_copy(path, src)
+                    atomic_copy(path, src, hashes=hashes)
             else:
                 url, token = endpoint(plan, item["uri"], "GET")
                 if plan["driver"] == "gdrive":
@@ -477,28 +504,29 @@ def download(plan: Json, item: Json, path: Path, timeout: float) -> None:
                     span = r.getheader("Content-Range") or ""
                     if r.status == 206 and not span.startswith(f"bytes {n}-"):
                         raise ValueError("bad range")
+                    if r.status == 206 and n:
+                        hash_file(path, hashes)
                     with path.open("ab" if r.status == 206 else "wb") as dest:
                         while block := r.read1(BLOCK):
                             remaining(timeout)
                             dest.write(block)
+                            hashes.update(block)
                         dest.flush()
                         evict(dest.fileno(), dest.tell())
             if path.stat().st_size != item["size_bytes"]:
                 raise OSError("short input")
             verifying = time.monotonic()
-            algorithm = "sha256" if item.get("sha256") else "md5"
-            if digest := item.get(algorithm):
-                with path.open("rb") as f:
-                    actual = hashlib.file_digest(f, algorithm).hexdigest()
-                if actual != digest:
-                    path.unlink()
-                    raise ValueError("input digest mismatch")
+            pair = hashes.pair()
+            sha = item.get("sha256")
+            if (sha and pair[0] != sha) or (not sha and item.get("md5") and pair[1] != item["md5"]):
+                path.unlink()
+                raise ValueError("input digest mismatch")
             path.chmod(0o444)
             if a := getattr(_local, "agent", None):
                 a.transfer["download_bytes"] += item["size_bytes"]
                 a.phases["verify"] += elapsed(max(verifying, a.verified))
                 a.verified = time.monotonic()
-            return
+            return pair
         except ERRORS as exc:
             if getattr(exc, "errno", None) == 416:
                 path.unlink(missing_ok=True)
@@ -514,6 +542,7 @@ def download(plan: Json, item: Json, path: Path, timeout: float) -> None:
                     raise
             else:
                 pause(delay)
+    raise TimeoutError("download failed")
 
 
 CHUNK = 16 << 20
@@ -669,12 +698,15 @@ class InputCache:
     def __init__(self, slot: Path, config: Json):
         task = config["task"]
         self.root = slot.parent / "_cache"
-        self.enabled = task.get("input_cache", "auto") == "auto" and config.get("offer", {}).get(
-            "reusable", False
-        )
+        self.mode = task.get("input_cache", "auto")
+        self.enabled = self.mode != "off" and config.get("offer", {}).get("reusable", False)
         self.limit = task.get("input_cache_max_bytes")
         self.locks: dict[str, threading.Lock] = {}
         self.commit = threading.Lock()
+        self.content: dict[str, threading.Lock] = {}
+        self.meta: Json = {}
+        self.sealed: Json = {}
+        self.sidecar = self.root / "meta.json"
         # Providers with only MD5 or ETag metadata need a pinned object -> SHA-256 hint.
         self.keys: dict[str, str] = {}
         self.index = self.root / "keys.json"
@@ -684,7 +716,12 @@ class InputCache:
             and self.root.resolve() == self.root
             and not self.index.is_symlink()
         ):
-            with suppress(OSError, ValueError):
+            if not self.sidecar.is_symlink() and self.sidecar.is_file():
+                with suppress(OSError, ValueError, RecursionError):
+                    meta = json.loads(self.sidecar.read_bytes())
+                    if isinstance(meta, dict):
+                        self.meta = meta
+            with suppress(OSError, ValueError, RecursionError):
                 keys = json.loads(self.index.read_bytes())
                 if isinstance(keys, dict):
                     self.keys = {
@@ -694,6 +731,56 @@ class InputCache:
                         and re.fullmatch("[a-f0-9]{64}", k)
                         and re.fullmatch("[a-f0-9]{64}", v)
                     }
+
+    @staticmethod
+    def _stamp(st: os.stat_result) -> Json:
+        return {"dev": st.st_dev, "ino": st.st_ino, "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+
+    def _verified(self, path: Path, digest: str, item: Json) -> str | None:
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            return None
+        agent = getattr(_local, "agent", None)
+        record = self.meta.get(digest)
+        if stat.S_ISREG(st.st_mode) and st.st_size == item["size_bytes"]:
+            md5 = item.get("md5") if not item.get("sha256") else None
+            if (
+                self.mode == "auto"
+                and not st.st_mode & 0o222
+                and st.st_ino
+                and isinstance(record, dict)
+                and all(record.get(k) == v for k, v in self._stamp(st).items())
+                and (os.name == "nt" or record.get("ctime_ns") == st.st_ctime_ns)
+                and isinstance(record.get("md5"), str)
+                and re.fullmatch("[0-9a-f]{32}", record["md5"])
+                and (not md5 or record["md5"] == md5)
+            ):
+                if agent:
+                    agent.transfer["cache_fast_hits"] += 1
+                return str(record["md5"])
+            start = time.monotonic()
+            pair = hash_file(path)
+            if agent:
+                with self.commit:
+                    agent.transfer["cache_rehash_bytes"] += st.st_size
+                    agent.phases["verify"] += elapsed(max(start, agent.verified))
+                    agent.verified = time.monotonic()
+            if pair[0] == digest and (not md5 or pair[1] == md5):
+                path.chmod(0o444)
+                return pair[1]
+        if agent:
+            agent.transfer["cache_invalidations"] += 1
+        return None
+
+    def _link(self, cached: Path, path: Path, md5: str) -> None:
+        # Per-content locks serialize aliases. Neither copies nor hashing use the global lock.
+        try:
+            os.link(cached, path)
+        except OSError:
+            shutil.copyfile(cached, path)
+            path.chmod(0o444)
+        self.sealed[cached.name] = self._stamp(os.lstat(cached)) | {"md5": md5}
 
     def stage(self, plan: Json, item: Json, path: Path, timeout: float) -> None:
         size = item["size_bytes"]
@@ -716,53 +803,31 @@ class InputCache:
             raise ValueError("invalid digest")
         with self.locks.setdefault(key, threading.Lock()):
             digest = sha or self.keys.get(key)
-            cached = self.root / (digest or key)
-
-            def valid() -> bool:
-                if (
-                    not digest
-                    or cached.is_symlink()
-                    or not cached.is_file()
-                    or cached.stat().st_size != size
-                ):
-                    return False
-                with cached.open("rb") as f:
-                    if hashlib.file_digest(f, "sha256").hexdigest() != digest:
-                        return False
-                    if not sha and item.get("md5"):
-                        f.seek(0)
-                        return bool(hashlib.file_digest(f, "md5").hexdigest() == item["md5"])
-                    return True
-
-            def link() -> None:
-                cached.chmod(0o444)
-                try:
-                    os.link(cached, path)
-                except OSError:
-                    shutil.copyfile(cached, path)
-                    path.chmod(0o444)
-
-            with self.commit:
-                if valid():
-                    link()
-                    if agent := getattr(_local, "agent", None):
-                        agent.transfer["cache_hits"] += 1
-                        agent.transfer["cache_hit_bytes"] += size
-                    return
+            hint = digest
+            if digest:
+                with self.content.setdefault(digest, threading.Lock()):
+                    cached = self.root / digest
+                    if md5 := self._verified(cached, digest, item):
+                        self._link(cached, path, md5)
+                        if agent := getattr(_local, "agent", None):
+                            agent.transfer.update(cache_hits=1, cache_hit_bytes=size)
+                        return
             temp = self.root / (key + ".tmp")
             discard(temp)
             try:
-                download(plan, item, temp, timeout)
-                if not sha:
-                    with temp.open("rb") as f:
-                        digest = hashlib.file_digest(f, "sha256").hexdigest()
+                digest, md5 = download(plan, item, temp, timeout) or hash_file(temp)
+                with self.content.setdefault(digest, threading.Lock()):
                     cached = self.root / digest
-                with self.commit:
-                    # Different object keys may resolve to the very same content.
-                    if not valid():
+                    # Different object keys can converge after their parallel transfers.
+                    if (digest == hint and digest not in self.sealed) or not self._verified(
+                        cached, digest, item
+                    ):
+                        if cached.is_symlink() or cached.exists():
+                            discard(cached)
                         os.replace(temp, cached)
-                    link()
-                    if not sha and digest:
+                        cached.chmod(0o444)
+                    self._link(cached, path, md5)
+                    if not sha:
                         self.keys[key] = digest
             finally:
                 discard(temp)
@@ -770,24 +835,33 @@ class InputCache:
     def prune(self, *, final: bool = False) -> None:
         if not self.enabled or not self.root.is_dir() or self.root.resolve() != self.root:
             return
-        if self.limit is None and not (final and (os.name == "nt" or self.keys)):
+        if not final and self.limit is None:
             return
         entries = [
-            (p.stat(), p)
+            (os.lstat(p), p)
             for p in self.root.iterdir()
             if re.fullmatch("[a-f0-9]{64}", p.name) and not p.is_symlink() and p.is_file()
         ]
         total = sum(st.st_size for st, _ in entries)
+        records = {}
         for st, path in sorted(entries, key=lambda pair: pair[0].st_mtime_ns):
             if self.limit is not None and total > self.limit and st.st_nlink == 1:
                 discard(path)
                 total -= st.st_size
-            elif os.name == "nt":
-                # Removing a read-only hard link on Windows resets the shared attribute.
-                path.chmod(0o444)
-        if final and self.keys:
-            remaining = {k: v for k, v in self.keys.items() if (self.root / v).is_file()}
-            atomic_copy(self.index, BytesIO(json.dumps(remaining).encode()))
+            elif final:
+                # Removing the last sandbox link changes POSIX ctime and can reset
+                # the Windows read-only attribute. Seal only known, unchanged content.
+                entry = self.sealed.get(path.name)
+                if entry and all(entry.get(k) == v for k, v in self._stamp(st).items()):
+                    path.chmod(0o444)
+                    records[path.name] = entry | {"ctime_ns": os.lstat(path).st_ctime_ns}
+                elif path.name in self.meta and not entry:
+                    records[path.name] = self.meta[path.name]
+        if final:
+            remaining = {k: v for k, v in self.keys.items() if v in records}
+            for sidecar, data in ((self.index, remaining), (self.sidecar, records)):
+                if not sidecar.is_symlink() and not sidecar.is_junction():
+                    atomic_copy(sidecar, BytesIO(json.dumps(data).encode()))
 
 
 class Agent:
@@ -813,7 +887,15 @@ class Agent:
         self.verified = self.start
         self.phases = dict.fromkeys(("download", "verify", "run", "outputs", "finalize"), 0)
         self.transfer: Counter[str] = Counter(
-            download_bytes=0, upload_bytes=0, retry_bytes=0, retries=0, cache_hits=0, cache_hit_bytes=0
+            download_bytes=0,
+            upload_bytes=0,
+            retry_bytes=0,
+            retries=0,
+            cache_hits=0,
+            cache_hit_bytes=0,
+            cache_fast_hits=0,
+            cache_rehash_bytes=0,
+            cache_invalidations=0,
         )
         self.ckpt = dict.fromkeys(("committed", "superseded", "max_upload_ms", "max_stall_ms"), 0)
         self.http: Counter[str] = Counter()

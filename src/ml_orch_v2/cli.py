@@ -105,7 +105,12 @@ def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
         case "logs":
             return m.logs(key, args.tail_bytes)
         case "extend":
-            m.extend(key, args.seconds)
+            m.extend(
+                key,
+                getattr(args, "seconds", None),
+                acquire_timeout_s=getattr(args, "acquire_timeout_s", None),
+                request_key=getattr(args, "request_key", None),
+            )
             return m.status(key)
         case "fetch":
             return m.fetch_to(key, args.ref, args.destination)
@@ -202,7 +207,9 @@ def main() -> int:
             if name in ("plan", "submit", "resume"):
                 p.add_argument("--prefer", choices=["speed", "cost"])
             if name == "extend":
-                p.add_argument("seconds", type=float)
+                p.add_argument("seconds", type=float, nargs="?")
+                p.add_argument("--acquire-timeout", dest="acquire_timeout_s", type=float)
+                p.add_argument("--key", dest="request_key")
             if name == "fetch":
                 p.add_argument("ref")
                 p.add_argument("destination", type=Path)

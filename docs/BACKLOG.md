@@ -30,7 +30,7 @@
 - **现场现象**：第 3 轮抢 `G4` 返回干净 503 后，紧随其后的 `colab sessions` 核验遭遇一次 4.3 秒的瞬时网络/代理抖动（`rc=1`），`ensure()` 直接抛出 `IO` → 进入 `PendingVerify` → 420 秒后 `CREATE_EXPIRED`（0 CU），白白消耗了 1 次 `max_retries_per_run` 额度并导致整条工作流撞 `retry limit` 停机。
 - **目标修复**：503 拒配后调用 `self.sessions()` 做残留核验时，增加有界短重试（如 2–3 次、间隔 2s），过滤瞬时网络/代理抖动，避免将干净 503 误升级为 `PendingVerify / CREATE_EXPIRED`。
 
-### 6. `run extend` 支持在线延长 `waiting_capacity` 任务的等待窗口
+### [x] 6. `run extend` 支持在线延长 `waiting_capacity` 任务的等待窗口
 - **现场现象**：排队抢卡期间用户要求扩大剩余等待窗口时，`run extend` 目前仅支持已绑定活跃设备的 `stop_by`，对 `waiting_capacity` 排队 Run 报 `StaleLease`，被迫先 `run stop` 等在途建机收尾后再 `wf patch --retry`。
 - **目标修复**：`run extend RUN --acquire-timeout +S`（或扩展 `acquire_by`）允许在排队态直接原子延长等待窗口，不中断在途抢卡。
 
@@ -40,7 +40,7 @@
   1. 在 `dispatch` 的 SSH 上传/启动步骤增加 2–3 次幂等短重试（检查远端同代 `pid`/状态避免重复拉起）；
   2. 若 `generation >= 2` 在 `PENDING_VERIFY` 未启动成功且远端未产生任何执行副作用，优先在同一健康 `D`（或退回重新申卡）受 `max_retries_per_run` 约束自动重试，而不是直接终结整个工作流。
 
-### 8. `D/_cache/` 硬链接缓存全命中后的 `download` 阶段复算耗时优化（实测 234 文件 / 43.86 GB 耗时 157s）
+### [x] 8. `D/_cache/` 硬链接缓存全命中后的 `download` 阶段复算耗时优化（实测 234 文件 / 43.86 GB 耗时 157s）
 - **现场现象**：`M3` 热复用 `M2` 同机 `L4` 时，234 个文件 / 43.86 GB 全部零流量命中本地硬链接（`cache_hits=234, cache_hit_bytes=43.86 GB`，新下载仅 1.00 GB），但 `phases_ms.download` 仍耗时 `157.5s`（2.6 分钟），疑似命中缓存后对 43.86 GB 逐文件重新读盘算 SHA-256 所致（对比 `verify` 仅 3.13s）。
 - **目标修复**：对 `D/_cache/` 内已由本机 `node.py` 校验写入的只读不可变对象（`chmod 0444`），结合 `(inode, size, mtime_ns)` 快速信任校验或并行哈希，把 44 GB 热复用准备时间从 ~157s 压到 `< 15s`。
 

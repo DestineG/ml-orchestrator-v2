@@ -34,6 +34,7 @@ uv run --project . ml-orch-v2 --json run submit demo '{"command":["python","-c",
 | Observed state | Required Agent action |
 |---|---|
 | `waiting_capacity` | Keep original `run_id` (0 devices, 0 CU, does not spend `max_retries_per_run`). Advance via `wf watch`, `wf tick`, `run submit`, or authorized `reconcile --dispatch-due`; **never duplicate-submit**. |
+| Extend a queue | `run extend RUN --acquire-timeout 600 --key extra-1` adds 600 seconds of waiting within the grant. It does not extend training time. |
 | `acquiring` or `PendingVerify` | Reconcile original device only; **never switch hardware or retry blindly**. |
 | Slurm `queued` | Job is accepted by Slurm; wait on original Job ID, never resubmit. |
 | `running` / `finalizing` | Keep reconciling periodically (every 10–15 min for Colab+Drive >45 min to refresh 1h tokens). |
@@ -59,7 +60,7 @@ sandbox/
 ```
 
 - **`command` & `code`/`code_root`**: `command` is an argv array run directly in `ML_WORK_DIR` with **no shell expansion** (use relative `../code/...`, `["sh","-c",...]`, or `os.environ`). Archives are never auto-extracted.
-- **Read-only trees & cache**: `input_roots` and `code_root` must lie inside `readonly_roots` (case-insensitive unique paths; source files must stay immutable until verified). On reusable devices, `input_cache="auto"` shares verified inputs across generations via read-only hard links (`release(D)` wipes the cache).
+- **Read-only trees & cache**: `input_roots` and `code_root` must lie inside `readonly_roots` (case-insensitive unique paths; source files must stay immutable until verified). On reusable devices, `input_cache="auto"` shares verified inputs across generations via read-only hard links (`release(D)` wipes the cache). Use `verify` to rehash every hit or `off` to disable caching.
 - **`ML_RESUME_DIR`**: always exists and is set; empty when fresh. On `run resume`, the checkpoint lands as its numeric sequence (`ML_RESUME_DIR/<seq>`); external `resume_from` keeps its basename. Always scan the directory rather than hardcoding a filename.
 - **Checkpoints & cooperative stop**: write temp files in `ML_WORK_DIR`, then atomically rename complete checkpoints to `ML_CKPT_DIR/ready/<positive-sequence>` periodically on long jobs. `node_agent` uploads queued checkpoints asynchronously and **unlinks `ready/<seq>` once committed to `latest.json`**. Exit `0` only when all `required_outputs` are ready; on `ML_STOP_FILE`, write final `ready/<seq>`, wait with a bounded timeout for unlink, then exit non-zero (e.g. `75`). Unconditional `release` aborts in-flight uploads immediately. Paid devices release at `stop_by` before bounded post-deadline receipt recovery.
 

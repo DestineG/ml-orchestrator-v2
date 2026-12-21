@@ -211,7 +211,7 @@ class TaskSpec:
             raise OrchError("invalid retry backoff")
         if self.reuse_policy not in ("never", "prefer", "require"):
             raise OrchError("invalid reuse_policy")
-        if self.input_cache not in ("auto", "off") or (
+        if self.input_cache not in ("auto", "verify", "off") or (
             self.input_cache_max_bytes is not None
             and (type(self.input_cache_max_bytes) is not int or self.input_cache_max_bytes < 0)
         ):

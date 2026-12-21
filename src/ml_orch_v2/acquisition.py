@@ -204,15 +204,18 @@ def complete_round(
     *,
     busy: bool = False,
 ) -> None:
-    state = "ended"
-    due = None
-    if busy and q["acquire_by"] > q["started_at"]:
-        if now >= q["acquire_by"]:
-            reason = "ACQUIRE_TIMEOUT"
-        else:
-            due = next_attempt(q, now, uniform)
-            state = "waiting_capacity"
     with db.transaction() as c:
+        live = c.execute(RUN, (q["run_id"],)).fetchone()
+        if not live or live["claim_generation"] != q["claim_generation"]:
+            return
+        state = "ended"
+        due = None
+        if busy and live["acquire_by"] > live["started_at"]:
+            if now >= live["acquire_by"]:
+                reason = "ACQUIRE_TIMEOUT"
+            else:
+                due = next_attempt(live, now, uniform)
+                state = "waiting_capacity"
         c.execute(
             f"""UPDATE run_acquisitions SET state=?,next_attempt_at=?,last_reason=?
             WHERE run_id=? AND claim_generation=? AND {UNBOUND}""",

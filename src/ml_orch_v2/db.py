@@ -140,6 +140,13 @@ CREATE TABLE IF NOT EXISTS run_acquisitions (
     tried_json TEXT NOT NULL DEFAULT '[]',
     UNIQUE(grant_id,request_key)
 );
+CREATE TABLE IF NOT EXISTS acquisition_extensions (
+    run_id TEXT NOT NULL REFERENCES run_acquisitions(run_id) ON DELETE CASCADE,
+    request_key TEXT NOT NULL,
+    seconds REAL NOT NULL,
+    PRIMARY KEY(run_id,request_key)
+);
+
 CREATE INDEX IF NOT EXISTS idx_acquire_due ON run_acquisitions(state,next_attempt_at);
 
 -- All terminal paths (including stop, release and receipt recovery) share this fence.

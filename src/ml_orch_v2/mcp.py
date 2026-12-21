@@ -30,7 +30,7 @@ TOOLS = {
     "run_status": "run",
     "run_logs": "run tail_bytes?",
     "run_stop": "run keep_device?",
-    "run_extend": "run seconds",
+    "run_extend": "run seconds? acquire_timeout_s? request_key?",
     "run_fetch": "run ref destination",
     "lease_list": "",
     "lease_release": "device",
@@ -305,6 +305,14 @@ def main() -> None:
             params = request.get("params") if method == "tools/call" else None
             # Preserve pipeline order except for liveness and cancellation during a long wait.
             if master not in _initialized or method == "ping":
+                dispatch(request)
+            elif (
+                isinstance(params, dict)
+                and params.get("name") == "run_extend"
+                and isinstance(params.get("arguments"), dict)
+                and "acquire_timeout_s" in params["arguments"]
+            ):
+                # A queue extension is SQLite-only and must overtake a waiting watch.
                 dispatch(request)
             elif isinstance(params, dict) and params.get("name") in (
                 "grant_revoke",
