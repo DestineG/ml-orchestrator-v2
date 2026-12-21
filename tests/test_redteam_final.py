@@ -11,7 +11,7 @@ from test_redteam_rework import COLD
 
 from ml_orch_v2.adapters.compute_local import LocalProcessCompute
 from ml_orch_v2.master import DEV, TASK, LocalMaster, costs
-from ml_orch_v2.types import HealthResult, PendingVerify, WarmDeviceUnavailable
+from ml_orch_v2.types import HealthResult, PendingVerify, ReleaseResult, WarmDeviceUnavailable
 
 
 def test_same_timestamp_inventory_reaps_real_late_parent_and_child(tmp_path):
@@ -33,7 +33,7 @@ def test_same_timestamp_inventory_reaps_real_late_parent_and_child(tmp_path):
 @pytest.mark.parametrize("late", [True, False])
 def test_ack_probe_failure_retains_budget_across_restart(tmp_path, monkeypatch, late):
     m, c = setup(tmp_path)
-    ensure = c.ensure
+    ensure, inspect = c.ensure, c.inspect
     entered, resume = Event(), Event()
 
     def delayed(*args):
@@ -60,6 +60,8 @@ def test_ack_probe_failure_retains_budget_across_restart(tmp_path, monkeypatch, 
         finally:
             resume.set()
         assert not reply.result()["device_released"]
+        # Inventory and backend release are independent sources of cleanup proof.
+        patch.setattr(c, "release", lambda *args: ReleaseResult(False))
         peer = LocalMaster(tmp_path, m.compute, clock=m.clock)
         peer.reconcile()
         d = peer.db.one(DEV, did)
@@ -68,6 +70,9 @@ def test_ack_probe_failure_retains_budget_across_restart(tmp_path, monkeypatch, 
             actual, upper = costs(conn, "g", "CU", now=m.clock())
         assert actual == 0 and upper >= d["worst_case_cost"] > 0
         assert (did in c.allocations) == late
+        patch.setattr(c, "inspect", inspect)
+        peer.reconcile()
+        assert not peer.status(run)["device_released"]
     peer.reconcile()
     d = peer.db.one(DEV, did)
     assert not d["cleanup_pending"] and d["device_released"]
