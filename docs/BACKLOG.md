@@ -34,6 +34,16 @@
 - **现场现象**：排队抢卡期间用户要求扩大剩余等待窗口时，`run extend` 目前仅支持已绑定活跃设备的 `stop_by`，对 `waiting_capacity` 排队 Run 报 `StaleLease`，被迫先 `run stop` 等在途建机收尾后再 `wf patch --retry`。
 - **目标修复**：`run extend RUN --acquire-timeout +S`（或扩展 `acquire_by`）允许在排队态直接原子延长等待窗口，不中断在途抢卡。
 
-### 7. 实盘已现场修复记录（2026-12-20）
+### 7. 热复用交接（`generation >= 2`）期间瞬态 SSH 抖动（`rc=255`）直接触发 `AGENT_LOST` 并杀机，未自动重试
+- **现场现象**：2026-12-21 `15:03:56`，`M3` 在 `L4`（`dfdb2df32d4a26cce9f34`，已稳跑 9.5 小时）上成功后，紧接着 `E2` 热交接（`generation=3`）在 `ssh` 拉起 `node.py` 的瞬间遇到 1 次 20 秒 Colab SSH 隧道抖动（`rc=255`），`dispatch` 进入 `PENDING_VERIFY`；尽管随后 1 分钟 `reconcile` 探测 `ssh rc=0` 证明 VM 仍然存活，但因 `gen=3` 未启动且无自动重试，`reconcile` 直接判 `AGENT_LOST` 并释放整台 VM（销毁 44 GB `D/_cache/`）且终止工作流，需人工 `wf patch --retry` 才续跑 `E2 → E3`。
+- **目标修复**：
+  1. 在 `dispatch` 的 SSH 上传/启动步骤增加 2–3 次幂等短重试（检查远端同代 `pid`/状态避免重复拉起）；
+  2. 若 `generation >= 2` 在 `PENDING_VERIFY` 未启动成功且远端未产生任何执行副作用，优先在同一健康 `D`（或退回重新申卡）受 `max_retries_per_run` 约束自动重试，而不是直接终结整个工作流。
+
+### 8. `D/_cache/` 硬链接缓存全命中后的 `download` 阶段复算耗时优化（实测 234 文件 / 43.86 GB 耗时 157s）
+- **现场现象**：`M3` 热复用 `M2` 同机 `L4` 时，234 个文件 / 43.86 GB 全部零流量命中本地硬链接（`cache_hits=234, cache_hit_bytes=43.86 GB`，新下载仅 1.00 GB），但 `phases_ms.download` 仍耗时 `157.5s`（2.6 分钟），疑似命中缓存后对 43.86 GB 逐文件重新读盘算 SHA-256 所致（对比 `verify` 仅 3.13s）。
+- **目标修复**：对 `D/_cache/` 内已由本机 `node.py` 校验写入的只读不可变对象（`chmod 0444`），结合 `(inode, size, mtime_ns)` 快速信任校验或并行哈希，把 44 GB 热复用准备时间从 ~157s 压到 `< 15s`。
+
+### 9. 实盘已现场修复记录（2026-12-20）
 - **`bd4c31f`**：修复 `compute_colab.py:255` 使用整段 `re.fullmatch` 导致真实多行 `[colab]` 503 拒配输出被误判为 `PendingVerify → CREATE_EXPIRED` 的问题（保留对混合输出与 `"503 ms"` 的严格拦截）。
 - **`56e0737`**：为 `compute_colab.py` 503 拒配后的 `self.sessions()` 残留核验增加 3 次短重试（2s 间隔），避免瞬时网络/代理抖动将干净 503 误升级为 `CREATE_EXPIRED`。
