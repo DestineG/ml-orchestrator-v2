@@ -2456,7 +2456,7 @@ class LocalMaster:
             with self._maintenance(initial_deadline=initial_deadline):
                 self._reconcile(now, dispatch_due)
 
-    def _expire_unknown(self, did: str, gen: int, now: float) -> None:
+    def _expire_unknown(self, did: str, gen: int, now: float, *, terminated: bool = False) -> None:
         # Never infer absence from an inconclusive inventory. Fence the
         # original generation before cleanup, with no speculative successor.
         with self.db.transaction() as c:
@@ -2468,8 +2468,28 @@ class LocalMaster:
             ).fetchone()
             if not t or t["receipt_ref"] or t["phase"] == "ended":
                 return
-            timeout = json.loads(t["spec_json"]).get("heartbeat_timeout_s") or self.heartbeat_timeout_s
-            if d["phase"] == "acquiring":
+            spec = json.loads(t["spec_json"])
+            timeout = spec.get("heartbeat_timeout_s") or self.heartbeat_timeout_s
+            if terminated or t["verify_until"] is not None:
+                # A scheduler can confirm completion after provisionally reporting
+                # queued. Bound receipt recovery even when no heartbeat was ever due.
+                until = t["verify_until"]
+                if until is None:
+                    grace = min(spec.get("receipt_grace_s", 15), MAX_RECEIPT_GRACE_S, timeout)
+                    until = min(d["stop_by"], now + grace)
+                    if t["phase"] == "running":
+                        last = t["last_heartbeat_at"] or t["started_at"] or t["created_at"]
+                        until = min(until, last + timeout)
+                    c.execute(
+                        """UPDATE task_leases SET verify_until=?,
+                        phase=CASE WHEN phase='queued' THEN 'finalizing' ELSE phase END
+                        WHERE task_lease_id=?""",
+                        (until, t["task_lease_id"]),
+                    )
+                if now < until:
+                    return
+                reason = "AGENT_LOST"
+            elif d["phase"] == "acquiring":
                 # A warm generation already has its provider handle. A fresh
                 # fenced heartbeat proves execution even if the ACK was lost.
                 if (
@@ -2620,15 +2640,16 @@ class LocalMaster:
                     if release_if_due(d):
                         continue
                 verification = self.db.rows(
-                    """SELECT verify_until FROM task_leases WHERE device_lease_id=?
-                    AND generation=? AND receipt_ref IS NOT NULL AND phase!='ended'""",
+                    """SELECT receipt_ref FROM task_leases WHERE device_lease_id=?
+                    AND generation=? AND (receipt_ref IS NOT NULL OR verify_until IS NOT NULL)
+                    AND phase!='ended'""",
                     did,
                     gen,
                 )
                 storage_failed = False
                 try:
                     with self.diag.scope(device=did, generation=gen):
-                        terminal = bool(verification) or sync(
+                        terminal = bool(verification and verification[0]["receipt_ref"]) or sync(
                             self.db, self.storage, d, self.diag, clock=observation_time
                         )
                 except (
@@ -2645,6 +2666,10 @@ class LocalMaster:
                     storage_failed = True
                     terminal = False
                 if release_if_due(d):
+                    continue
+                if verification and not terminal:
+                    # Confirmed termination survives restart and later inventory outages.
+                    self._expire_unknown(did, gen, now)
                     continue
                 if terminal:
                     # A receipt proves the task exited. Confirm cleanup before offering a warm slot.
@@ -2753,7 +2778,7 @@ class LocalMaster:
                 if item.state == "unknown" or (
                     storage_failed and item.state not in ("queued", "running")
                 ):
-                    self._expire_unknown(did, gen, now)
+                    self._expire_unknown(did, gen, now, terminated=item.state in ("finished", "lost"))
                     continue
                 if d["phase"] == "acquiring" and not self.activate(
                     did,

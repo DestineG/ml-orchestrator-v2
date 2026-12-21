@@ -1,5 +1,8 @@
 """Boundaries between release, scheduler inventory and storage observations."""
 
+import json
+import os
+import time
 from dataclasses import replace
 
 import pytest
@@ -103,6 +106,63 @@ def test_slurm_transitions_before_heartbeat_reap_during_outage(tmp_path, http_ro
     m.reconcile()
     assert m.status(run)["reason"] == "AGENT_LOST"
     assert len(commands.calls_for("scancel")) == len(commands.calls_for("sbatch")) == 1
+
+
+@pytest.mark.parametrize("initial", ["PENDING", "RUNNING"])
+@pytest.mark.parametrize("recover", [False, True], ids=["outage", "late_receipt"])
+def test_slurm_finished_during_storage_outage(tmp_path, http_root, monkeypatch, initial, recover):
+    commands = Commands()
+    slots = tmp_path / "slots"
+    slurm = SlurmAdapter("G4", 64, 100, root=slots, runner=commands)
+    clock = Clock()
+    m = LocalMaster(tmp_path, {"slurm": slurm}, clock=clock)
+    prefix = http_root + "/jobs"
+    m.create_grant(Grant("g", ("slurm",), managed_output_prefix=prefix, max_concurrent_devices=1))
+    spec = TaskSpec(("train",), duration_s=900, heartbeat_timeout_s=60, receipt_grace_s=5)
+    task = m.submit("g", spec)
+    run, did, tid = task["run"], task["device_lease"], task["task_lease"]
+    commands.jobs["901"] = ("orch-" + did, initial)
+    store, _ = m.storage.locate(prefix)
+    monkeypatch.setattr(store, "read_small", unavailable)
+    m.reconcile()
+    assert m.status(run)["phase"] == ("queued" if initial == "PENDING" else "running")
+
+    # One missing squeue row is provisional. Age the real adapter marker
+    # through the visibility interval before the second observation.
+    commands.jobs.clear()
+    m.reconcile()
+    assert m.status(run)["phase"] == "queued"
+    assert m.db.one(TASK, run)["verify_until"] is None
+    os.utime(slots / did / "1" / "absent", (time.time() - 4,) * 2)
+    clock.now += 4
+    m.reconcile()
+    assert m.status(run)["phase"] == "finalizing"
+    assert m.poll_delay(300) == pytest.approx(5)
+    assert not m.status(run)["device_released"]
+
+    # Restarting the controller cannot reset the receipt grace period.
+    peer = LocalMaster(tmp_path, m.compute, clock=clock)
+    store, _ = peer.storage.locate(prefix)
+    read = store.read_small
+    monkeypatch.setattr(store, "read_small", unavailable)
+    clock.now += 4
+    peer.reconcile()
+    assert peer.poll_delay(300) == pytest.approx(1)
+    if recover:
+        receipt = {"fence": f"{did}:1:{tid}", "ts": clock(), "exit_code": 0}
+        store.put_small(f"{prefix}/{tid}/terminal.json", json.dumps(receipt).encode())
+        monkeypatch.setattr(store, "read_small", read)
+    else:
+        clock.now += 1
+    peer.reconcile()
+    result = peer.status(run)
+    assert result["task_result"] == ("succeeded" if recover else "lost")
+    assert bool(result["receipt"]) == recover
+    assert result["device_released"] and not peer.leases()
+    assert not commands.calls_for("scancel")
+    replacement = peer.submit("g", spec)
+    assert replacement["device_lease"] != did and len(commands.calls_for("sbatch")) == 2
+    assert peer.stop(replacement["run"])
 
 
 def warm_task(m, c, monkeypatch, *, uncertain):
