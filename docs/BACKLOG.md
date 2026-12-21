@@ -47,3 +47,15 @@
 ### 9. 实盘已现场修复记录（2026-12-20）
 - **`bd4c31f`**：修复 `compute_colab.py:255` 使用整段 `re.fullmatch` 导致真实多行 `[colab]` 503 拒配输出被误判为 `PendingVerify → CREATE_EXPIRED` 的问题（保留对混合输出与 `"503 ms"` 的严格拦截）。
 - **`56e0737`**：为 `compute_colab.py` 503 拒配后的 `self.sessions()` 残留核验增加 3 次短重试（2s 间隔），避免瞬时网络/代理抖动将干净 503 误升级为 `CREATE_EXPIRED`。
+
+## P2 · 二轮全量实盘新发现（2026-12-22）
+
+### 10. Colab 冷启动（`gen=1`）SSH 隧道延迟就绪超过首次 `dispatch` 重试窗，误将已抢到的健康卡 `CREATE_EXPIRED` 释放
+- **现场现象**：2026-12-22 `01:33:16` `M1_BASE` 在 `repro-v3-full-v2-r1` 中成功向 Colab 申请到 `L4`（`d8a1f105fb24d520bf35d`，`01:35:26` `colab new rc=0`）。随后 `01:35:46–01:36:13` 连续 6 次 SSH 均返回 `rc=255`，约 47 秒后 `dispatch` 放弃进入 `PENDING_VERIFY`；但 **`01:38:03`（建机返回后 2 分 37 秒）SSH 才真正打通（`rc=0`）**，此时 `reconcile` 按只查不派发原则不再补推，拖至 `01:40:28` 过期释放（损失 0.21 CU 且白白放走已抢到的卡）。同一时间 `colab` API 均 1.6s 正常返回，证实为 Colab 后端新容器 SSH 代理冷启动慢半拍。
+- **目标修复**：
+  1. 对新建容器（`gen=1`）在 `colab new` 返回成功后的首次 SSH 就绪等待，支持可配置/更宽裕的冷启动退避窗（例如总计 180s、指数退避 `2s/4s/8s/15s...`，同时每轮遵守 Grant 撤销/释放取消回调与 `create_by`/`stop_by` 上限）；
+  2. 或在 `reconcile` 确认 `gen=1` 处于 `unstarted` 且 SSH 已通、尚在 `create_by` 内时，允许与 `gen>=2` 对等触发一次幂等补推（带 `slot/.boot.lock` 防双启）。
+
+### 11. 抢卡排队支持原生「分阶段放宽候选卡型」（Staged Hardware Fallback）
+- **需求来源**：用户实盘提出“前 2 小时只抢 `G4`/`H100`，2 小时后仍无容量再自动加入 `A100`/`L4`”，目前需由外部定时执行 `wf patch` 实现。
+- **目标设计**：在 `needs` / `acquisition` 中支持可选分阶段策略（全部受 `Grant.allowed_hardware` 硬白名单约束），按已等待时长自动解锁下一档候选卡型，无需人工干预或中断排队。
