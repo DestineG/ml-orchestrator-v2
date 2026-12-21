@@ -134,7 +134,7 @@ def test_probe_visibility_fail_closed(tmp_path, monkeypatch):
     local = LocalProcessCompute(tmp_path, gpus=(3,), hardware="L4")
     for h in ("cpu", "v6e1"):
         assert local.health_check("d", hardware=h, deep=True).gpu_ok is None
-    assert LocalProcessCompute(tmp_path, hardware="L4", gpus=()).health_check("d").gpu_ok is None
+    assert LocalProcessCompute(tmp_path, hardware="L4", gpus=()).health_check("d").gpu_ok is False
     assert local.health_check("d", deep=True).healthy
     assert calls[0][-2:] == ["-i", "3"] and "cuCtxDestroy_v2" in calls[1][-1]
     assert not local.health_check("d").healthy

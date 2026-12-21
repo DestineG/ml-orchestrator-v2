@@ -114,13 +114,14 @@ def test_stale_observation_cannot_cancel_successor(tmp_path, monkeypatch, source
         try:
             assert entered.wait(5)
             parent = m.db.one("SELECT * FROM task_leases")
+            before = m.db.one(DEV, parent["device_lease_id"])["release_rev"]
             m.clock.now += 1
             end(peer, c, seq=1)
             child = peer.evaluate_auto_resume(parent["run_id"])
             assert child and child["phase"] == "running"
             with peer.db.transaction() as conn:
                 assert not acquisition.freeze_late(
-                    conn, parent["device_lease_id"], "stale", m.clock(), observed_at=m.clock()
+                    conn, parent["device_lease_id"], "stale", m.clock(), observed_rev=before
                 )
             m.clock.now += 1
         finally:

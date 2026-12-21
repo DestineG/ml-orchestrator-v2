@@ -39,14 +39,14 @@ def probe(
     path: str, hardware: str, gpus: tuple[int, ...] | None, deep: bool, deadline: float | None = None
 ) -> tuple[float, bool | None]:
     free = shutil.disk_usage(os.path.expanduser(path)).free / 2**30
-    if hardware.lower() in ("", "cpu") or hardware.lower().startswith(TPU_PREFIXES) or gpus == ():
+    if hardware.lower() in ("", "cpu") or hardware.lower().startswith(TPU_PREFIXES):
         return free, None
     env = os.environ.copy()
     if gpus is not None:
         env["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, gpus))
     visible = env.get("CUDA_VISIBLE_DEVICES")
-    if visible in ("", "-1"):
-        return free, None
+    if visible is not None and visible.strip() in ("", "-1"):
+        return free, False
     cmd = ["nvidia-smi", "--query-gpu=index,name", "--format=csv,noheader"]
     if visible:
         cmd += ["-i", visible]
@@ -109,7 +109,7 @@ def result(value: str | tuple[float, bool | None], minimum: float) -> HealthResu
     free, gpu = json.loads(value) if isinstance(value, str) else value
     if not math.isfinite(free) or (gpu is not None and type(gpu) is not bool):
         raise ValueError("invalid health response")
-    reason = "DISK" if free < minimum else "GPU" if gpu is False else None
+    reason = "DISK" if free < minimum else "GPU_UNHEALTHY" if gpu is False else None
     return HealthResult(reason is None, reason, free, gpu, time.time())
 
 

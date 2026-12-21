@@ -161,6 +161,7 @@ def sync(
     *,
     recover_by: float | None = None,
     probe_attempt: int | None = None,
+    observed_at: float | None = None,
 ) -> bool:
     key = d["device_lease_id"], d["generation"]
     query = ACTIVE if recover_by is None else DEADLINE + FENCE
@@ -285,7 +286,7 @@ def sync(
     if not doc and not latest:
         return False
     spec = json.loads(t["spec_json"])
-    now = time.time()
+    now = time.time() if observed_at is None else observed_at
     sample: Json = {}
     with db.transaction() as c:
         if recover_by is not None and time.monotonic() >= recover_by:
@@ -375,11 +376,19 @@ def sync(
                     sample = {k: metrics[k] for k in (*GROUPS, "black_box", "diag_seq") if k in metrics}
                 if previous:
                     status["diag_seq"] = previous
+                # Reading an old status for the first time cannot prove a warm
+                # launch is still alive. After adoption, use local arrival times
+                # for advancing heartbeats as usual (remote clocks may drift).
+                heartbeat = (
+                    min(now, ts)
+                    if key[1] >= 2 and live["phase"] == "acquiring" and not terminal
+                    else now
+                )
                 c.execute(
                     """UPDATE task_leases SET last_heartbeat_at=?,remote_ts=?,telemetry_json=?,
                   oom_kill_baseline=coalesce(oom_kill_baseline,?), status_json=? WHERE task_lease_id=?""",
                     (
-                        now,
+                        heartbeat,
                         ts,
                         json.dumps(doc.get("memory", {})),
                         doc.get("oom_kill_baseline", doc.get("memory", {}).get("oom_kill")),

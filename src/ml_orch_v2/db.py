@@ -257,9 +257,21 @@ class Database:
                 ("health_json", "TEXT"),
                 ("health_checked_at", "REAL"),
                 ("handoff_until", "REAL"),
+                ("release_rev", "INTEGER NOT NULL DEFAULT 0"),
+                ("cleanup_pending", "INTEGER NOT NULL DEFAULT 0"),
             ):
                 if name not in device_columns:
                     conn.execute(f"ALTER TABLE device_leases ADD COLUMN {name} {kind}")
+            # A provider snapshot may only reopen releases committed before it began.
+            # SQLite serializes writers, so the indexed maximum is a logical clock.
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_release_rev ON device_leases(release_rev)")
+            conn.execute("""CREATE TRIGGER IF NOT EXISTS release_revision
+                AFTER UPDATE OF device_released,cleanup_pending ON device_leases
+                WHEN OLD.device_released != NEW.device_released OR OLD.cleanup_pending != NEW.cleanup_pending
+                BEGIN
+                    UPDATE device_leases SET release_rev=(SELECT max(release_rev)+1 FROM device_leases)
+                    WHERE device_lease_id=NEW.device_lease_id;
+                END""")
             queue_columns = {r[1] for r in conn.execute("PRAGMA table_info(run_acquisitions)")}
             if "hw_faults_json" not in queue_columns:
                 conn.execute(
