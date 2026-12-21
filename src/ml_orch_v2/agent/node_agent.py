@@ -63,9 +63,18 @@ def elapsed(start: float) -> int:
     return round((time.monotonic() - start) * 1000)
 
 
+def transfer_lock(agent: Any) -> threading.Lock:
+    # Standalone transfer helpers may run without a supervisor.
+    return agent.cache.commit if hasattr(agent, "cache") else _transfer_lock
+
+
+_transfer_lock = threading.Lock()
+
+
 def note_retry(op: str, size: int = 0) -> None:
     if a := getattr(_local, "agent", None):
-        a.transfer.update(retries=1, retry_bytes=size)
+        with transfer_lock(a):
+            a.transfer.update(retries=1, retry_bytes=size)
         a.box.append({"op": op, "error_code": "RETRY", "bytes": size})
 
 
@@ -523,9 +532,10 @@ def download(plan: Json, item: Json, path: Path, timeout: float) -> tuple[str, s
                 raise ValueError("input digest mismatch")
             path.chmod(0o444)
             if a := getattr(_local, "agent", None):
-                a.transfer["download_bytes"] += item["size_bytes"]
-                a.phases["verify"] += elapsed(max(verifying, a.verified))
-                a.verified = time.monotonic()
+                with transfer_lock(a):
+                    a.transfer["download_bytes"] += item["size_bytes"]
+                    a.phases["verify"] += elapsed(max(verifying, a.verified))
+                    a.verified = time.monotonic()
             return pair
         except ERRORS as exc:
             if getattr(exc, "errno", None) == 416:
@@ -625,7 +635,8 @@ def upload(plan: Json, name: str, data: Path | bytes, timeout: float) -> Json:
         else:
             meta["file_id"] = drive_put(plan, name, src, size, timeout)
     if isinstance(data, Path) and (a := getattr(_local, "agent", None)):
-        a.transfer["upload_bytes"] += size
+        with transfer_lock(a):
+            a.transfer["upload_bytes"] += size
     return meta
 
 
@@ -678,6 +689,9 @@ def cleanup_sandbox(root: Path) -> None:
     def retry(fn: Callable[..., Any], path: str, exc: BaseException) -> None:
         if not isinstance(exc, PermissionError) or Path(path).is_symlink():
             raise exc
+        if os.name == "nt" and os.path.isfile(path) and os.stat(path).st_nlink > 1:
+            discard(Path(path))
+            return
         os.chmod(path, 0o700)
         fn(path)
 
@@ -687,9 +701,45 @@ def cleanup_sandbox(root: Path) -> None:
 
 
 def discard(path: Path) -> None:
-    if os.name == "nt" and path.is_file() and not path.is_symlink():
+    if sys.platform == "win32" and path.is_file() and not path.is_symlink():
+        # Clearing a read-only attribute on one hardlink alters every alias.
+        # Delete the directory entry with FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE.
+        st = os.lstat(path)
+        if st.st_nlink > 1 and not st.st_mode & 0o222:
+            import ctypes
+
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel.CreateFileW.restype = ctypes.c_void_p
+            handle = ctypes.c_void_p(kernel.CreateFileW(str(path), 0x10000, 7, None, 3, 0, None))
+            if handle.value == ctypes.c_void_p(-1).value:
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                flags = ctypes.c_uint32(1 | 2 | 16)
+                if not kernel.SetFileInformationByHandle(handle, 21, ctypes.byref(flags), 4):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                return
+            finally:
+                kernel.CloseHandle(handle)
         path.chmod(0o600)
     path.unlink(missing_ok=True)
+
+
+def change_time(path: Path, st: os.stat_result) -> int | None:
+    # Windows st_ctime is creation time. Query the NT change time while all
+    # staged links still exist, before unlink itself can change this timestamp.
+    if sys.platform != "win32":
+        return st.st_ctime_ns
+    import ctypes
+    import msvcrt
+
+    info = (ctypes.c_int64 * 5)()
+    with path.open("rb") as f:
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(f.fileno()))
+        if ctypes.windll.kernel32.GetFileInformationByHandleEx(
+            handle, 0, ctypes.byref(info), ctypes.sizeof(info)
+        ):
+            return info[3]
+    return None
 
 
 class InputCache:
@@ -706,9 +756,11 @@ class InputCache:
         self.content: dict[str, threading.Lock] = {}
         self.meta: Json = {}
         self.sealed: Json = {}
+        self.changes: dict[str, int | None] = {}
         self.sidecar = self.root / "meta.json"
         # Providers with only MD5 or ETag metadata need a pinned object -> SHA-256 hint.
         self.keys: dict[str, str] = {}
+        self.sources: dict[str, set[str]] = {}
         self.index = self.root / "keys.json"
         if (
             self.enabled
@@ -732,6 +784,15 @@ class InputCache:
                         and re.fullmatch("[a-f0-9]{64}", v)
                     }
 
+            for key, digest in self.keys.items():
+                record = self.meta.get(digest)
+                if (
+                    isinstance(record, dict)
+                    and isinstance(record.get("sources"), list)
+                    and key in record["sources"]
+                ):
+                    self.sources.setdefault(digest, set()).add(key)
+
     @staticmethod
     def _stamp(st: os.stat_result) -> Json:
         return {"dev": st.st_dev, "ino": st.st_ino, "size": st.st_size, "mtime_ns": st.st_mtime_ns}
@@ -751,13 +812,14 @@ class InputCache:
                 and st.st_ino
                 and isinstance(record, dict)
                 and all(record.get(k) == v for k, v in self._stamp(st).items())
-                and (os.name == "nt" or record.get("ctime_ns") == st.st_ctime_ns)
+                and record.get("ctime_ns") == st.st_ctime_ns
                 and isinstance(record.get("md5"), str)
                 and re.fullmatch("[0-9a-f]{32}", record["md5"])
                 and (not md5 or record["md5"] == md5)
             ):
                 if agent:
-                    agent.transfer["cache_fast_hits"] += 1
+                    with self.commit:
+                        agent.transfer["cache_fast_hits"] += 1
                 return str(record["md5"])
             start = time.monotonic()
             pair = hash_file(path)
@@ -770,7 +832,8 @@ class InputCache:
                 path.chmod(0o444)
                 return pair[1]
         if agent:
-            agent.transfer["cache_invalidations"] += 1
+            with self.commit:
+                agent.transfer["cache_invalidations"] += 1
         return None
 
     def _link(self, cached: Path, path: Path, md5: str) -> None:
@@ -780,7 +843,13 @@ class InputCache:
         except OSError:
             shutil.copyfile(cached, path)
             path.chmod(0o444)
-        self.sealed[cached.name] = self._stamp(os.lstat(cached)) | {"md5": md5}
+        st = os.lstat(cached)
+        self.changes[cached.name] = change_time(cached, st)
+        self.meta[cached.name] = self.sealed[cached.name] = self._stamp(st) | {
+            "ctime_ns": st.st_ctime_ns,
+            "md5": md5,
+            "sources": list(self.sources.get(cached.name, ())),
+        }
 
     def stage(self, plan: Json, item: Json, path: Path, timeout: float) -> None:
         size = item["size_bytes"]
@@ -803,6 +872,16 @@ class InputCache:
             raise ValueError("invalid digest")
         with self.locks.setdefault(key, threading.Lock()):
             digest = sha or self.keys.get(key)
+            if digest and not sha and not item.get("md5"):
+                # An ETag authenticates a source version, not the bytes of a different cache entry.
+                record = self.meta.get(digest)
+                if (
+                    not isinstance(record, dict)
+                    or record.get("size") != size
+                    or not isinstance(record.get("sources"), list)
+                    or key not in record["sources"]
+                ):
+                    digest = None
             hint = digest
             if digest:
                 with self.content.setdefault(digest, threading.Lock()):
@@ -810,7 +889,8 @@ class InputCache:
                     if md5 := self._verified(cached, digest, item):
                         self._link(cached, path, md5)
                         if agent := getattr(_local, "agent", None):
-                            agent.transfer.update(cache_hits=1, cache_hit_bytes=size)
+                            with self.commit:
+                                agent.transfer.update(cache_hits=1, cache_hit_bytes=size)
                         return
             temp = self.root / (key + ".tmp")
             discard(temp)
@@ -826,11 +906,29 @@ class InputCache:
                             discard(cached)
                         os.replace(temp, cached)
                         cached.chmod(0o444)
-                    self._link(cached, path, md5)
                     if not sha:
                         self.keys[key] = digest
+                        self.sources.setdefault(digest, set()).add(key)
+                    self._link(cached, path, md5)
             finally:
                 discard(temp)
+
+    def before_cleanup(self) -> None:
+        # POSIX unlink changes ctime. Check it before removing our own links.
+        for digest, entry in self.sealed.items():
+            try:
+                st = os.lstat(self.root / digest)
+                if (
+                    stat.S_ISREG(st.st_mode)
+                    and not st.st_mode & 0o222
+                    and st.st_ctime_ns == entry["ctime_ns"]
+                    and self.changes[digest] is not None
+                    and change_time(self.root / digest, st) == self.changes[digest]
+                ):
+                    continue
+            except OSError:
+                pass
+            entry.clear()
 
     def prune(self, *, final: bool = False) -> None:
         if not self.enabled or not self.root.is_dir() or self.root.resolve() != self.root:
@@ -849,14 +947,18 @@ class InputCache:
                 discard(path)
                 total -= st.st_size
             elif final:
-                # Removing the last sandbox link changes POSIX ctime and can reset
-                # the Windows read-only attribute. Seal only known, unchanged content.
-                entry = self.sealed.get(path.name)
-                if entry and all(entry.get(k) == v for k, v in self._stamp(st).items()):
-                    path.chmod(0o444)
-                    records[path.name] = entry | {"ctime_ns": os.lstat(path).st_ctime_ns}
-                elif path.name in self.meta and not entry:
-                    records[path.name] = self.meta[path.name]
+                entry = self.sealed.get(path.name, self.meta.get(path.name))
+                if (
+                    isinstance(entry, dict)
+                    and not st.st_mode & 0o222
+                    and st.st_nlink == 1
+                    and all(entry.get(k) == v for k, v in self._stamp(st).items())
+                    and (
+                        entry.get("ctime_ns") == st.st_ctime_ns
+                        or (os.name != "nt" and path.name in self.sealed)
+                    )
+                ):
+                    records[path.name] = entry | {"ctime_ns": st.st_ctime_ns}
         if final:
             remaining = {k: v for k, v in self.keys.items() if v in records}
             for sidecar, data in ((self.index, remaining), (self.sidecar, records)):
@@ -1163,6 +1265,8 @@ if __name__ == "__main__":
         supervisor = Agent(assignment, slot)
         supervisor.run()
     finally:
+        if supervisor is not None:
+            supervisor.cache.before_cleanup()
         cleanup_sandbox(slot / "sandbox")
         if supervisor is not None:
             supervisor.cache.prune(final=True)

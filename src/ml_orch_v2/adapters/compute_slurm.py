@@ -115,7 +115,8 @@ class SlurmAdapter:
         device_lease_id: str,
         *,
         hardware: str = "",
-        min_free_disk_gb: float = 0.0,
+        min_free_disk_gb: float = 1.0,
+        deadline: float | None = None,
         deep: bool = False,
     ) -> HealthResult:
         if not self.offer.reusable:
@@ -136,7 +137,11 @@ class SlurmAdapter:
                         self.runner,
                         self._step(cluster, job),
                         input=source,
-                        timeout=min(20, self.control_timeout_s),
+                        timeout=min(
+                            20,
+                            self.control_timeout_s,
+                            deadline - time.time() if deadline is not None else 20,
+                        ),
                     )
                 ),
                 min_free_disk_gb,

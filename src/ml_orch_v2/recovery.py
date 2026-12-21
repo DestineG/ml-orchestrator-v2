@@ -4,7 +4,7 @@ import json
 import re
 import sqlite3
 
-from .types import GrantPolicy, Json
+from .types import ConcurrencyLimit, GrantPolicy, Json, OrchError
 
 INFRA = ("AGENT_LOST", "DEADLINE", "DEVICE_UNHEALTHY")
 HARDWARE_ERROR = re.compile(
@@ -39,7 +39,7 @@ def record(
     reason: str | None,
     now: float,
 ) -> None:
-    if result != "succeeded" and reason not in ("DEVICE_UNHEALTHY", "AGENT_LOST"):
+    if result != "succeeded" and reason != "DEVICE_UNHEALTHY":
         if reason != "EXIT_NONZERO":
             return
         tail = json.loads(t["status_json"] or "{}").get("tail", "")
@@ -95,7 +95,16 @@ def eligible(c: sqlite3.Connection, t: sqlite3.Row, limit: int) -> bool:
     if t["reason_code"] not in INFRA:
         return False
     # Only consecutive zero-progress infrastructure retries use the tighter cap.
-    left = min(2, limit)
+    if (
+        t["reason_code"] == "DEADLINE"
+        and not c.execute(
+            """SELECT 1 FROM artifacts WHERE artifact_ref=? AND kind='checkpoint'
+        AND producer_task_lease_id=? AND seq>0 AND length(sha256)=64""",
+            (t["latest_ckpt_ref"], t["task_lease_id"]),
+        ).fetchone()
+    ):
+        return False
+    left = min(1, limit)
     while t and t["reason_code"] in INFRA and not progressed(c, t):
         if not left:
             return False
@@ -105,3 +114,53 @@ def eligible(c: sqlite3.Connection, t: sqlite3.Row, limit: int) -> bool:
             (t["parent_run_id"],),
         ).fetchone()
     return True
+
+
+def claim_successor(c: sqlite3.Connection, parent: str, run: str, now: float) -> None:
+    """A cancelled reservation with no execution does not spend a recovery claim."""
+    t = c.execute(
+        """SELECT * FROM task_leases WHERE run_id=? ORDER BY attempt_no DESC LIMIT 1""", (parent,)
+    ).fetchone()
+    if not t or t["task_result"] not in ("failed", "lost"):
+        return
+    if not ready(c, t, now):
+        raise ConcurrencyLimit("predecessor cleanup pending")
+    prior = c.execute(
+        """SELECT 1 FROM run_acquisitions q LEFT JOIN recovery_claims r ON r.successor=q.run_id
+        WHERE q.parent_run_id=? AND q.run_id!=? AND (r.task_lease_id IS NULL OR r.task_lease_id=?) AND (
+        q.state!='ended' OR EXISTS (SELECT 1 FROM task_leases a JOIN device_leases d USING(device_lease_id)
+            WHERE a.run_id=q.run_id AND (NOT d.device_released OR
+            (a.ensure_started AND d.creation_state!='NEVER_CREATED'))))""",
+        (parent, run, t["task_lease_id"]),
+    ).fetchone()
+    if prior:
+        raise OrchError("retry limit: recovery successor already claimed")
+    c.execute(
+        """INSERT INTO recovery_claims(task_lease_id,successor) VALUES(?,?)
+        ON CONFLICT(task_lease_id) DO UPDATE SET successor=excluded.successor""",
+        (t["task_lease_id"], run),
+    )
+
+
+def ready(
+    c: sqlite3.Connection, t: sqlite3.Row | None, now: float, *, reserved: str | None = None
+) -> bool:
+    if not t or t["task_result"] not in ("failed", "lost"):
+        return True
+    d = c.execute(
+        "SELECT * FROM device_leases WHERE device_lease_id=?", (t["device_lease_id"],)
+    ).fetchone()
+    if d["release_reason"] == "LATE_CREATE":
+        return False
+    if d["device_released"]:
+        return True
+    if d["release_requested"] or d["stop_by"] <= now:
+        return False
+    if reserved == d["device_lease_id"]:
+        # This child won the warm reservation CAS, which cleared the old health snapshot.
+        return bool(d["phase"] == "acquiring" and d["generation"] > t["generation"])
+    return bool(
+        d["phase"] == "active"
+        and (d["keep_warm_until"] or 0) > now
+        and json.loads(d["health_json"] or "{}").get("healthy") is True
+    )

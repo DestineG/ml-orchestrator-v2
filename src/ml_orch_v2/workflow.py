@@ -6,6 +6,7 @@ from collections.abc import Callable
 from graphlib import TopologicalSorter
 from http.client import HTTPException
 
+from . import acquisition
 from .acquisition import transient
 from .agent.node_agent import training_env
 from .master import GRANT, LocalMaster, retry_root
@@ -303,8 +304,42 @@ class WorkflowEngine:
     def refresh(self, workflow_id: str, *, dispatch_due: bool = False) -> Json:
         self.master.reconcile()
         for n in self.db.rows(NODES, workflow_id):
-            if n["status"] != "running" or not n["active_run_id"]:
+            if n["status"] != "running":
                 continue
+            # A controller may have died after accepting a child but before binding
+            # the original dispatch. Repair both IDs, even on a read-only refresh.
+            with self.db.transaction() as c:
+                original = n["active_run_id"]
+                if not original:
+                    dispatch = c.execute(
+                        """SELECT q.run_id FROM workflow_dispatches w
+                        JOIN workflows f USING(workflow_id)
+                        JOIN run_acquisitions q ON q.grant_id=f.grant_id AND q.request_key=w.request_key
+                        WHERE w.workflow_id=? AND w.node_id=?""",
+                        (workflow_id, n["node_id"]),
+                    ).fetchone()
+                    if not dispatch:
+                        continue
+                    original = dispatch[0]
+                chain = acquisition.chain(c, original)
+                if chain[-1] != n["active_run_id"]:
+                    moved = c.execute(
+                        """UPDATE workflow_nodes SET active_run_id=?1,
+                        active_task_lease_id=(SELECT active_task_lease_id FROM run_acquisitions WHERE run_id=?1),
+                        updated_at=?2 WHERE workflow_id=?3 AND node_id=?4 AND status='running'
+                        AND active_run_id IS ?5 AND active_task_lease_id IS ?6 RETURNING active_run_id,active_task_lease_id""",
+                        (
+                            chain[-1],
+                            time.time(),
+                            workflow_id,
+                            n["node_id"],
+                            n["active_run_id"],
+                            n["active_task_lease_id"],
+                        ),
+                    ).fetchone()
+                    if not moved:
+                        continue
+                    n.update(dict(moved))
             if not n["active_task_lease_id"] and not self._bound(
                 workflow_id, n["node_id"], n["active_run_id"]
             ):

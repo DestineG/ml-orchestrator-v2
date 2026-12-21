@@ -166,13 +166,14 @@ class LocalProcessCompute:
         device_lease_id: str,
         *,
         hardware: str = "",
-        min_free_disk_gb: float = 0.0,
+        min_free_disk_gb: float = 0.1,
+        deadline: float | None = None,
         deep: bool = False,
     ) -> HealthResult:
         try:
             path = self.root / component(device_lease_id)
             return health.result(
-                health.probe(str(path), hardware or self.hardware, self.gpus or (), deep),
+                health.probe(str(path), hardware or self.hardware, self.gpus or (), deep, deadline),
                 min_free_disk_gb,
             )
         except Exception:  # noqa: BLE001 - probes fail closed

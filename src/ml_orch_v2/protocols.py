@@ -71,7 +71,8 @@ class ComputeAdapter(Protocol):
         device_lease_id: str,
         *,
         hardware: str = "",
-        min_free_disk_gb: float = 0.0,
+        min_free_disk_gb: float = 1.0,
+        deadline: float | None = None,
         deep: bool = False,
     ) -> HealthResult: ...
     def abort_unstarted(self, device_lease_id: str, generation: int) -> bool: ...

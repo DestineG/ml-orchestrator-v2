@@ -151,6 +151,11 @@ CREATE TABLE IF NOT EXISTS acquisition_extensions (
 
 CREATE INDEX IF NOT EXISTS idx_acquire_due ON run_acquisitions(state,next_attempt_at);
 
+CREATE TABLE IF NOT EXISTS recovery_claims (
+    task_lease_id TEXT PRIMARY KEY REFERENCES task_leases(task_lease_id),
+    successor TEXT UNIQUE REFERENCES run_acquisitions(run_id) ON DELETE CASCADE
+);
+
 -- All terminal paths (including stop, release and receipt recovery) share this fence.
 DROP TRIGGER IF EXISTS acquisition_phase;
 DROP TRIGGER IF EXISTS acquisition_phase_v2;
@@ -291,6 +296,8 @@ class Database:
                     "ALTER TABLE run_acquisitions ADD COLUMN replayed INTEGER NOT NULL DEFAULT 0"
                 )
                 conn.execute("UPDATE run_acquisitions SET replayed=1")
+            if "verify_until" not in columns:
+                conn.execute("ALTER TABLE task_leases ADD COLUMN verify_until REAL")
             if "ensure_started" not in columns:
                 conn.execute(
                     "ALTER TABLE task_leases ADD COLUMN ensure_started INTEGER NOT NULL DEFAULT 1"

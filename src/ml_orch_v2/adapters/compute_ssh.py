@@ -12,6 +12,7 @@ from ..types import (
     HardwareNeeds,
     InspectResult,
     Offer,
+    PendingVerify,
     ReleaseResult,
 )
 from .remote import (
@@ -23,6 +24,7 @@ from .remote import (
     invoke,
     lease,
     mark,
+    pending,
     run,
     slot_lock,
     slots,
@@ -116,12 +118,17 @@ class SSHAdapter(DetachedLease):
                     (slot / "pending").unlink(missing_ok=True)
                     (slot / "rejected").touch()
                     raise CapacityBusy("GPU slot occupied")
-                if reuse_device and (
-                    reuse_device != did
-                    or not (slot.parent / str(int(slot.name) - 1) / "aborted").exists()
-                    and self.state(slot.parent / str(int(slot.name) - 1)) != "finished"
-                ):
-                    raise CapacityUnavailable("slot not clean")
+                if reuse_device:
+                    previous = slot.parent / str(int(slot.name) - 1)
+                    try:
+                        if reuse_device != did or (
+                            not (previous / "aborted").exists()
+                            and self.state(previous, deadline=min(create_by, stop_by)) != "finished"
+                        ):
+                            raise CapacityUnavailable("slot not clean")
+                    except OSError as exc:
+                        (slot / "uncertain").touch()
+                        raise PendingVerify(did) from exc
                 if (slot.parent / "release").exists():
                     raise CapacityUnavailable("released")
                 write_marker(owner, spec.fence)
@@ -135,7 +142,14 @@ class SSHAdapter(DetachedLease):
 
     def inspect(self, device_lease_id: str | None = None) -> list[InspectResult]:
         return [
-            InspectResult(s.parent.name, s.parent.name, self.state(s), generation=int(s.name))
+            InspectResult(
+                s.parent.name,
+                s.parent.name,
+                "unknown"
+                if not (s / "active").exists() and not (s / "uncertain").exists() and pending(s)
+                else self.state(s),
+                generation=int(s.name),
+            )
             for s in slots(self.root, device_lease_id)
             if (s / "active").exists() or int(s.name) > 1
         ]

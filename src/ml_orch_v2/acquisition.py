@@ -83,7 +83,9 @@ def claim(db: Database, run: str, now: float) -> Json | None:
             WHERE run_id=? AND {UNBOUND} AND next_attempt_at<=? RETURNING *""",
             (now + 60, now, run, now),
         ).fetchone()
-        return dict(row) if row else None
+        # Check before starting maintenance. Otherwise a fast background cleanup
+        # can erase the very conflict that made this claim unsafe.
+        return dict(row) if row and safe_history(c, run) else None
 
 
 def reject(db: Database, q: Json, reason: str) -> None:
@@ -104,6 +106,18 @@ def reject(db: Database, q: Json, reason: str) -> None:
         )
 
 
+def chain(c: sqlite3.Connection, run: str) -> list[str]:
+    """Walk only durable automatic links while holding the caller's writer lock."""
+    runs = [run]
+    while row := c.execute(
+        "SELECT auto_resumed_to FROM run_acquisitions WHERE run_id=?", (runs[-1],)
+    ).fetchone():
+        if not row[0] or row[0] in runs:
+            break
+        runs.append(row[0])
+    return runs
+
+
 def freeze_late(c: sqlite3.Connection, did: str, backend: str, now: float) -> set[tuple[str, int]]:
     reopened = c.execute(
         """UPDATE device_leases SET backend_ref=?,creation_state='OBSERVED',actual_cost=NULL,
@@ -114,28 +128,33 @@ def freeze_late(c: sqlite3.Connection, did: str, backend: str, now: float) -> se
     )
     affected = {(device, gen) for device, gen in reopened}
     # The late VM and its replacement are a single cancellation decision.
-    rows = c.execute(
-        """UPDATE run_acquisitions SET cancel_requested=1,next_attempt_at=NULL,
-        state='ended',last_reason='LATE_CREATE' WHERE state!='ended'
-        AND run_id IN (SELECT run_id FROM task_leases WHERE device_lease_id=?)
-        RETURNING run_id""",
-        (did,),
-    ).fetchall()
-    for row in rows:
+    runs = {
+        r
+        for (parent,) in c.execute(
+            "SELECT DISTINCT run_id FROM task_leases WHERE device_lease_id=?", (did,)
+        )
+        for r in chain(c, parent)
+    }
+    for run in runs:
+        c.execute(
+            """UPDATE run_acquisitions SET cancel_requested=1,next_attempt_at=NULL,
+        state='ended',last_reason='LATE_CREATE' WHERE run_id=?""",
+            (run,),
+        )
         replacements = c.execute(
             """UPDATE device_leases AS d SET release_requested=1,phase='releasing',
             keep_warm_until=NULL,release_reason=coalesce(release_reason,'LATE_CREATE')
             WHERE NOT device_released AND EXISTS (SELECT 1 FROM task_leases t
                 WHERE t.run_id=? AND t.device_lease_id=d.device_lease_id AND t.generation=d.generation)
             RETURNING device_lease_id,generation""",
-            (row["run_id"],),
+            (run,),
         )
         affected.update((device, gen) for device, gen in replacements)
         c.execute(
             """UPDATE task_leases SET phase='ended',task_result='lost',reason_code='LATE_CREATE',
             token_revoked=1,stop_requested=1,ended_at=?,log_gap=(receipt_ref IS NULL OR log_gap)
             WHERE run_id=? AND phase!='ended'""",
-            (now, row["run_id"]),
+            (now, run),
         )
     return affected
 
@@ -145,9 +164,16 @@ def safe_history(c: sqlite3.Connection, run: str, current: str | None = None) ->
     # zero-cost absence proof. A live historical device always vetoes a new one.
     conflict = c.execute(
         """SELECT 1 FROM task_leases t JOIN device_leases d USING(device_lease_id)
-        WHERE t.run_id=? AND t.task_lease_id IS NOT ? AND NOT (t.generation>=2 AND t.reason_code IS 'HANDOFF_UNSTARTED') AND (NOT d.device_released
-        OR d.release_reason='LATE_CREATE' OR (t.generation=1 AND (d.creation_state='OBSERVED'
-        OR (d.creation_state!='NEVER_CREATED' AND d.actual_cost IS NOT 0.0)))) LIMIT 1""",
+        WHERE t.run_id=?1 AND t.task_lease_id IS NOT ?2 AND (
+          d.release_reason='LATE_CREATE' OR (d.release_requested AND NOT d.device_released)
+          OR (NOT d.device_released AND NOT (
+            t.generation>=2 AND t.reason_code IS 'HANDOFF_UNSTARTED' AND NOT d.release_requested
+            AND ((d.phase='active' AND d.keep_warm_until IS NOT NULL) OR EXISTS (
+                SELECT 1 FROM task_leases cur WHERE cur.task_lease_id=?2
+                AND cur.device_lease_id=d.device_lease_id AND cur.generation=d.generation
+                AND cur.run_id=t.run_id AND d.phase='acquiring'))))
+          OR (t.generation=1 AND (d.creation_state='OBSERVED'
+            OR (d.creation_state!='NEVER_CREATED' AND d.actual_cost IS NOT 0.0)))) LIMIT 1""",
         (run, current),
     ).fetchone()
     if conflict:

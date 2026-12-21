@@ -21,6 +21,7 @@ from ..types import (
     PendingVerify,
     ReleaseResult,
 )
+from .health import TPU_PREFIXES
 from .remote import (
     DetachedLease,
     RemoteConfig,
@@ -160,9 +161,14 @@ class ColabAdapter(DetachedLease):
         except (ValueError, OSError, subprocess.SubprocessError):
             return None
 
-    def sessions(self) -> set[str]:
+    def sessions(self, timeout: float | None = None) -> set[str]:
         raw = checked(
-            invoke("colab", self.runner, [*self.command, "sessions"], timeout=self.control_timeout_s)
+            invoke(
+                "colab",
+                self.runner,
+                [*self.command, "sessions"],
+                timeout=timeout or self.control_timeout_s,
+            )
         )
         output = clean(raw)
         if raw.strip() and not output.strip():
@@ -188,12 +194,18 @@ class ColabAdapter(DetachedLease):
                 raise OSError("unrecognized Colab sessions output")
         return names
 
-    def warm_sessions(self) -> set[str]:
+    def warm_sessions(
+        self,
+        did: str | None = None,
+        *,
+        deadline: float | None = None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> set[str]:
+        deadline = min(time.time() + 20, deadline or float("inf"))
         for delay in (0, 2, 4):
-            if delay:
-                time.sleep(delay)
+            timeout = self.transport_timeout(did, delay, deadline, cancelled)
             try:
-                return self.sessions()
+                return self.sessions(timeout)
             except (OSError, subprocess.SubprocessError):
                 if delay == 4:
                     raise
@@ -204,17 +216,23 @@ class ColabAdapter(DetachedLease):
         device_lease_id: str,
         *,
         hardware: str = "",
-        min_free_disk_gb: float = 0.0,
+        min_free_disk_gb: float = 1.0,
+        deadline: float | None = None,
         deep: bool = False,
     ) -> HealthResult:
         try:
-            if device_lease_id in self.warm_sessions():
+            deadline = min(time.time() + 20, deadline or float("inf"))
+            if device_lease_id in self.warm_sessions(device_lease_id, deadline=deadline):
                 return super().health_check(
-                    device_lease_id, hardware=hardware, min_free_disk_gb=min_free_disk_gb, deep=deep
+                    device_lease_id,
+                    hardware=hardware,
+                    min_free_disk_gb=min_free_disk_gb,
+                    deep=deep,
+                    deadline=deadline,
                 )
         except Exception:  # noqa: BLE001 - unknown session health
-            return HealthResult(False, "UNHEALTHY", checked_at=time.time())
-        return HealthResult(False, "UNHEALTHY", checked_at=time.time())
+            return HealthResult(False, "UNREACHABLE", checked_at=time.time())
+        return HealthResult(False, "UNREACHABLE", checked_at=time.time())
 
     def ensure(
         self,
@@ -245,18 +263,18 @@ class ColabAdapter(DetachedLease):
             try:
                 if (
                     not ((previous / "active").exists() or (previous / "aborted").exists())
-                    or did not in self.warm_sessions()
+                    or did not in self.warm_sessions(did, deadline=min(create_by, stop_by))
                     or (
                         old_endpoint.exists()
                         and endpoint.exists()
                         and old_endpoint.read_text() != endpoint.read_text()
                     )
                     or not (previous / "aborted").exists()
-                    and self.state(previous) != "finished"
+                    and self.state(previous, deadline=min(create_by, stop_by)) != "finished"
                 ):
                     raise CapacityUnavailable("Colab session absent or not clean")
             except (OSError, subprocess.SubprocessError) as exc:
-                (slot / "pending").unlink(missing_ok=True)
+                (slot / "uncertain").touch()
                 raise PendingVerify(name) from exc
             except CapacityUnavailable:
                 (slot / "pending").unlink(missing_ok=True)
@@ -265,7 +283,7 @@ class ColabAdapter(DetachedLease):
             model = spec.offer.hardware
             cmd = [*self.command, "new", "-s", name]
             if model.lower() != "cpu":
-                cmd.extend(["--tpu" if model.lower().startswith("v") else "--gpu", model])
+                cmd.extend(["--tpu" if model.lower().startswith(TPU_PREFIXES) else "--gpu", model])
             if self.high_mem and model.lower() not in self.fixed_ram:
                 cmd.append("--high-mem")
             timeout = min(self.timeout, stop_by - time.time())
@@ -330,6 +348,7 @@ class ColabAdapter(DetachedLease):
                 mark(slot, name)
                 late = (slot.parent / "release").exists() or time.time() >= stop_by
             if late:
+                (slot / "uncertain").touch()
                 if gen == 1:
                     self.release(did, name)
                 raise PendingVerify(name)
@@ -358,7 +377,11 @@ class ColabAdapter(DetachedLease):
 
     def inspect(self, device_lease_id: str | None = None) -> list[InspectResult]:
         known = slots(self.root, device_lease_id)
-        sessions = self.warm_sessions() if any(int(s.name) > 1 for s in known) else self.sessions()
+        sessions = (
+            self.warm_sessions(device_lease_id)
+            if any(int(s.name) > 1 for s in known)
+            else self.sessions()
+        )
         for slot in known:
             if slot.parent.name in sessions:
                 (slot / "absent").unlink(missing_ok=True)
@@ -371,9 +394,11 @@ class ColabAdapter(DetachedLease):
         for slot in known:
             did = slot.parent.name
             status = "running"
-            if did in sessions and int(slot.name) == 1 and not (slot / "active").exists():
-                if not (slot / "uncertain").exists() and pending(slot):
+            if not (slot / "active").exists() and not (slot / "uncertain").exists() and pending(slot):
+                if int(slot.name) == 1:
                     continue
+                status = "unknown"
+            elif did in sessions and int(slot.name) == 1 and not (slot / "active").exists():
                 with slot_lock(slot.parent):
                     if (slot / "active").exists() or (slot.parent / "release").exists():
                         continue

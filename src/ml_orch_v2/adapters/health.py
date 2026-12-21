@@ -11,6 +11,8 @@ import time
 
 from ..types import HealthResult
 
+TPU_PREFIXES = ("v2-", "v3-", "v4-", "v5e", "v5p", "v6e", "tpu")
+
 CUDA = """
 import ctypes as c,sys
 lib=c.WinDLL('nvcuda.dll') if sys.platform=='win32' else c.CDLL('libcuda.so.1')
@@ -33,10 +35,10 @@ for i in range(count.value):
 
 
 def probe(
-    path: str, hardware: str, gpus: tuple[int, ...] | None, deep: bool
+    path: str, hardware: str, gpus: tuple[int, ...] | None, deep: bool, deadline: float | None = None
 ) -> tuple[float, bool | None]:
     free = shutil.disk_usage(os.path.expanduser(path)).free / 2**30
-    if hardware.lower() in ("", "cpu") or hardware.lower().startswith("v") or gpus == ():
+    if hardware.lower() in ("", "cpu") or hardware.lower().startswith(TPU_PREFIXES) or gpus == ():
         return free, None
     env = os.environ.copy()
     if gpus is not None:
@@ -49,17 +51,23 @@ def probe(
         cmd += ["-i", visible]
 
     def run(args: list[str]) -> str:
+        timeout = min(8, deadline - time.time()) if deadline is not None else 8
+        if timeout <= 0:
+            raise TimeoutError
         return subprocess.run(
             args,
             check=True,
             capture_output=True,
             text=True,
-            timeout=8,
+            timeout=timeout,
             env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ).stdout
 
-    result = run(cmd)
+    try:
+        result = run(cmd)
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        return free, False
     rows = [r for r in result.splitlines() if r.strip()]
     if (
         not rows
@@ -69,12 +77,16 @@ def probe(
     ):
         return free, False
     if deep:
-        run([sys.executable, "-I", "-c", CUDA])
+        try:
+            run([sys.executable, "-I", "-c", CUDA])
+        except subprocess.CalledProcessError:
+            return free, False
     return free, True
 
 
 def source(path: str, hardware: str, gpus: tuple[int, ...] | None, deep: bool) -> str:
     return f"""import os,shutil,subprocess,sys,json
+TPU_PREFIXES={TPU_PREFIXES!r}
 CUDA={CUDA!r}
 {inspect.getsource(probe)}
 print(json.dumps(probe({path!r},{hardware!r},{gpus!r},{deep!r})))
@@ -90,4 +102,4 @@ def result(value: str | tuple[float, bool | None], minimum: float) -> HealthResu
 
 
 def failed() -> HealthResult:
-    return HealthResult(False, "UNHEALTHY", checked_at=time.time())
+    return HealthResult(False, "PROBE_UNCERTAIN", checked_at=time.time())

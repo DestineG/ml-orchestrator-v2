@@ -9,8 +9,9 @@ import re
 import shlex
 import subprocess
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -343,6 +344,7 @@ def bootstrap(
     gpus: tuple[int, ...] | None = None,
     *,
     remote_root: str = "~/.ml-orch-v2",
+    create_by: float | None = None,
 ) -> str:
     return f"""import os,sys,time,fcntl,subprocess
 from pathlib import Path
@@ -352,7 +354,7 @@ slot=root/{slot.name!r}
 slot.mkdir(parents=True,exist_ok=True)
 guard=(slot/'.boot.lock').open('a')
 fcntl.flock(guard,fcntl.LOCK_EX)
-if (root/'release').exists() or (slot/'aborted').exists() or time.time()>={stop_by!r}: sys.exit(1)
+if (root/'release').exists() or (slot/'aborted').exists() or time.time()>={min(create_by or stop_by, stop_by)!r}: sys.exit(1)
 fence=slot/'fence'
 if fence.exists() and fence.read_text()!={spec.fence!r}: sys.exit(1)
 def started():
@@ -374,7 +376,7 @@ for gpu in {gpus or ()!r}:
     lock_dir.mkdir(exist_ok=True)
     locks.append((lock_dir/f'gpu-{{gpu}}').open('a'))
     fcntl.flock(locks[-1],fcntl.LOCK_EX|fcntl.LOCK_NB)
-if (root/'release').exists() or time.time()>={stop_by!r}: sys.exit(1)
+if (root/'release').exists() or time.time()>={min(create_by or stop_by, stop_by)!r}: sys.exit(1)
 fence.write_text({spec.fence!r})
 (slot/'launching').touch()
 r,w=os.pipe()
@@ -409,7 +411,42 @@ control(Path({path!r}).expanduser().resolve(),{payload!r})
 """
 
 
+# Per-operation guard, never shared mutable state on a provider used by parallel runs.
+_cancel: ContextVar[Callable[[], bool] | None] = ContextVar("launch_cancel", default=None)
+
+
+@contextmanager
+def transport_guard(cancelled: Callable[[], bool]) -> Iterator[None]:
+    token = _cancel.set(cancelled)
+    try:
+        yield
+    finally:
+        _cancel.reset(token)
+
+
 class DetachedLease:
+    def transport_timeout(
+        self,
+        did: str | None,
+        delay: int,
+        deadline: float | None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> float:
+        guard = cancelled or _cancel.get()
+        for pause in (delay, 0):
+            if (did and (lease(self.root, did) / "release").exists()) or (guard and guard()):
+                raise OSError("lease cancelled")
+            timeout = self.remote.control_timeout_s
+            if deadline is not None:
+                remaining = deadline - time.time()
+                if remaining <= pause:
+                    raise TimeoutError("control deadline")
+                timeout = min(timeout, remaining)
+            if not pause:
+                return timeout
+            time.sleep(pause)
+        raise TimeoutError
+
     root: Path
     runner: Runner
     remote: RemoteConfig
@@ -418,7 +455,13 @@ class DetachedLease:
         raise NotImplementedError
 
     def execute(
-        self, did: str, source: str, *, retry: bool = False, deadline: float | None = None
+        self,
+        did: str,
+        source: str,
+        *,
+        retry: bool = False,
+        deadline: float | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> str:
         ssh, host = self.connection(did)
         command = [
@@ -431,17 +474,7 @@ class DetachedLease:
             "-",
         ]
         for delay in (0, 2, 4):
-            if deadline is not None and (
-                time.time() + delay >= deadline or (lease(self.root, did) / "release").exists()
-            ):
-                break
-            if delay:
-                time.sleep(delay)
-            timeout = self.remote.control_timeout_s
-            if deadline is not None:
-                timeout = min(timeout, deadline - time.time())
-                if timeout <= 0 or (lease(self.root, did) / "release").exists():
-                    break
+            timeout = self.transport_timeout(did, delay, deadline, cancelled)
             reply = invoke("ssh", self.runner, command, input=source, timeout=timeout)
             if not reply.returncode:
                 return reply.stdout.strip()
@@ -457,20 +490,27 @@ class DetachedLease:
         gpus: tuple[int, ...] | None = None,
         *,
         create_by: float | None = None,
+        cancelled: Callable[[], bool] | None = None,
     ) -> None:
         did = slot.parent.name
         try:
             self.execute(
                 did,
-                bootstrap(slot, spec, stop_by, gpus, remote_root=self.remote.remote_root),
+                bootstrap(
+                    slot, spec, stop_by, gpus, remote_root=self.remote.remote_root, create_by=create_by
+                ),
+                cancelled=cancelled,
                 retry=True,
                 deadline=min(create_by or stop_by, stop_by),
             )
         except (OSError, subprocess.SubprocessError) as exc:
+            (slot / "uncertain").touch()
             if int(slot.name) == 1:
                 raise
             try:
-                state = self.state(slot)
+                state = self.state(
+                    slot, deadline=min(create_by or stop_by, stop_by), cancelled=cancelled
+                )
                 if state in ("running", "finished"):
                     return
                 if state == "unstarted" and self.abort_unstarted(did, int(slot.name)):
@@ -513,7 +553,8 @@ with (slot/'.boot.lock').open('a') as lock:
         device_lease_id: str,
         *,
         hardware: str = "",
-        min_free_disk_gb: float = 0.0,
+        min_free_disk_gb: float = 1.0,
+        deadline: float | None = None,
         deep: bool = False,
     ) -> HealthResult:
         try:
@@ -524,7 +565,15 @@ with (slot/'.boot.lock').open('a') as lock:
                 getattr(self, "gpus", None),
                 deep,
             )
-            return health.result(self.execute(device_lease_id, source, retry=True), min_free_disk_gb)
+            return health.result(
+                self.execute(
+                    device_lease_id,
+                    source,
+                    retry=True,
+                    deadline=min(time.time() + 20, deadline or float("inf")),
+                ),
+                min_free_disk_gb,
+            )
         except Exception:  # noqa: BLE001 - probes fail closed
             return health.failed()
 
@@ -532,13 +581,23 @@ with (slot/'.boot.lock').open('a') as lock:
         lease(self.root, did)
         self.execute(did, control_source(f"{self.remote.remote_root}/{did}/{gen}", payload))
 
-    def state(self, slot: Path) -> str:
+    def state(
+        self, slot: Path, *, deadline: float | None = None, cancelled: Callable[[], bool] | None = None
+    ) -> str:
         did = slot.parent.name
         result = self.execute(
             did,
             f"""from pathlib import Path
-import fcntl
+import fcntl,sys
 slot=Path({self.remote.remote_root!r}).expanduser()/{did!r}/{slot.name!r}
+if not slot.is_dir():
+    print('unstarted')
+    sys.exit(0)
+guard=(slot/'.boot.lock').open('a')
+try: fcntl.flock(guard,fcntl.LOCK_EX|fcntl.LOCK_NB)
+except BlockingIOError:
+    print('unknown')
+    sys.exit(0)
 if (slot/'clean').exists():
     print('finished')
 elif (slot/'alive').exists():
@@ -550,7 +609,9 @@ elif any((slot/p).exists() for p in ('pid','sandbox','launching')): print('lost'
 else: print('unstarted')
 """,
             retry=True,
+            deadline=deadline,
+            cancelled=cancelled,
         )
-        if result not in ("running", "finished", "lost", "unstarted"):
+        if result not in ("running", "finished", "lost", "unstarted", "unknown"):
             raise OSError("missing remote process state")
         return result

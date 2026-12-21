@@ -23,6 +23,7 @@ SPEC = TaskSpec(
     duration_s=300,
     keep_warm_s=90,
     auto_resume="progress",
+    reuse_policy="prefer",
     needs=HardwareNeeds(("G4", "H100")),
 )
 CUDA = "RuntimeError: CUDA error: an illegal memory access was encountered"
@@ -93,6 +94,7 @@ if not list(p(os.environ['ML_RESUME_DIR']).iterdir()):
         duration_s=45,
         keep_warm_s=10,
         auto_resume="progress",
+        reuse_policy="prefer",
     )
     parent = m.submit("g", task)
     try:
@@ -108,12 +110,12 @@ if not list(p(os.environ['ML_RESUME_DIR']).iterdir()):
 def test_infra_zero_progress_limit(tmp_path, cap):
     m, c = setup(tmp_path, max_retries_per_run=cap)
     t = m.submit("g", replace(SPEC, auto_resume="infra"))
-    for n in range(min(cap, 2) + 1):
+    for n in range(min(cap, 1) + 1):
         c.allocations[t["device_lease"]] = "lost"
         m.reconcile(dispatch_due=True)
         old = m.status(t["run"])
         assert old["reason"] == "AGENT_LOST"
-        if n == min(cap, 2):
+        if n == min(cap, 1):
             assert not old["auto_resumed_to"]
         else:
             t = m.status(old["auto_resumed_to"])
@@ -294,6 +296,8 @@ def test_workflow_waits_for_cleanup_before_infra_retry(tmp_path, monkeypatch):
 def test_deadline_and_unhealthy_have_distinct_fault_accounting(tmp_path):
     m, c = setup(tmp_path, hardware_demote_threshold=1)
     t = m.submit("g", replace(SPEC, auto_resume="infra"))
+    checkpoint(c.assignment, 1)
+    m.reconcile()
     m.clock.now += 301
     m.reconcile(dispatch_due=True)
     first = m.status(t["run"])

@@ -44,7 +44,8 @@ class MockCloudCompute(LocalProcessCompute):
         device_lease_id: str,
         *,
         hardware: str = "",
-        min_free_disk_gb: float = 0.0,
+        min_free_disk_gb: float = 1.0,
+        deadline: float | None = None,
         deep: bool = False,
     ) -> HealthResult:
         bad = device_lease_id in self.unhealthy or self.faults.get(hardware) == "unhealthy"
