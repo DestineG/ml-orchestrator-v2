@@ -107,6 +107,9 @@ class GrantPolicy:
     max_handoff_s: float = 900.0
     allow_reuse: bool = True
     allow_extension: bool = True
+    allow_auto_resume: bool = True
+    hardware_demote_threshold: int = 2
+    hardware_demote_ttl_s: float = 3600.0
     default_prefer: str = "speed"
     default_acquire_timeout_s: float = 0.0
 
@@ -122,6 +125,11 @@ class GrantPolicy:
             self.default_prefer not in ("speed", "cost")
             or type(self.allow_reuse) is not bool
             or type(self.allow_extension) is not bool
+            or type(self.allow_auto_resume) is not bool
+            or type(self.hardware_demote_threshold) is not int
+            or self.hardware_demote_threshold < 0
+            or type(self.hardware_demote_ttl_s) not in (int, float)
+            or not 0 < self.hardware_demote_ttl_s < float("inf")
         ):
             raise OrchError("invalid grant policy")
         if self.max_duration_s is not None and not 0 < self.max_duration_s < float("inf"):
@@ -131,8 +139,11 @@ class GrantPolicy:
 
     def permits(self, provider: str, model: str) -> bool:
         allowed = self.allowed_hardware
-        models = allowed.get(provider, ()) if isinstance(allowed, dict) else allowed
-        return not models or model in models
+        # An empty policy is unrestricted. A nonempty map is a closed allowlist:
+        # omitted providers and explicitly empty entries authorize no hardware.
+        if not allowed:
+            return True
+        return model in (allowed.get(provider, ()) if isinstance(allowed, dict) else allowed)
 
     def check_window(self, window: float) -> None:
         if not 0 <= window <= self.max_handoff_s or (window and not self.allow_reuse):
@@ -192,8 +203,11 @@ class TaskSpec:
     code_root: str | None = None
     code_refs: tuple[str, ...] | None = None
     acquire_timeout_s: float | None = None
+    auto_resume: str = "off"
 
     def __post_init__(self) -> None:
+        if self.auto_resume not in ("off", "infra", "progress"):
+            raise OrchError("invalid auto_resume")
         if self.acquire_timeout_s is not None:
             check_timeout(self.acquire_timeout_s)
         if type(self.download_workers) is not int or not 1 <= self.download_workers <= 16:

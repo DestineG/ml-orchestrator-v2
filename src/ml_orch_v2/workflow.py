@@ -328,6 +328,18 @@ class WorkflowEngine:
             # The lease can end before the release and evidence verdict are durable.
             if run["phase"] != "ended" or run["recovery_pending"]:
                 continue
+            child = self.master.evaluate_auto_resume(run["run"], dispatch=dispatch_due)
+            if child:
+                if dispatch_due and child.get("run"):
+                    # The Run binding moved with the child reservation, before ensure().
+                    with self.db.transaction() as c:
+                        c.execute(
+                            """UPDATE workflow_nodes SET active_task_lease_id=?
+                            WHERE workflow_id=? AND node_id=? AND active_run_id=? AND status='running'
+                            AND active_task_lease_id IS NULL""",
+                            (child["task_lease"], workflow_id, n["node_id"], child["run"]),
+                        )
+                continue
             outputs = run["outputs"].copy()
             if run["checkpoint"]:
                 outputs["checkpoint"] = run["checkpoint"]
@@ -349,7 +361,9 @@ class WorkflowEngine:
     def _bound(self, workflow_id: str, name: str, run: str | None) -> bool:
         return bool(
             self.db.rows(
-                """SELECT 1 FROM workflow_dispatches w JOIN run_acquisitions q USING(request_key)
+                """SELECT 1 FROM workflow_dispatches w JOIN run_acquisitions q
+            ON w.request_key=q.request_key OR EXISTS (SELECT 1 FROM run_acquisitions parent
+            WHERE parent.run_id=q.parent_run_id AND parent.auto_resumed_to=q.run_id)
             WHERE workflow_id=? AND node_id=? AND q.run_id=?""",
                 workflow_id,
                 name,

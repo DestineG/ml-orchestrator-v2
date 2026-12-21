@@ -133,6 +133,8 @@ CREATE TABLE IF NOT EXISTS run_acquisitions (
     next_attempt_at REAL,
     active_task_lease_id TEXT UNIQUE REFERENCES task_leases(task_lease_id),
     claim_generation INTEGER NOT NULL DEFAULT 0,
+    hw_faults_json TEXT NOT NULL DEFAULT '{}',
+    auto_resumed_to TEXT,
     replayed INTEGER NOT NULL DEFAULT 0 CHECK(replayed IN (0,1)),
     cancel_requested INTEGER NOT NULL DEFAULT 0,
     last_reason TEXT,
@@ -253,6 +255,19 @@ class Database:
             ):
                 if name not in device_columns:
                     conn.execute(f"ALTER TABLE device_leases ADD COLUMN {name} {kind}")
+            queue_columns = {r[1] for r in conn.execute("PRAGMA table_info(run_acquisitions)")}
+            if "hw_faults_json" not in queue_columns:
+                conn.execute(
+                    "ALTER TABLE run_acquisitions ADD COLUMN hw_faults_json TEXT NOT NULL DEFAULT '{}'"
+                )
+            if "auto_resumed_to" not in queue_columns:
+                conn.execute("ALTER TABLE run_acquisitions ADD COLUMN auto_resumed_to TEXT")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_acquire_root ON run_acquisitions(grant_id,root_run_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_acquire_parent ON run_acquisitions(parent_run_id)"
+            )
             # Older reservations may already have reached the provider.
             if "ensure_started" not in {r[1] for r in conn.execute("PRAGMA table_info(device_leases)")}:
                 conn.execute(

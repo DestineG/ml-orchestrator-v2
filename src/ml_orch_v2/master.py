@@ -19,7 +19,7 @@ from tempfile import NamedTemporaryFile
 from time import monotonic
 from urllib.parse import unquote, urlsplit
 
-from . import acquisition
+from . import acquisition, recovery
 from .adapters.compute_colab import ColabAdapter
 from .adapters.registry import StorageRegistry, settings, storages, targets
 from .agent.node_agent import redact, training_env
@@ -538,6 +538,8 @@ class LocalMaster:
 
     def _task(self, grant: Json, spec: TaskSpec, reuse_device: str | None = None) -> TaskSpec:
         limits = policy(grant)
+        if spec.auto_resume != "off" and not limits.allow_auto_resume:
+            raise OrchError("grant forbids auto_resume")
         limits.check_duration(spec.duration_s)
         limits.check_window(spec.keep_warm_s)
         if reuse_device == "":
@@ -643,6 +645,7 @@ class LocalMaster:
         explicit: str | None = None,
         *,
         retire_lost: bool = False,
+        reclaim: str | None = None,
     ) -> list[Candidate]:
         def reused(o: Offer) -> Offer:
             if (
@@ -660,11 +663,16 @@ class LocalMaster:
         if spec.reuse_policy != "never" and policy(grant).allow_reuse:
             now = self.clock()
             warm = self.db.rows(
-                WARM + " ORDER BY d.stop_by", grant["grant_id"], now, now + spec.duration_s
+                WARM + " ORDER BY d.stop_by",
+                grant["grant_id"],
+                now,
+                now if reclaim else now + spec.duration_s,
             )
             for offer in offers:
                 for row in warm:
                     if not offer.reusable or row["provider_id"] != offer.provider_id:
+                        continue
+                    if row["device_lease_id"] != reclaim and row["stop_by"] < now + spec.duration_s:
                         continue
                     actual = Offer(**json.loads(row["spec_actual_json"]))
                     if (
@@ -790,6 +798,7 @@ class LocalMaster:
         parent: str | None = None,
         *,
         reuse_policy: str | None = None,
+        _automatic: bool = False,
     ) -> Json:
         now = self.clock()
         if reuse_policy is not None:
@@ -814,6 +823,7 @@ class LocalMaster:
             "code_root",
             "code_refs",
             "acquire_timeout_s",
+            "auto_resume",
         ):
             if fields[name] == getattr(TaskSpec, name):
                 del fields[name]
@@ -835,6 +845,8 @@ class LocalMaster:
             prior = acquisition.replay(c, grant_id, request_key, digest)
             if not prior:
                 g = c.execute(GRANT, (grant_id,)).fetchone()
+                if _automatic and (not parent or not self._auto_parent(c, parent)):
+                    raise StaleLease()
                 # A single-round submission blocked at the gate has no accepted Run.
                 # Keep existing workflow deferral and concurrency error precedence.
                 if not timeout and not reuse_device and spec.reuse_policy == "never":
@@ -851,6 +863,14 @@ class LocalMaster:
                     VALUES (?,?,?,?,?,?,?,?,'waiting_capacity',?,?,?)""",
                     (run, grant_id, request_key, digest, raw, parent, root, reuse_device, now, by, now),
                 )
+                if parent:
+                    c.execute(
+                        """UPDATE run_acquisitions SET hw_faults_json=coalesce((SELECT hw_faults_json
+                        FROM run_acquisitions WHERE grant_id=? AND root_run_id=? AND run_id!=? LIMIT 1),'{}') WHERE run_id=?""",
+                        (grant_id, root, run, run),
+                    )
+                    if _automatic:
+                        self._link_auto(c, parent, run)
                 for file in files:
                     if not c.execute(
                         "UPDATE artifacts SET pinned=1 WHERE artifact_ref=?", (file["ref"],)
@@ -989,9 +1009,21 @@ class LocalMaster:
         )
         busy = any(device is None for _, _, device in json.loads(q["tried_json"]))
         rejected: BudgetExceeded | None = None
-        for offer, device, inspected in self._candidates(
-            grant, spec, offers, reuse_device, retire_lost=True
+        reclaim = None
+        if parent and self.db.rows(
+            "SELECT 1 FROM run_acquisitions WHERE run_id=? AND auto_resumed_to=?", parent, run
         ):
+            reclaim = self.db.one(TASK, parent)["device_lease_id"]
+        candidates = self._candidates(
+            grant, spec, offers, reuse_device, retire_lost=True, reclaim=reclaim
+        )
+        if not reuse_device:
+            demoted = recovery.demoted(q["hw_faults_json"], policy(grant), self.clock())
+            candidates.sort(key=lambda x: (x[0].provider_id, x[0].hardware) in demoted)
+        for index, (offer, device, inspected) in enumerate(candidates):
+            later_warm = (
+                any(d is not None for _, d, _ in candidates[index + 1 :]) if device is None else False
+            )
             candidate = [offer.provider_id, offer.hardware, device]
             if candidate in json.loads(q["tried_json"]):
                 continue
@@ -1040,6 +1072,10 @@ class LocalMaster:
                 if q["acquire_by"] > q["started_at"]:
                     deadline = min(deadline, q["acquire_by"])
                 g = c.execute(GRANT, (grant_id,)).fetchone()
+                if not policy(g).permits(offer.provider_id, offer.hardware) or (
+                    spec.auto_resume != "off" and not policy(g).allow_auto_resume
+                ):
+                    raise OrchError("grant policy changed")
                 if parent:
                     retry_root(c, g, parent, run)
                 attempt = c.execute(
@@ -1051,7 +1087,7 @@ class LocalMaster:
                     did = device
                     old = c.execute(
                         WARM + " AND d.device_lease_id=?",
-                        (grant_id, now, stop if inspected is not None else now, did),
+                        (grant_id, now, stop if inspected is not None and did != reclaim else now, did),
                     ).fetchone()
                     if not old or inspected is not None and inspected != old["generation"]:
                         if reuse_device:
@@ -1085,6 +1121,9 @@ class LocalMaster:
                         worst = admit(c, g, offer, spec.duration_s)
                         self._check_new(c, g, stop)
                     except ConcurrencyLimit as exc:
+                        if later_warm:
+                            rejected = exc
+                            continue
                         if q["acquire_by"] == q["started_at"] and not busy:
                             raise
                         busy = True
@@ -1102,6 +1141,8 @@ class LocalMaster:
                             (offer.provider_id,),
                         ).fetchone()
                     ):
+                        if later_warm:
+                            continue
                         if q["acquire_by"] == q["started_at"] and not busy:
                             raise CapacityBusy("local slot occupied")
                         busy = True
@@ -1320,10 +1361,19 @@ class LocalMaster:
             q = c.execute(acquisition.RUN, (run,)).fetchone()
             task = c.execute(TASK, (run,)).fetchone()
             released = bool(c.execute(acquisition.RELEASED, (run,)).fetchone()[0])
+            extra: Json = {"auto_resumed_to": None, "demoted_hardware": []}
+            if q:
+                limits = policy(c.execute(GRANT, (q["grant_id"],)).fetchone())
+                demoted = recovery.demoted(q["hw_faults_json"], limits, self.clock())
+                extra.update(
+                    auto_resumed_to=q["auto_resumed_to"],
+                    demoted_hardware=sorted({h for _, h in demoted}),
+                )
         if q and not q["active_task_lease_id"]:
             ended = q["state"] == "ended"
             return {
                 "v": 1,
+                **extra,
                 "run": run,
                 "device_lease": None,
                 "task_lease": None,
@@ -1354,6 +1404,7 @@ class LocalMaster:
         d = self.db.one(DEV, t["device_lease_id"])
         return {
             "v": 1,
+            **extra,
             "run": run,
             "device_lease": d["device_lease_id"],
             "task_lease": t["task_lease_id"],
@@ -1373,6 +1424,86 @@ class LocalMaster:
             "next": "status" if not released else None,
             "retry_after_s": self.poll_delay(runs=(run,)),
         }
+
+    def _auto_parent(
+        self, c: sqlite3.Connection, run: str
+    ) -> tuple[sqlite3.Row, sqlite3.Row, sqlite3.Row] | None:
+        q = c.execute(acquisition.RUN, (run,)).fetchone()
+        if not q or q["state"] != "ended" or q["cancel_requested"] or q["auto_resumed_to"]:
+            return None
+        t = c.execute(TASK, (run,)).fetchone()
+        if not t or recovery_pending(t) or t["task_lease_id"] != q["active_task_lease_id"]:
+            return None
+        grant = c.execute(GRANT, (t["grant_id"],)).fetchone()
+        if (
+            grant["status"] != "active"
+            or not policy(grant).allow_auto_resume
+            or not recovery.eligible(c, t, grant["max_retries_per_run"])
+            or c.execute("SELECT 1 FROM run_acquisitions WHERE parent_run_id=?", (run,)).fetchone()
+        ):
+            return None
+        retry_root(c, grant, run)
+        return q, t, grant
+
+    def evaluate_auto_resume(self, run: str, *, dispatch: bool = True) -> Json | None:
+        """Return the linked child, a dry-run eligibility marker, or no retry."""
+        try:
+            with closing(self.db.connect()) as c:
+                c.execute("BEGIN")
+                decision = self._auto_parent(c, run)
+                if not decision:
+                    linked = c.execute(
+                        "SELECT auto_resumed_to FROM run_acquisitions WHERE run_id=?", (run,)
+                    ).fetchone()
+                    return self.status(linked[0]) if linked and linked[0] else None
+                q, t, g = decision
+                if c.execute(
+                    "SELECT 1 FROM device_leases WHERE device_lease_id=? AND release_requested AND NOT device_released",
+                    (t["device_lease_id"],),
+                ).fetchone():
+                    return {"waiting_release": True}
+                if not dispatch:
+                    return {"eligible": True}
+                spec = TaskSpec.parse(json.loads(t["spec_json"]))
+                warm = c.execute(
+                    WARM + " AND d.device_lease_id=? AND d.generation=?",
+                    (g["grant_id"], self.clock(), self.clock(), t["device_lease_id"], t["generation"]),
+                ).fetchone()
+                if warm and policy(g).allow_reuse and spec.reuse_policy != "require":
+                    spec = replace(spec, reuse_policy="prefer")
+                if t["latest_ckpt_ref"] and (not spec.resume_from or recovery.progressed(c, t)):
+                    spec = replace(spec, resume_from=t["latest_ckpt_ref"])
+            return self.submit(
+                t["grant_id"], spec, f"auto-resume:{run}", q["reuse_device"], parent=run, _automatic=True
+            )
+        except (OrchError, ValueError, KeyError, OSError) as exc:
+            # A committed child survives an ambiguous reply or a failed admission.
+            rows = self.db.rows("SELECT auto_resumed_to FROM run_acquisitions WHERE run_id=?", run)
+            if rows and rows[0]["auto_resumed_to"]:
+                return self.status(rows[0]["auto_resumed_to"])
+            self.db.event("auto_resume_blocked", {"run_id": run}, reason=type(exc).__name__)
+            return None
+
+    def _link_auto(self, c: sqlite3.Connection, parent: str, run: str) -> None:
+        # Claim the child and move any workflow binding in the same transaction,
+        # before its first paid reservation. A crash leaves a dispatchable Run.
+        changed = c.execute(
+            """UPDATE run_acquisitions SET auto_resumed_to=? WHERE run_id=? AND state='ended'
+            AND NOT cancel_requested AND auto_resumed_to IS NULL RETURNING active_task_lease_id""",
+            (run, parent),
+        ).fetchone()
+        if not changed:
+            raise StaleLease()
+        c.execute("UPDATE run_acquisitions SET replayed=1 WHERE run_id=?", (run,))
+        if (
+            c.execute("SELECT 1 FROM workflow_nodes WHERE active_run_id=?", (parent,)).fetchone()
+            and not c.execute(
+                """UPDATE workflow_nodes SET active_run_id=?,active_task_lease_id=NULL,updated_at=?
+                WHERE active_run_id=? AND status='running' AND (active_task_lease_id=? OR active_task_lease_id IS NULL)""",
+                (run, self.clock(), parent, changed[0]),
+            ).rowcount
+        ):
+            raise StaleLease()
 
     def resume(
         self,
@@ -1565,6 +1696,11 @@ class LocalMaster:
 
     def request_stop(self, run: str, keep_device: bool = False) -> Callable[[], bool]:
         with self.db.transaction() as c:
+            # A stop after receipt ingestion must also veto a not-yet-claimed child.
+            c.execute(
+                "UPDATE run_acquisitions SET cancel_requested=1 WHERE run_id=? AND state='ended' AND auto_resumed_to IS NULL",
+                (run,),
+            )
             cancelled = c.execute(
                 """UPDATE run_acquisitions SET cancel_requested=1,next_attempt_at=NULL,
                 state='ended',last_reason='STOP' WHERE run_id=? AND state!='ended' RETURNING active_task_lease_id""",
@@ -1962,6 +2098,7 @@ class LocalMaster:
                         ended_at=?,log_gap=(receipt_ref IS NULL OR log_gap),outputs_json=? WHERE task_lease_id=?""",
                         (result, reason, now, json.dumps(outputs), t["task_lease_id"]),
                     )
+                    recovery.record(c, t, d, result, reason, current)
                     if eligible and health and health.healthy:
                         c.execute(
                             "UPDATE device_leases SET phase='active',keep_warm_until=? WHERE device_lease_id=?",
@@ -2377,6 +2514,10 @@ class LocalMaster:
         with self.db.transaction() as c:
             acquisition.expire(c, dispatch_time)
         if dispatch_due:
+            for ended in self.db.rows("""SELECT run_id FROM run_acquisitions q WHERE state='ended' AND NOT cancel_requested
+                    AND auto_resumed_to IS NULL AND json_extract(spec_json,'$.auto_resume') IN ('infra','progress')
+                    AND NOT EXISTS (SELECT 1 FROM run_acquisitions child WHERE child.parent_run_id=q.run_id)"""):
+                self.evaluate_auto_resume(ended["run_id"])
             for q in self.db.rows(
                 f"""SELECT run_id FROM run_acquisitions
                 WHERE {acquisition.UNBOUND} AND next_attempt_at<=? ORDER BY next_attempt_at""",
@@ -2419,7 +2560,12 @@ class LocalMaster:
             self.reconcile()
             status = self.advance_acquisition(run)
             if status["phase"] == "ended" and not status["recovery_pending"]:
-                return status
+                child = self.evaluate_auto_resume(run)
+                if not child:
+                    return status
+                if child.get("run"):
+                    run = child["run"]
+                    continue
             time.sleep(self.poll_delay(interval, runs=(run,)))
 
     def _unbound(self, run: str) -> bool:

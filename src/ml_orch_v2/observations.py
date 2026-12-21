@@ -12,6 +12,7 @@ from concurrent.futures import Future
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from . import recovery
 from .adapters.registry import StorageRegistry
 from .agent.node_agent import redact
 from .db import Database
@@ -417,13 +418,25 @@ def sync(
                         tid,
                     ),
                 )
+                device = c.execute(
+                    "SELECT * FROM device_leases WHERE device_lease_id=?", (current["device_lease_id"],)
+                ).fetchone()
+                recovery.record(c, current, device, result_code, reason, now)
                 resolved = outputs.copy()
                 if current["latest_ckpt_ref"]:
                     resolved["checkpoint"] = current["latest_ckpt_ref"]
                 c.execute(
                     """UPDATE workflow_nodes SET status=?,resolved_outputs_json=?,updated_at=?
                     WHERE active_task_lease_id=? AND active_run_id=? AND status IN ('running','failed')""",
-                    (result_code, json.dumps(resolved), now, tid, t["run_id"]),
+                    (
+                        "running"
+                        if reason == "EXIT_NONZERO" and spec.get("auto_resume") == "progress"
+                        else result_code,
+                        json.dumps(resolved),
+                        now,
+                        tid,
+                        t["run_id"],
+                    ),
                 )
             else:
                 c.execute(

@@ -73,3 +73,8 @@ transfer_timeout_s = 300.0
 
 ### Warm slots
 A failed trainer can leave a reusable slot healthy. Set `keep_warm_s` within the grant window. The master waits for cleanup, checks disk and GPU visibility and, after a failed task, tests a small CUDA allocation in an isolated process. CPU and TPU targets skip CUDA. Slurm requires a reusable job with `srun --overlap`. SSH retries exit 255 twice under a per-generation launch lock. An uncertain launch remains under observation until the trainer is found or a locked abort proves it never started.
+
+### Hardware admission and temporary demotion
+An empty `allowed_hardware` list or map adds no restriction. A nonempty map is closed. For example, `{"workstation":["L4"]}` excludes every other provider, even when listed in `allowed_compute`. An empty list inside a nonempty map denies that entry.
+
+Within the authorized preferences, two confirmed faults on the same provider and model move it behind other options for one hour by default. Set `hardware_demote_threshold` to zero to disable, or change `hardware_demote_ttl_s`. The order is preferred healthy warm, healthy cold, demoted warm, then demoted cold. Explicit device selection stays binding, and `require` excludes cold candidates. Success clears the experiment's fault history.

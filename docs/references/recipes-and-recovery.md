@@ -88,9 +88,17 @@ ml-orch-v2 --root PATH --json run resume RUN --code store://data/code/train_v2.p
 ml-orch-v2 --root PATH --json run fetch RUN ref:... ./exports/model.pt
 ```
 
+### Unattended recovery
+
+Use `"auto_resume":"infra"` in the task or workflow node to recover agent loss, a missed deadline after receipt recovery, or a failed device probe. Use `"progress"` to also recover a nonzero exit when the new checkpoint has a different reference, higher sequence and different SHA-256. With no input checkpoint, the first committed checkpoint establishes progress. An infrastructure retry can restart without a checkpoint. Two consecutive retries without progress are the upper bound, and `max_retries_per_run` can lower it. `allow_auto_resume=false` blocks opt-in.
+
+Follow `auto_resumed_to` to the next Run. Waiting, workflow ticks and `reconcile --dispatch-due` can dispatch retries. A warm retry uses the remaining device time. Keep a failed trainer's healthy device only for a bounded handoff. Use `diagnose` to compare `cache_fast_hits`, `cache_rehash_bytes` and `cache_invalidations`.
+
+For a queued or acquiring Run, add waiting time with `run extend RUN --acquire-timeout 600 --key extra-1` or MCP `run_extend` with `acquire_timeout_s` and `request_key`. Repeating the same key and delta is safe. For a running task, use positional seconds instead. Both require `allow_extension`.
+
 ## 5. Diagnostics & outage recovery order
 
-1. **After a controller outage**: run `ml-orch-v2 --root PATH --json reconcile` with the same `targets.toml` (never triggers new paid allocations). Add `--dispatch-due` only when authorized to advance queued runs.
+1. **After a controller outage**: run `ml-orch-v2 --root PATH --json reconcile` with the same `targets.toml` (never triggers new paid allocations). Add `--dispatch-due` only when authorized to advance queued runs and automatic retries.
 2. **Diagnose a slow or failed run** (100% local, zero cloud calls):
    - `ml-orch-v2 --root PATH --json diagnose RUN --min-level WARN --limit 30` → check `phases_ms`, `transfer.goodput_mib_s`, `transfer.cache_hits`, `retries`, and `diagnostic_gap`.
    - `ml-orch-v2 --root PATH --json run logs RUN --tail-bytes 8192` → check training stdout/stderr tail.

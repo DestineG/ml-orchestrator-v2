@@ -39,8 +39,9 @@ uv run --project . ml-orch-v2 --json run submit demo '{"command":["python","-c",
 | Slurm `queued` | Job is accepted by Slurm; wait on original Job ID, never resubmit. |
 | `running` / `finalizing` | Keep reconciling periodically (every 10–15 min for Colab+Drive >45 min to refresh 1h tokens). |
 | `recovery_pending: true` | Wait for bounded post-deadline receipt verdict before retrying. |
+| `auto_resumed_to` set | Follow the linked Run before considering another retry. |
 | `ended` (failed / stopped) | Check `diagnose RUN` + `run logs RUN`; if authorized, `run resume RUN` from committed checkpoint. |
-| `device_released: false` | Prioritize `run stop RUN` / `lease release D` and repeat `reconcile` until confirmed. |
+| `device_released: false` outside an authorized warm handoff | Prioritize `run stop RUN` / `lease release D` and repeat `reconcile` until confirmed. |
 | `release_unconfirmed` / `LATE_CREATE` | Audit all historical leases & provider inventory; **never retry blindly**. |
 
 - **Query vs dispatch safety**: plain `reconcile` and `run status` only reconcile, refresh tokens, and release expired devices — they **never** launch new paid devices. `reconcile --dispatch-due` advances all due queued runs in `ROOT` (verify authorization scope first). `--no-wait` returns after the first dispatch round (a slow provider create can still block that first round).
@@ -67,6 +68,7 @@ sandbox/
 ## Workflows, warm handoff & recovery
 
 - **DAG (`wf`)**: `wf plan` → `wf create` → `wf tick` / `wf watch`. Bind upstream artifacts via `@node/name` and `@node/checkpoint`. Recover failed/pending nodes with `wf patch WF NODE [@changes.json] --resume | --retry | --skip` (remove `@skipped/...` references from consumers).
+- **Automatic recovery** defaults to `auto_resume="off"`. With grant approval, `infra` retries infrastructure losses and `progress` also retries nonzero exits after a newer checkpoint with different contents. Check `demoted_hardware` and `auto_resumed_to`. Plain status and reconcile never dispatch.
 - **Warm handoff**: set `keep_warm_s` on the upstream task or `lease handoff D --window S` before exit. Downstream tasks/nodes (`submit`, `resume`, `wf`) default to `reuse_policy="never"`; use `"prefer"` to claim a healthy compatible warm device in the same Grant or `"require"` to forbid new allocation. Budget the first lease's `duration_s` to cover subsequent handoff nodes (or use `run extend`).
 
 ## Diagnostics, backends & MCP differences
