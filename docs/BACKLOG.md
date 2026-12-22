@@ -77,3 +77,9 @@
 
 ### 17. `colab new` 非 503 异常退出进入 `PENDING_VERIFY → CREATE_EXPIRED` 时，诊断日志与事件未记录 `stderr` 摘要
 - **现场现象**：2026-12-22 `17:39:22`，`M3` 申 `G4`（`d5006911f96b3dfea68d8`）在 65.7 秒后以 `rc=1` 提前退出并转入 `PENDING_VERIFY`（6 分钟后 `CREATE_EXPIRED`）。`orch.jsonl` 仅记 `op="colab", rc=1, error_code="EXIT"`，`events` 仅记 `pending_verify {}`，均未保留脱敏后的 `stderr`/输出摘要，事后无法判断具体触发了何种错误（超时、502 或其他 CLI 报错）。
+
+### 18. `run submit` 阻塞等待期间，任务临近 `stop_by` 时既无临期预警输出/事件，也不会在 `allow_extension=true` 且预算无上限时自动续期
+- **现场现象**：2026-12-22 `17:16` 与 `18:38`，在 `tc-omnipolar-mm-runs` 的 `phase0` Grant（`allow_extension=true`、`max_total=null`）下，Colab High-RAM CPU（`d2e56696e11786b7a6924`）上通过 `run submit` 阻塞执行的两个长计算任务 `rfd60130c99b0fab480b2`（Phase 0-B）与 `r471c97bda883916b1112`（Phase 0-A）在远端进程持续活跃、心跳正常的情况下，先后推进至距离 `stop_by` 仅剩 **3 分钟**（180s）与 **10.7 分钟**（643s）。期间 `run submit` 既未输出任何临近到期预警、也未写入临期事件，亦未自动续期；若非外部人工查询 `lease list` 后手动执行 `run extend`，两个无中间断点的任务均会直接撞 `stop_by` 被强制终止并释放机器。
+
+### 19. 主控端本地 `rclone` 同步因网络/代理抖动阻塞超时（300s）后，直接将健康运行中的远端节点误判为 `AGENT_LOST` 并尝试强杀机器，且 `auto_resume="progress"` 未生效、工作流直接退出为 `failed`
+- **现场现象**：2026-12-22 `22:08–22:15`，`repro-v3-full-v2-r1` 中 `M3`（`r56be3d36b5574386f2e3`，L4 `d3535dc0c1be62a1f4c1f`，`auto_resume="progress"`）在 `22:08:01` 心跳完全正常（`diag_seq=862`, `checkpoint.committed=1`, `ssh rc=0`）。`22:08:53–22:13:53` 本地主控端一次 `rclone` 读状态调用因网络/代理抖动阻塞达 `300.015s`（`error_code="TIMEOUT"`），随后本地检测到 `now - last_seen_at = 352s` 超限，直接将该任务判为 `AGENT_LOST` 并下发 `release`（`colab stop`）。本次 `colab stop` 因同样的代理超时/`SSLEOFError` 未确认（`release_unconfirmed`），实测远端 `orch-d3535dc0c1be62a1f4c1f` 实际上并未宕机或被抢占，GPU 仍 100% 满载正常运行 `scripts/repro_v3_ml.py M3`。同时与 `#15` 一致，`M3` 已落盘 `checkpoint seq=1`（`ref:d35d98d8...`），但未触发 `auto_resume`，`wf watch` 直接以 `status="failed"` 退出。
