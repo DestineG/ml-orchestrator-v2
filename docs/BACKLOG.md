@@ -71,3 +71,6 @@
 
 ### 15. `M2` 配置 `auto_resume="progress"` 且已落盘 19 个断点，遇 Colab 抢占（`AGENT_LOST` + 多次 `release_unconfirmed` 后确认释放）时未触发自动续跑，节点被直接标为 `failed`
 - **现场现象**：2026-12-22 `13:30–13:34`，`repro-v3-full-v2-r1` 中 `M2`（`r02c2b8557dd2ce269d2c`，`auto_resume="progress"`，`max_retries_per_run=10`，已落盘 19 个断点 `ref:604cc1e9...`）在末尾评估阶段遇 `AGENT_LOST`，经历 7 次 `release_unconfirmed` 后于 `13:34:53` 确认释放；但未生成 `recovery_claims` 自动续跑记录，`M2` 直接落入 `failed`（同工作流内并行的 `E1` 随即占用单机槽位开始抢卡），需人工 `wf patch M2 --retry` 才从 `seq=19` 续排。
+
+### 16. `SKILL.md` 发车前对齐清单未包含“是否记录运行过程中的问题到 `.md`（路径与记录口径）”
+- **现场现象**：当前 `docs/SKILL.md` 的发车前对齐 5 项仅覆盖实验目标、预算/时长、算力/卡型、存储路径与容错策略，未提示 Agent 事前与用户商讨是否开启运行问题记录 `.md` 及记录格式（例如仅记问题现象、不写方案）。
