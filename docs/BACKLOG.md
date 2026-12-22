@@ -62,3 +62,9 @@
 
 ### 12. 热复用交接时若旧机剩余 `stop_by` 不足下个节点的 `duration_s`，不会延长机器寿命，被迫弃机重抢重下
 - **现场现象**：2026-12-22 `06:49`，`M1_BASE` 在 `L4`（`dc637b6d6d8e7faa65669`）跑完时，该机健康且盘内已有 34.79 GB 缓存、`Grant.allow_extension = true`、预算充足，但因剩余租约（~2 小时）小于 `M1` 的 `duration_s`（4 小时），`_candidates()` 静态过滤掉了该热机，导致旧机释放、下游重新抢卡并重新下载 35.12 GB 数据。
+
+### 13. `wf create` 阶段未预校验节点 `inputs` 中静态 `store://` 文件是否存在
+- **现场现象**：2026-12-22 `08:09`，`repro-v3-full-v2-r1` 在 `wf create` 封装时顺利通过，直到运行约 8 小时后真正派发 `E1` 节点时，才发现静态输入 `store://v1_artifacts/.../smoke.json` 在远端不存在并报 `FileNotFoundError`。
+
+### 14. `dispatch_failed` 事件仅记录异常类名，未记录具体缺失的文件路径/URI
+- **现场现象**：上述 `E1` 派发失败时，`events` 表中 `dispatch_failed` 仅记录 `{"workflow": "repro-v3-full-v2-r1", "node": "E1", "reason": "FileNotFoundError"}`，未包含缺失的 URI 或异常详情，排查时需人工逐个检查输入路径。
