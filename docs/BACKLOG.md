@@ -68,3 +68,6 @@
 
 ### 14. `dispatch_failed` 事件仅记录异常类名，未记录具体缺失的文件路径/URI
 - **现场现象**：上述 `E1` 派发失败时，`events` 表中 `dispatch_failed` 仅记录 `{"workflow": "repro-v3-full-v2-r1", "node": "E1", "reason": "FileNotFoundError"}`，未包含缺失的 URI 或异常详情，排查时需人工逐个检查输入路径。
+
+### 15. `M2` 配置 `auto_resume="progress"` 且已落盘 19 个断点，遇 Colab 抢占（`AGENT_LOST` + 多次 `release_unconfirmed` 后确认释放）时未触发自动续跑，节点被直接标为 `failed`
+- **现场现象**：2026-12-22 `13:30–13:34`，`repro-v3-full-v2-r1` 中 `M2`（`r02c2b8557dd2ce269d2c`，`auto_resume="progress"`，`max_retries_per_run=10`，已落盘 19 个断点 `ref:604cc1e9...`）在末尾评估阶段遇 `AGENT_LOST`，经历 7 次 `release_unconfirmed` 后于 `13:34:53` 确认释放；但未生成 `recovery_claims` 自动续跑记录，`M2` 直接落入 `failed`（同工作流内并行的 `E1` 随即占用单机槽位开始抢卡），需人工 `wf patch M2 --retry` 才从 `seq=19` 续排。
