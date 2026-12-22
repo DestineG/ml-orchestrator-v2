@@ -74,3 +74,6 @@
 
 ### 16. `SKILL.md` 发车前对齐清单未包含“是否记录运行过程中的问题到 `.md`（路径与记录口径）”
 - **现场现象**：当前 `docs/SKILL.md` 的发车前对齐 5 项仅覆盖实验目标、预算/时长、算力/卡型、存储路径与容错策略，未提示 Agent 事前与用户商讨是否开启运行问题记录 `.md` 及记录格式（例如仅记问题现象、不写方案）。
+
+### 17. `colab new` 非 503 异常退出进入 `PENDING_VERIFY → CREATE_EXPIRED` 时，诊断日志与事件未记录 `stderr` 摘要
+- **现场现象**：2026-12-22 `17:39:22`，`M3` 申 `G4`（`d5006911f96b3dfea68d8`）在 65.7 秒后以 `rc=1` 提前退出并转入 `PENDING_VERIFY`（6 分钟后 `CREATE_EXPIRED`）。`orch.jsonl` 仅记 `op="colab", rc=1, error_code="EXIT"`，`events` 仅记 `pending_verify {}`，均未保留脱敏后的 `stderr`/输出摘要，事后无法判断具体触发了何种错误（超时、502 或其他 CLI 报错）。
