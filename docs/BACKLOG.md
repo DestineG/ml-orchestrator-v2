@@ -83,3 +83,6 @@
 
 ### 19. 主控端本地 `rclone` 同步因网络/代理抖动阻塞超时（300s）后，直接将健康运行中的远端节点误判为 `AGENT_LOST` 并尝试强杀机器，且 `auto_resume="progress"` 未生效、工作流直接退出为 `failed`
 - **现场现象**：2026-12-22 `22:08–22:15`，`repro-v3-full-v2-r1` 中 `M3`（`r56be3d36b5574386f2e3`，L4 `d3535dc0c1be62a1f4c1f`，`auto_resume="progress"`）在 `22:08:01` 心跳完全正常（`diag_seq=862`, `checkpoint.committed=1`, `ssh rc=0`）。`22:08:53–22:13:53` 本地主控端一次 `rclone` 读状态调用因网络/代理抖动阻塞达 `300.015s`（`error_code="TIMEOUT"`），随后本地检测到 `now - last_seen_at = 352s` 超限，直接将该任务判为 `AGENT_LOST` 并下发 `release`（`colab stop`）。本次 `colab stop` 因同样的代理超时/`SSLEOFError` 未确认（`release_unconfirmed`），实测远端 `orch-d3535dc0c1be62a1f4c1f` 实际上并未宕机或被抢占，GPU 仍 100% 满载正常运行 `scripts/repro_v3_ml.py M3`。同时与 `#15` 一致，`M3` 已落盘 `checkpoint seq=1`（`ref:d35d98d8...`），但未触发 `auto_resume`，`wf watch` 直接以 `status="failed"` 退出。
+
+### 20. 抢卡 `dispatch` 阶段遇瞬时网络/代理 I/O 异常（`SSLEOFError`）时直接落入 `BIND_FAILED` 并终止工作流，未在 `acquire_timeout_s` 窗口内继续重试
+- **现场现象**：2026-12-22 `22:57:06–22:57:44`，`repro-v3-full-v2-r1` 中 `M3`（`re854dfdd666904cf3df7`，`acquire_timeout_s=43200`，`auto_resume="progress"`）在 `plan` 与 `admit` 成功后，`dispatch` 仅首次尝试遇本地代理 `SSLEOFError`（`orch.jsonl` 记 `op="dispatch", error_code="IO"`），随后节点直接以 `reason="BIND_FAILED"` 结束并导致 `wf watch` 退出为 `failed`，未继续在 `acquire_timeout_s` 窗口内重试或触发自动恢复。
