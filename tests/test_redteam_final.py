@@ -113,7 +113,11 @@ def test_storage_outage_keeps_cached_deadline_and_inspects(tmp_path, monkeypatch
     assert probes == [None] and m.status(task["run"])["phase"] == "running"
     assert m.poll_delay(300) == 1
     m.clock.now += 2
-    assert 0 < m.poll_delay(300) <= 1
+    if inventory in ("unknown", "raises"):
+        # P1-1: active local outage must not pin poll_delay() to a 0.25s spin loop.
+        assert m.poll_delay(300) > 1
+    else:
+        assert 0 < m.poll_delay(300) <= 1
     m.reconcile(dispatch_due=True)
     assert len(probes) == 2
     assert m.db.one(TASK, task["run"])["last_heartbeat_at"] == last

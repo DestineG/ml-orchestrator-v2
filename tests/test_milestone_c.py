@@ -333,8 +333,12 @@ def test_auto_off_hash_matches_previous_default(tmp_path):
         "code_refs",
         "acquire_timeout_s",
         "auto_resume",
+        "auto_extend_s",
+        "auto_extend_max_s",
+        "auto_extend_lead_s",
     ):
         fields.pop(name)
+    fields["needs"].pop("fallback_stages", None)
     expected = hashlib.sha256(
         json.dumps([json.dumps(fields, sort_keys=True), None, None]).encode()
     ).hexdigest()
