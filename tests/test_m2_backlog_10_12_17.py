@@ -68,7 +68,9 @@ def test_12_warm_handoff_extends_stop_by_when_allow_extension(tmp_path: Path) ->
     assert second["generation"] == 2
     d = m.db.one(DEV, did)
     assert d["stop_by"] >= m.clock() + 600
-    ev = m.db.rows("SELECT payload_json FROM events WHERE event_type='lease_extended' AND device_lease_id=?", did)
+    ev = m.db.rows(
+        "SELECT payload_json FROM events WHERE event_type='lease_extended' AND device_lease_id=?", did
+    )
     assert ev and json.loads(ev[-1]["payload_json"])["reason"] == "warm_handoff"
 
 
@@ -85,6 +87,7 @@ def test_12_warm_handoff_respects_allow_extension_false(tmp_path: Path) -> None:
 
 def test_17_pending_verify_records_redacted_stderr_detail(tmp_path: Path, monkeypatch) -> None:
     """#17: colab new non-503 rc=1 -> PendingVerify persists redacted stderr detail in events."""
+
     def runner(cmd: list[str], *, input: str | None = None, timeout: float | None = None):
         return subprocess.CompletedProcess(
             cmd,
@@ -110,7 +113,9 @@ def test_17_pending_verify_records_redacted_stderr_detail(tmp_path: Path, monkey
 
     monkeypatch.setattr(c, "ensure", fail_pv)
     res = m.submit("g", replace(SPEC, duration_s=600))
-    ev = m.db.rows("SELECT payload_json FROM events WHERE event_type='pending_verify' AND run_id=?", res["run"])
+    ev = m.db.rows(
+        "SELECT payload_json FROM events WHERE event_type='pending_verify' AND run_id=?", res["run"]
+    )
     assert ev
     payload = json.loads(ev[-1]["payload_json"])
     assert "502 Bad Gateway" in payload["detail"]

@@ -109,9 +109,7 @@ def test_19_storage_outage_does_not_kill_agent_alive_vm(tmp_path: Path, monkeypa
     orig_inspect = c.inspect
 
     def alive_inspect(device_lease_id: str | None = None) -> list[InspectResult]:
-        return [
-            replace(r, agent_alive=(r.state == "running")) for r in orig_inspect(device_lease_id)
-        ]
+        return [replace(r, agent_alive=(r.state == "running")) for r in orig_inspect(device_lease_id)]
 
     monkeypatch.setattr(c, "inspect", alive_inspect)
     spec = replace(SPEC, duration_s=600, heartbeat_timeout_s=15)
