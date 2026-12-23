@@ -350,11 +350,22 @@ class TaskSpec:
         if not isinstance(raw_needs_val, dict):
             raise OrchError("needs must be a mapping")
         raw_needs = dict(raw_needs_val)
-        if raw_needs.get("fallback_stages"):
-            raw_needs["fallback_stages"] = tuple(
-                s if isinstance(s, HardwareStage) else HardwareStage(**s)
-                for s in raw_needs["fallback_stages"]
-            )
+        if "fallback_stages" in raw_needs:
+            raw_stages = raw_needs["fallback_stages"]
+            if not isinstance(raw_stages, (list, tuple)):
+                raise OrchError("fallback_stages must be a list of stage objects")
+            parsed_stages: list[HardwareStage] = []
+            for s in raw_stages:
+                if isinstance(s, HardwareStage):
+                    parsed_stages.append(s)
+                elif isinstance(s, dict):
+                    try:
+                        parsed_stages.append(HardwareStage(**s))
+                    except TypeError as exc:
+                        raise OrchError("invalid fallback_stages entry") from exc
+                else:
+                    raise OrchError("invalid fallback_stages entry")
+            raw_needs["fallback_stages"] = tuple(parsed_stages)
         values["needs"] = HardwareNeeds(**raw_needs)
         return cls(**values)
 

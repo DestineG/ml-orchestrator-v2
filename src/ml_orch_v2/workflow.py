@@ -107,7 +107,6 @@ class WorkflowEngine:
         if changed is not None and not any(k in changed for k in ("inputs", "code", "resume_from")):
             return
         roots = [self.master.storage.resolve(r) for r in json.loads(grant["readonly_roots_json"])]
-        prefix = self.master.storage.resolve(grant["managed_output_prefix"])
         checked: set[str] = set()
         for name, node in result.items():
             uris: list[str] = []
@@ -122,7 +121,7 @@ class WorkflowEngine:
                 if uri in checked:
                     continue
                 resolved_path = self.master.storage.resolve(uri)
-                if roots and not any(within(resolved_path, r) for r in (*roots, prefix)):
+                if not any(within(resolved_path, r) for r in roots):
                     raise ReadOnlyViolationError(f"node {name}: {uri}")
                 service, resolved = self.master.storage.locate(uri)
                 if not service.exists(resolved):
@@ -361,6 +360,21 @@ class WorkflowEngine:
 
     def refresh(self, workflow_id: str, *, dispatch_due: bool = False) -> Json:
         self.master.reconcile()
+        if dispatch_due:
+            now_wf = self.master.clock()
+            for n in self.db.rows(NODES, workflow_id):
+                if n["status"] == "running" and n["active_task_lease_id"]:
+                    trow = self.db.rows(
+                        "SELECT device_lease_id FROM task_leases WHERE task_lease_id=? AND phase='running'",
+                        n["active_task_lease_id"],
+                    )
+                    if trow and trow[0]["device_lease_id"]:
+                        drow = self.db.rows(
+                            "SELECT * FROM device_leases WHERE device_lease_id=? AND NOT release_requested",
+                            trow[0]["device_lease_id"],
+                        )
+                        if drow and now_wf < drow[0]["stop_by"]:
+                            self.master._check_deadline_warning(drow[0], now_wf, auto_extend=True)
         for n in self.db.rows(NODES, workflow_id):
             if n["status"] != "running":
                 continue

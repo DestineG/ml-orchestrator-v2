@@ -18,7 +18,7 @@ from tempfile import NamedTemporaryFile
 from typing import Protocol
 from urllib.parse import urlsplit
 
-from ..agent.node_agent import lock_agent
+from ..agent.node_agent import lock_agent, redact
 from ..diagnostics import span
 from ..types import (
     CapacityUnavailable,
@@ -490,20 +490,25 @@ class DetachedLease:
         if retry and retry_until is not None:
             backoffs = (0, 2, 4, 8, 15)
             idx = 0
-            limit = min(retry_until, deadline) if deadline is not None else retry_until
+            retry_limit = min(retry_until, deadline) if deadline is not None else retry_until
             while True:
                 delay = backoffs[min(idx, len(backoffs) - 1)]
                 idx += 1
-                timeout = self.transport_timeout(did, delay, limit, cancelled)
+                if idx > 1:
+                    rem_retry = retry_limit - time.time()
+                    if rem_retry <= 0:
+                        break
+                    delay = min(delay, int(rem_retry))
+                timeout = self.transport_timeout(did, delay, deadline, cancelled)
                 try:
                     reply = invoke("ssh", self.runner, command, input=source, timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    if time.time() >= limit:
+                except (TimeoutError, subprocess.TimeoutExpired):
+                    if time.time() >= retry_limit:
                         raise
                     continue
                 if not reply.returncode:
                     return reply.stdout.strip()
-                if reply.returncode != 255 or time.time() >= limit:
+                if reply.returncode != 255 or time.time() >= retry_limit:
                     break
             raise OSError("remote control unavailable")
         for delay in (0, 2, 4):
@@ -557,7 +562,7 @@ class DetachedLease:
                     raise WarmHandoffUnstarted(did) from exc
             except (OSError, subprocess.SubprocessError):
                 pass
-            raise PendingVerify(did) from exc
+            raise PendingVerify(did, detail=redact(f"{type(exc).__name__}: {exc}")[:512]) from exc
 
     def abort_unstarted(self, device_lease_id: str, generation: int) -> bool:
         if generation < 2:

@@ -108,6 +108,11 @@ def test_require_checks_grant_capacity_hardware_deadline_and_health(master):
         m.submit("other", spec)
     with pytest.raises(WarmDeviceUnavailable):
         m.submit("g", TaskSpec.parse(job(needs={"preferences": ["H100"]})), reuse_policy="require")
+    # #12: when allow_extension=False, a warm device with insufficient remaining stop_by is rejected.
+    m.create_grant(Grant("noext", allow_extension=False))
+    run(m, job(duration_s=80, keep_warm_s=30, reuse_policy="prefer"), "noext")
+    with pytest.raises(WarmDeviceUnavailable):
+        m.submit("noext", TaskSpec.parse(job(duration_s=100)), reuse_policy="require")
     m.create_grant(Grant("locked", allow_reuse=False))
     with pytest.raises(OrchError, match="forbids reuse"):
         m.submit("locked", spec)

@@ -248,6 +248,7 @@ class LocalMaster:
         self._maintenance_lock = threading.Lock()
         self._servicing: set[tuple[str, bool]] = set()
         self._releasing: dict[str, int] = {}
+        self._outage_devices: set[tuple[str, int]] = set()
         self.root = root.resolve()
         config = settings(self.root)
         master = config.get("master", {})
@@ -816,9 +817,17 @@ class LocalMaster:
         if isinstance(needs, TaskSpec):
             spec = needs
         if spec is None:
+            hw_needs = needs if isinstance(needs, HardwareNeeds) else HardwareNeeds()
+            if hw_needs.fallback_stages:
+                limits = policy(grant)
+                allowed_compute = json.loads(grant["allowed_compute_json"])
+                for stage in hw_needs.fallback_stages:
+                    for hw in stage.preferences:
+                        if not any(limits.permits(pid, hw) for pid in allowed_compute):
+                            raise OrchError(f"fallback stage hardware not permitted by grant: {hw}")
             return self._offers(
                 grant,
-                needs if isinstance(needs, HardwareNeeds) else HardwareNeeds(),
+                hw_needs,
                 prefer,
                 sources,
                 False,
@@ -851,12 +860,37 @@ class LocalMaster:
                 try:
                     if device is None:
                         self._check_new(c, live, now + spec.duration_s)
-                    elif not c.execute(
-                        WARM + " AND d.device_lease_id=? AND d.generation=?",
-                        (grant_id, now, now + spec.duration_s, device, generation),
-                    ).fetchone():
-                        continue
-                    admit(c, live, offer, 0 if device else spec.duration_s, now=self.clock())
+                        delta = spec.duration_s
+                    else:
+                        can_ext = policy(live).allow_extension and getattr(
+                            self.compute[offer.provider_id], "supports_extension", True
+                        )
+                        warm_row = c.execute(
+                            WARM + " AND d.device_lease_id=? AND d.generation=?",
+                            (
+                                grant_id,
+                                now,
+                                now if can_ext else now + spec.duration_s,
+                                device,
+                                generation,
+                            ),
+                        ).fetchone()
+                        if not warm_row:
+                            continue
+                        delta = max(0.0, (now + spec.duration_s) - warm_row["stop_by"])
+                        if delta > 0:
+                            if not can_ext or (
+                                live["expires_at"] is not None
+                                and warm_row["stop_by"] + delta > live["expires_at"]
+                            ):
+                                continue
+                            try:
+                                policy(live).check_duration(
+                                    warm_row["stop_by"] + delta - warm_row["created_at"]
+                                )
+                            except OrchError:
+                                continue
+                    admit(c, live, offer, delta, now=self.clock())
                 except BudgetExceeded as exc:
                     rejected = exc
                 else:
@@ -916,9 +950,14 @@ class LocalMaster:
             "code_refs",
             "acquire_timeout_s",
             "auto_resume",
+            "auto_extend_s",
+            "auto_extend_max_s",
+            "auto_extend_lead_s",
         ):
             if fields[name] == getattr(TaskSpec, name):
                 del fields[name]
+        if isinstance(fields.get("needs"), dict) and not fields["needs"].get("fallback_stages"):
+            fields["needs"].pop("fallback_stages", None)
         identity = json.dumps(fields, sort_keys=True)
         digest = hashlib.sha256(json.dumps([identity, reuse_device, parent]).encode()).hexdigest()
 
@@ -1108,7 +1147,9 @@ class LocalMaster:
                         )
                         acquisition.expire(c, self.clock())
                     return self.status(run_id)
-                if q["round_no"] > 1 and acquisition.transient(exc):
+                if (q["round_no"] > 1 or q["acquire_by"] > q["started_at"]) and acquisition.transient(
+                    exc
+                ):
                     acquisition.complete_round(
                         self.db, q, self.clock(), self.uniform, "CONTROL_UNAVAILABLE", busy=True
                     )
@@ -1180,7 +1221,7 @@ class LocalMaster:
                 fresh = next(
                     (
                         o
-                        for o in self.compute[offer.provider_id].offers(spec.needs)
+                        for o in self.compute[offer.provider_id].offers(effective_needs)
                         if (o.provider_id, o.hardware, o.billing_unit, o.billing_account_id)
                         == (
                             offer.provider_id,
@@ -1198,6 +1239,7 @@ class LocalMaster:
                 )
             started = monotonic()
             tid = "t" + secrets.token_hex(10)
+            warm_rollback: tuple[float, float, float | None] | None = None
             with self.db.transaction() as c:
                 now = self.clock()
                 acquisition.expire(c, now)
@@ -1280,6 +1322,7 @@ class LocalMaster:
                             raise
                         rejected = exc
                         continue
+                    warm_rollback = (old["stop_by"], old["worst_case_cost"], old["keep_warm_until"])
                     gen, stop = old["generation"] + 1, old["stop_by"] + delta
                     deadline = min(deadline, stop)
                     c.execute(
@@ -1402,24 +1445,61 @@ class LocalMaster:
                 retry_bind = (
                     q["round_no"] > 1 or q["acquire_by"] > q["started_at"]
                 ) and acquisition.transient(exc)
-                if gen >= 2:
+                if gen >= 2 and warm_rollback is not None:
+                    old_stop_by, old_worst, old_handoff_until = warm_rollback
                     now_fail = self.clock()
+                    release_idle = old_handoff_until is None or old_handoff_until <= now_fail
+                    restored_warm = (
+                        None
+                        if old_handoff_until is None or release_idle
+                        else min(old_handoff_until, old_stop_by)
+                    )
                     with self.db.transaction() as c:
                         c.execute(
-                            """UPDATE device_leases SET phase='active',
-                            keep_warm_until=min(coalesce(handoff_until,stop_by),stop_by),
-                            handoff_until=NULL WHERE device_lease_id=? AND generation=?
+                            """UPDATE device_leases SET generation=?,phase='active',
+                            stop_by=?,worst_case_cost=?,keep_warm_until=?,handoff_until=NULL
+                            WHERE device_lease_id=? AND generation=?
                             AND phase='acquiring' AND NOT release_requested""",
-                            (did, gen),
+                            (
+                                gen - 1,
+                                old_stop_by,
+                                old_worst,
+                                restored_warm,
+                                did,
+                                gen,
+                            ),
                         )
                         c.execute(
-                            """UPDATE task_leases SET phase='ended',task_result='lost',
-                            reason_code='BIND_FAILED',token_revoked=1,ended_at=?,log_gap=1
-                            WHERE task_lease_id=? AND phase!='ended'""",
-                            (now_fail, tid),
+                            """DELETE FROM events WHERE event_type='lease_extended'
+                            AND device_lease_id=? AND generation=?
+                            AND json_extract(payload_json,'$.reason')='warm_handoff'""",
+                            (did, gen),
                         )
                         if retry_bind:
-                            acquisition.retry_binding(c, did, gen, now_fail, self.uniform)
+                            next_at = acquisition.next_attempt(q, now_fail, self.uniform)
+                            c.execute(
+                                """UPDATE run_acquisitions SET state='waiting_capacity',
+                                active_task_lease_id=NULL,last_reason='CONTROL_UNAVAILABLE',
+                                next_attempt_at=? WHERE run_id=? AND active_task_lease_id=?""",
+                                (next_at, run, tid),
+                            )
+                            acquisition.expire(c, now_fail)
+                        else:
+                            c.execute(
+                                """UPDATE run_acquisitions SET state='ended',
+                                active_task_lease_id=NULL,last_reason='BIND_FAILED',
+                                next_attempt_at=NULL WHERE run_id=? AND active_task_lease_id=?""",
+                                (run, tid),
+                            )
+                        c.execute(
+                            """UPDATE task_leases SET device_lease_id=NULL,generation=NULL,
+                            phase='ended',task_result='failed',reason_code='BIND_FAILED',
+                            token_revoked=1,ended_at=?,log_gap=1
+                            WHERE task_lease_id=? AND ensure_started=0""",
+                            (now_fail, tid),
+                        )
+                    if release_idle:
+                        self.release(did, "DEADLINE", gen - 1)
                     if retry_bind:
                         return
                     raise
@@ -1845,6 +1925,7 @@ class LocalMaster:
         *,
         acquire_timeout_s: float | None = None,
         request_key: str | None = None,
+        _auto_extend_cap: tuple[float, float] | None = None,
     ) -> None:
         if (seconds is None) == (acquire_timeout_s is None):
             raise OrchError("specify exactly one of seconds or acquire_timeout_s")
@@ -1886,31 +1967,74 @@ class LocalMaster:
             t = c.execute(TASK, (run,)).fetchone()
             d = c.execute(DEV, (t["device_lease_id"],)).fetchone()
             g = c.execute(GRANT, (d["grant_id"],)).fetchone()
+            now_ext = self.clock()
             if (
                 d["generation"] != t["generation"]
-                or d["stop_by"] <= self.clock()
+                or d["stop_by"] <= now_ext
                 or d["release_requested"]
                 or t["phase"] != "running"
                 or t["stop_requested"]
                 or g["status"] != "active"
                 or seconds <= 0
                 or not math.isfinite(seconds)
-                or (g["expires_at"] and d["stop_by"] + seconds > g["expires_at"])
             ):
                 raise StaleLease()
-            policy(g).check_duration(d["stop_by"] + seconds - d["created_at"])
+            step = float(seconds)
+            used_auto = 0.0
+            if _auto_extend_cap is not None:
+                expected_stop_by, cap_max_s = _auto_extend_cap
+                if d["stop_by"] != expected_stop_by:
+                    return
+                used_auto = sum(
+                    float(json.loads(r[0]).get("seconds", 0.0))
+                    for r in c.execute(
+                        "SELECT payload_json FROM events WHERE event_type='auto_extended' AND run_id=?",
+                        (run,),
+                    ).fetchall()
+                )
+                step = min(step, cap_max_s - used_auto)
+                if g["expires_at"] is not None:
+                    step = min(step, g["expires_at"] - d["stop_by"])
+                limits = policy(g)
+                if limits.max_duration_s is not None:
+                    step = min(step, (d["created_at"] + limits.max_duration_s) - d["stop_by"])
+                if step <= 0:
+                    return
+            elif g["expires_at"] and d["stop_by"] + step > g["expires_at"]:
+                raise StaleLease()
+            policy(g).check_duration(d["stop_by"] + step - d["created_at"])
             extra = admit(
-                c, g, replace(current, account_balance=fresh.account_balance), seconds, now=self.clock()
+                c, g, replace(current, account_balance=fresh.account_balance), step, now=now_ext
             )
+            new_stop = d["stop_by"] + step
             c.execute(
-                "UPDATE device_leases SET stop_by=stop_by+?,worst_case_cost=worst_case_cost+? "
+                "UPDATE device_leases SET stop_by=?,worst_case_cost=worst_case_cost+? "
                 "WHERE device_lease_id=?",
-                (seconds, extra, d["device_lease_id"]),
+                (new_stop, extra, d["device_lease_id"]),
             )
-
             c.execute(
                 "UPDATE task_leases SET deadline_changed=1 WHERE task_lease_id=?", (t["task_lease_id"],)
             )
+            if _auto_extend_cap is not None:
+                c.execute(
+                    """INSERT INTO events(ts,grant_id,run_id,device_lease_id,task_lease_id,generation,event_type,payload_json)
+                    VALUES(?,?,?,?,?,?,'auto_extended',?)""",
+                    (
+                        now_ext,
+                        d["grant_id"],
+                        run,
+                        d["device_lease_id"],
+                        t["task_lease_id"],
+                        d["generation"],
+                        json.dumps(
+                            {
+                                "seconds": step,
+                                "stop_by": new_stop,
+                                "total_auto_extended_s": used_auto + step,
+                            }
+                        ),
+                    ),
+                )
         self._control(d["device_lease_id"], d["generation"])
 
     def set_handoff(self, did: str, window_s: float | None) -> float | None:
@@ -2737,7 +2861,6 @@ class LocalMaster:
                 if release_if_due(d):
                     continue
                 if now < d["stop_by"]:
-                    self._check_deadline_warning(d, now, auto_extend=dispatch_due)
                     self._control(did, gen)
                     if release_if_due(d):
                         continue
@@ -2780,9 +2903,15 @@ class LocalMaster:
                         or (
                             isinstance(exc, OSError)
                             and not isinstance(exc, (FileNotFoundError, PermissionError))
+                            and getattr(exc, "errno", None) not in (401, 403, 404)
                         )
                     )
                     terminal = False
+                if not storage_failed:
+                    self._outage_devices.discard((did, gen))
+                if not terminal and not storage_failed and now < d["stop_by"]:
+                    self._check_deadline_warning(d, now, auto_extend=dispatch_due)
+                    d = self.db.one(DEV, did) or d
                 if release_if_due(d):
                     continue
                 if verification and not terminal:
@@ -2863,15 +2992,24 @@ class LocalMaster:
                 try:
                     # Consume this device so an old snapshot cannot trigger a second release.
                     item = inventory(d["provider_id"]).pop(did, None)
-                except Exception:
+                except Exception as inv_exc:
                     if release_if_due(d):
                         continue
-                    if storage_transient and self.db.rows(
-                        "SELECT 1 FROM task_leases WHERE device_lease_id=? AND generation=? AND phase='running'",
-                        did,
-                        gen,
+                    inv_transient = acquisition.transient(inv_exc) or isinstance(
+                        inv_exc, (TimeoutError, subprocess.SubprocessError, OSError)
+                    )
+                    if (
+                        storage_transient
+                        and inv_transient
+                        and self.db.rows(
+                            "SELECT 1 FROM task_leases WHERE device_lease_id=? AND generation=? AND phase='running'",
+                            did,
+                            gen,
+                        )
                     ):
-                        self.db.event("controller_outage", d, reason="LOCAL_IO_OUTAGE")
+                        if (did, gen) not in self._outage_devices:
+                            self._outage_devices.add((did, gen))
+                            self.db.event("controller_outage", d, reason="LOCAL_IO_OUTAGE")
                         raise
                     self._expire_unknown(did, gen, now)
                     raise
@@ -2912,7 +3050,9 @@ class LocalMaster:
                             gen,
                         )
                     ):
-                        self.db.event("controller_outage", d, reason="LOCAL_IO_OUTAGE")
+                        if (did, gen) not in self._outage_devices:
+                            self._outage_devices.add((did, gen))
+                            self.db.event("controller_outage", d, reason="LOCAL_IO_OUTAGE")
                         continue
                     self._expire_unknown(did, gen, now, terminated=item.state in ("finished", "lost"))
                     continue
@@ -2959,7 +3099,9 @@ class LocalMaster:
                     continue
                 if storage_failed:
                     if storage_transient and item.state == "running" and item.agent_alive:
-                        self.db.event("storage_outage", d, reason="LOCAL_STORAGE_OUTAGE")
+                        if (did, gen) not in self._outage_devices:
+                            self._outage_devices.add((did, gen))
+                            self.db.event("storage_outage", d, reason="LOCAL_STORAGE_OUTAGE")
                         continue
                     # Apply heartbeat expiry only after the scheduler has
                     # established whether the job is queued or executing.
@@ -3037,6 +3179,17 @@ class LocalMaster:
             else:
                 deadline = min(d["stop_by"], d["keep_warm_until"] or d["stop_by"])
                 interval = min(interval, max(0.0, deadline - now))
+                t_ext = self.db.rows(
+                    "SELECT spec_json FROM task_leases WHERE device_lease_id=? AND generation=? AND phase='running'",
+                    d["device_lease_id"],
+                    d["generation"],
+                )
+                if t_ext:
+                    sp_ext = json.loads(t_ext[0]["spec_json"])
+                    if sp_ext.get("auto_extend_s", 0) > 0:
+                        lead_at = d["stop_by"] - sp_ext.get("auto_extend_lead_s", 300.0)
+                        if lead_at > now:
+                            interval = min(interval, lead_at - now)
         # A general scheduler can plan its next wakeup, but a due detached job
         # must not keep an unscoped maintenance loop spinning.
         for q in self.db.rows(
@@ -3059,19 +3212,24 @@ class LocalMaster:
                         break
             if runs is not None or due > now:
                 interval = min(interval, max(0.0, due - now))
-        verify = self.db.one(
-            """SELECT min(CASE
+        verify_rows = self.db.rows(
+            """SELECT d.device_lease_id,d.generation,CASE
                 WHEN t.verify_until IS NOT NULL THEN t.verify_until
                 WHEN d.phase='acquiring' THEN d.create_by+d.visibility_grace_s
                 WHEN t.phase='running' THEN coalesce(t.last_heartbeat_at,t.started_at,t.created_at)
                     + coalesce(json_extract(t.spec_json,'$.heartbeat_timeout_s'),?)
-                END) AS due
+                END AS due
             FROM task_leases t JOIN device_leases d USING(device_lease_id,generation)
             WHERE t.phase!='ended' AND NOT d.release_requested""",
             self.heartbeat_timeout_s,
-        )["due"]
-        if verify is not None:
-            interval = min(interval, verify - now if verify > now else 0.25)
+        )
+        for vrow in verify_rows:
+            due_v = vrow["due"]
+            if due_v is None:
+                continue
+            if (vrow["device_lease_id"], vrow["generation"]) in self._outage_devices and due_v <= now:
+                continue
+            interval = min(interval, due_v - now if due_v > now else 0.25)
         return probe_delay(self.db, now, interval)
 
     def _check_deadline_warning(self, d: Json, now: float, *, auto_extend: bool = False) -> None:
@@ -3112,33 +3270,19 @@ class LocalMaster:
             and spec.auto_extend_s > 0
             and spec.auto_extend_max_s > 0
             and remaining <= spec.auto_extend_lead_s
+            and t["last_heartbeat_at"] is not None
         ):
             timeout = spec.heartbeat_timeout_s or self.heartbeat_timeout_s
-            last_hb = t["last_heartbeat_at"] or t["started_at"] or t["created_at"]
-            if now - last_hb >= min(timeout, 120.0):
-                return
-            used = sum(
-                float(json.loads(r["payload_json"]).get("seconds", 0.0))
-                for r in self.db.rows(
-                    "SELECT payload_json FROM events WHERE event_type='auto_extended' AND run_id=?",
-                    t["run_id"],
-                )
-            )
-            step = min(spec.auto_extend_s, spec.auto_extend_max_s - used)
-            if step <= 0:
+            if now - t["last_heartbeat_at"] >= min(timeout, 120.0):
                 return
             try:
-                self.extend(t["run_id"], step)
+                self.extend(
+                    t["run_id"],
+                    spec.auto_extend_s,
+                    _auto_extend_cap=(d["stop_by"], spec.auto_extend_max_s),
+                )
             except (OrchError, OSError, subprocess.SubprocessError):
                 return
-            new_stop = self.db.one(DEV, did)["stop_by"]
-            self.db.event(
-                "auto_extended",
-                t,
-                seconds=step,
-                stop_by=new_stop,
-                total_auto_extended_s=used + step,
-            )
 
     def wait(self, run: str, interval: float | None = None) -> Json:
         self.poll_delay(interval)
@@ -3156,7 +3300,7 @@ class LocalMaster:
                 spec = TaskSpec.parse(json.loads(trow["spec_json"]))
                 lead = min(600.0, 0.15 * spec.duration_s) if spec.duration_s >= 120 else 0.0
                 key = (status["device_lease"], status["generation"], drow["stop_by"] if drow else None)
-                if lead > 0 and rem <= lead and key not in warned and sys.stderr.isatty():
+                if lead > 0 and rem <= lead and key not in warned:
                     warned.add(key)
                     sys.stderr.write(
                         f"[ml-orch-v2] WARNING: run {run} approaching stop_by ({rem:.0f}s remaining)\n"

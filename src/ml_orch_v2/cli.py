@@ -9,7 +9,7 @@ from typing import Any
 
 from .diagnostics import LEVELS
 from .master import GRANT, TASK, LocalMaster, policy
-from .types import Budget, Grant, HardwareNeeds, Json, OrchError, TaskSpec, envelope
+from .types import Budget, Grant, Json, OrchError, TaskSpec, envelope
 from .workflow import WorkflowEngine
 
 
@@ -66,8 +66,8 @@ def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
         case "plan":
             raw = read(args.spec)
             request = (
-                HardwareNeeds(**raw)
-                if raw.keys() <= {"preferences", "ram_gb", "disk_gb"}
+                TaskSpec.parse({"command": ("_",), "needs": raw}).needs
+                if raw.keys() <= {"preferences", "ram_gb", "disk_gb", "fallback_stages"}
                 else TaskSpec.parse(raw)
             )
             return [asdict(o) for o in m.plan(key, request, args.prefer)]

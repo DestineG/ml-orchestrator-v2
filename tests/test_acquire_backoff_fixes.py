@@ -276,8 +276,10 @@ def test_pre_dispatch_error_does_not_consume_key(tmp_path, monkeypatch, error):
 
     with monkeypatch.context() as patch:
         patch.setattr(cloud, "offers", fail)
+        # #20: with acquire_timeout_s == 0, transient pre-dispatch errors still fail fast without consuming key.
+        spec = replace(SPEC, acquire_timeout_s=0) if error is ConnectionResetError else SPEC
         with pytest.raises(error):
-            m.submit("g", SPEC, "k")
+            m.submit("g", spec, "k")
     assert not m.db.rows("SELECT * FROM run_acquisitions")
     cloud.faults["G4"] = "running"
     assert m.submit("g", SPEC, "k")["phase"] == "running"

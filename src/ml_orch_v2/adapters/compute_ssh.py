@@ -3,6 +3,7 @@
 import shlex
 from pathlib import Path
 
+from ..agent.node_agent import redact
 from ..types import (
     CapacityBusy,
     CapacityUnavailable,
@@ -59,6 +60,7 @@ class SSHAdapter(DetachedLease):
         keepalive_interval_s: int = RemoteConfig.keepalive_interval_s,
         keepalive_count: int = RemoteConfig.keepalive_count,
         control_timeout_s: float = RemoteConfig.control_timeout_s,
+        startup_timeout_s: float = RemoteConfig.startup_timeout_s,
     ):
         if (
             not host
@@ -78,6 +80,7 @@ class SSHAdapter(DetachedLease):
             keepalive_interval_s,
             keepalive_count,
             control_timeout_s,
+            startup_timeout_s,
         )
         self.control_timeout_s = control_timeout_s
         self.ssh = self.remote.ssh(*ssh_args)
@@ -128,7 +131,9 @@ class SSHAdapter(DetachedLease):
                             raise CapacityUnavailable("slot not clean")
                     except OSError as exc:
                         (slot / "uncertain").touch()
-                        raise PendingVerify(did) from exc
+                        raise PendingVerify(
+                            did, detail=redact(f"{type(exc).__name__}: {exc}")[:512]
+                        ) from exc
                 if (slot.parent / "release").exists():
                     raise CapacityUnavailable("released")
                 write_marker(owner, spec.fence)

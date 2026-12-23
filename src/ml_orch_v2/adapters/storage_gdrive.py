@@ -188,8 +188,8 @@ class GDriveAdapter(Service):
     @retry_api
     def exists(self, uri: str) -> bool:
         try:
-            self.transport.call("lsjson", "--stat", self.path(uri))
-            return True
+            row = json.loads(self.transport.call("lsjson", "--stat", self.path(uri)))
+            return not bool(row.get("IsDir"))
         except FileNotFoundError:
             return False
 

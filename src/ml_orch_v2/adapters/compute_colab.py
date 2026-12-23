@@ -91,10 +91,10 @@ class ColabAdapter(DetachedLease):
         keepalive_interval_s: int = RemoteConfig.keepalive_interval_s,
         keepalive_count: int = RemoteConfig.keepalive_count,
         control_timeout_s: float = RemoteConfig.control_timeout_s,
+        startup_timeout_s: float = RemoteConfig.startup_timeout_s,
     ):
         self.root, self.runner, self.timeout = root, runner, timeout
         self.reusable, self.billing_account_id = reusable, billing_account_id
-        self.create_timeout_s = self.timeout
         self.capabilities = ComputeCapabilities(
             frozenset(protocols), frozenset(network_zones), frozenset(mounted_volumes), "agent"
         )
@@ -105,7 +105,9 @@ class ColabAdapter(DetachedLease):
             keepalive_interval_s,
             keepalive_count,
             control_timeout_s,
+            startup_timeout_s,
         )
+        self.create_timeout_s = self.timeout + self.remote.startup_timeout_s
         self.control_timeout_s = control_timeout_s
         if not command or absence_grace_s < 0 or not 0 < timeout < float("inf"):
             raise ValueError("invalid Colab command, timeout or absence grace")
@@ -372,6 +374,14 @@ class ColabAdapter(DetachedLease):
                 ):
                     try:
                         self.start(slot, spec, stop_by, create_by=create_by)
+                        with slot_lock(slot.parent):
+                            (slot / "uncertain").unlink(missing_ok=True)
+                            mark(slot, name)
+                            late = (slot.parent / "release").exists() or time.time() >= stop_by
+                        if late:
+                            (slot / "uncertain").touch()
+                            self.release(did, name)
+                            raise PendingVerify(name, detail="lease released or expired during retry")
                         return EnsureResult(name, spec.offer)
                     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as retry_exc:
                         failure = retry_exc
