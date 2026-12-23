@@ -709,11 +709,13 @@ class LocalMaster:
         result: list[Candidate] = []
         if (explicit or spec.reuse_policy != "never") and policy(grant).allow_reuse:
             now = self.clock()
+            grant_policy = policy(grant)
+            warm_cutoff = now if reclaim or explicit or grant_policy.allow_extension else now + spec.duration_s
             warm = self.db.rows(
                 WARM + " ORDER BY d.stop_by",
                 grant["grant_id"],
                 now,
-                now if reclaim or explicit else now + spec.duration_s,
+                warm_cutoff,
             )
             for offer in offers:
                 for row in warm:
@@ -726,7 +728,17 @@ class LocalMaster:
                         and row["device_lease_id"] != reclaim
                         and row["stop_by"] < now + spec.duration_s
                     ):
-                        continue
+                        if not (
+                            grant_policy.allow_extension
+                            and getattr(self.compute[offer.provider_id], "supports_extension", True)
+                            and (grant["expires_at"] is None or now + spec.duration_s <= grant["expires_at"])
+                            and (
+                                grant_policy.max_duration_s is None
+                                or (now + spec.duration_s) - row["created_at"]
+                                <= grant_policy.max_duration_s
+                            )
+                        ):
+                            continue
                     actual = Offer(**json.loads(row["spec_actual_json"]))
                     if (
                         actual.hardware != offer.hardware
@@ -1193,9 +1205,17 @@ class LocalMaster:
                     raise OrchError("inactive grant")
                 if device is not None:
                     did = device
+                    can_extend_warm = policy(g).allow_extension and getattr(
+                        self.compute[offer.provider_id], "supports_extension", True
+                    )
                     old = c.execute(
                         WARM + " AND d.device_lease_id=?",
-                        (grant_id, now, stop if not reuse_device and did != reclaim else now, did),
+                        (
+                            grant_id,
+                            now,
+                            now if reuse_device or did == reclaim or can_extend_warm else stop,
+                            did,
+                        ),
                     ).fetchone()
                     if not old or inspected is not None and inspected != old["generation"]:
                         if reuse_device:
@@ -1209,21 +1229,47 @@ class LocalMaster:
                         or offer.billing_unit != original.billing_unit
                     ):
                         raise StaleLease()
+                    delta = (
+                        max(0.0, stop - old["stop_by"])
+                        if (not reuse_device and did != reclaim and old["stop_by"] < stop)
+                        else 0.0
+                    )
+                    if delta > 0:
+                        if not can_extend_warm or (
+                            g["expires_at"] is not None and old["stop_by"] + delta > g["expires_at"]
+                        ):
+                            continue
+                        try:
+                            policy(g).check_duration(old["stop_by"] + delta - old["created_at"])
+                        except OrchError:
+                            continue
                     try:
-                        admit(c, g, offer, 0, now=self.clock())
+                        extra = admit(c, g, offer, delta, now=self.clock())
                     except BudgetExceeded as exc:
                         if isinstance(exc, BalanceBelowFloor) and q["tried_json"] != "[]":
                             raise
                         rejected = exc
                         continue
-                    gen, stop = old["generation"] + 1, old["stop_by"]
+                    gen, stop = old["generation"] + 1, old["stop_by"] + delta
                     deadline = min(deadline, stop)
                     c.execute(
                         """UPDATE device_leases SET generation=?,handoff_until=keep_warm_until,keep_warm_until=NULL,
-                              health_checked_at=NULL,health_json=NULL,
+                              health_checked_at=NULL,health_json=NULL,stop_by=?,worst_case_cost=worst_case_cost+?,
                               phase='acquiring',create_by=? WHERE device_lease_id=?""",
-                        (gen, deadline, did),
+                        (gen, stop, extra, deadline, did),
                     )
+                    if delta > 0:
+                        c.execute(
+                            """INSERT INTO events(ts,grant_id,device_lease_id,generation,event_type,payload_json)
+                            VALUES(?,?,?,?,'lease_extended',?)""",
+                            (
+                                now,
+                                grant_id,
+                                did,
+                                gen,
+                                json.dumps({"reason": "warm_handoff", "seconds": delta, "stop_by": stop}),
+                            ),
+                        )
                 else:
                     try:
                         worst = admit(c, g, offer, spec.duration_s, now=self.clock())
@@ -1413,14 +1459,20 @@ class LocalMaster:
                     return
                 busy = busy or not warm_fallback
                 continue
-            except (PendingVerify, OSError, subprocess.SubprocessError):
+            except (PendingVerify, OSError, subprocess.SubprocessError) as exc:
                 with self.db.transaction() as c:
                     c.execute(
                         """UPDATE run_acquisitions SET state='pending_verify',last_reason='PENDING_VERIFY'
                         WHERE active_task_lease_id=? AND state='acquiring'""",
                         (tid,),
                     )
-                self.db.event("pending_verify", self.db.one(TASK, run))
+                detail = redact(getattr(exc, "detail", "") or str(exc))[:512]
+                self.db.event(
+                    "pending_verify",
+                    self.db.one(TASK, run),
+                    error=type(exc).__name__,
+                    detail=detail,
+                )
                 return
             if not self.activate(did, gen, result.backend_ref, asdict(result.offer)):
                 return

@@ -40,6 +40,7 @@ class RemoteConfig:
     keepalive_interval_s: int = 30
     keepalive_count: int = 4
     control_timeout_s: float = 60.0
+    startup_timeout_s: float = 180.0
 
     def __post_init__(self) -> None:
         if (
@@ -50,6 +51,7 @@ class RemoteConfig:
                 for v in (self.connect_timeout_s, self.keepalive_interval_s, self.keepalive_count)
             )
             or min(self.connect_timeout_s, self.control_timeout_s) <= 0
+            or self.startup_timeout_s < 0
         ):
             raise ValueError("invalid remote configuration")
 
@@ -444,7 +446,18 @@ class DetachedLease:
                 timeout = min(timeout, remaining)
             if not pause:
                 return timeout
-            time.sleep(pause)
+            if pause <= 4:
+                time.sleep(pause)
+                continue
+            slept = 0.0
+            while slept < pause:
+                if (did and (lease(self.root, did) / "release").exists()) or (guard and guard()):
+                    raise OSError("lease cancelled")
+                step = min(1.0, pause - slept)
+                if deadline is not None and time.time() + step >= deadline:
+                    raise TimeoutError("control deadline")
+                time.sleep(step)
+                slept += step
         raise TimeoutError
 
     root: Path
@@ -462,6 +475,7 @@ class DetachedLease:
         retry: bool = False,
         deadline: float | None = None,
         cancelled: Callable[[], bool] | None = None,
+        retry_until: float | None = None,
     ) -> str:
         ssh, host = self.connection(did)
         command = [
@@ -473,6 +487,25 @@ class DetachedLease:
             "-I",
             "-",
         ]
+        if retry and retry_until is not None:
+            backoffs = (0, 2, 4, 8, 15)
+            idx = 0
+            limit = min(retry_until, deadline) if deadline is not None else retry_until
+            while True:
+                delay = backoffs[min(idx, len(backoffs) - 1)]
+                idx += 1
+                timeout = self.transport_timeout(did, delay, limit, cancelled)
+                try:
+                    reply = invoke("ssh", self.runner, command, input=source, timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    if time.time() >= limit:
+                        raise
+                    continue
+                if not reply.returncode:
+                    return reply.stdout.strip()
+                if reply.returncode != 255 or time.time() >= limit:
+                    break
+            raise OSError("remote control unavailable")
         for delay in (0, 2, 4):
             timeout = self.transport_timeout(did, delay, deadline, cancelled)
             reply = invoke("ssh", self.runner, command, input=source, timeout=timeout)
@@ -493,6 +526,12 @@ class DetachedLease:
         cancelled: Callable[[], bool] | None = None,
     ) -> None:
         did = slot.parent.name
+        bound = min(create_by or stop_by, stop_by)
+        retry_until = (
+            min(time.time() + self.remote.startup_timeout_s, bound)
+            if int(slot.name) == 1 and self.remote.startup_timeout_s > 0
+            else None
+        )
         try:
             self.execute(
                 did,
@@ -501,7 +540,8 @@ class DetachedLease:
                 ),
                 cancelled=cancelled,
                 retry=True,
-                deadline=min(create_by or stop_by, stop_by),
+                deadline=bound,
+                retry_until=retry_until,
             )
         except (OSError, subprocess.SubprocessError) as exc:
             (slot / "uncertain").touch()

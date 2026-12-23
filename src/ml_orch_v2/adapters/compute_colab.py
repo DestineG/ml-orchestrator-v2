@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+from ..agent.node_agent import redact
 from ..types import (
     CapacityBusy,
     CapacityUnavailable,
@@ -275,7 +276,7 @@ class ColabAdapter(DetachedLease):
                     raise CapacityUnavailable("Colab session absent or not clean")
             except (OSError, subprocess.SubprocessError) as exc:
                 (slot / "uncertain").touch()
-                raise PendingVerify(name) from exc
+                raise PendingVerify(name, detail=redact(f"{type(exc).__name__}: {exc}")[:512]) from exc
             except CapacityUnavailable:
                 (slot / "pending").unlink(missing_ok=True)
                 raise
@@ -294,7 +295,7 @@ class ColabAdapter(DetachedLease):
                 result = invoke("colab", self.runner, cmd, timeout=timeout)
             except (OSError, subprocess.TimeoutExpired) as exc:
                 (slot / "uncertain").touch()
-                raise PendingVerify(name) from exc
+                raise PendingVerify(name, detail=redact(f"{type(exc).__name__}: {exc}")[:512]) from exc
             if result.returncode:
                 (slot / "uncertain").touch()
                 # Only an unambiguous refusal of creation (with zero acceptance or
@@ -334,7 +335,11 @@ class ColabAdapter(DetachedLease):
                         (slot / "rejected").touch()
                         (slot / "pending").unlink(missing_ok=True)
                         raise CapacityBusy("503")
-                raise PendingVerify(name)
+                excerpt = (err_clean or out_clean)[-400:]
+                raise PendingVerify(
+                    name,
+                    detail=redact(f"colab new rc={result.returncode}: {excerpt}")[:512],
+                )
         if new:
             # Keep the pending marker until SSH has had a chance to create the
             # agent's alive file. A concurrent inventory must not report it lost.
@@ -354,14 +359,31 @@ class ColabAdapter(DetachedLease):
                 raise PendingVerify(name)
             if failure is not None:
                 # Loss of the SSH acknowledgement does not prove the agent failed.
+                detail = redact(f"{type(failure).__name__}: {failure}")[:512]
                 try:
                     state = self.state(slot)
                 except (OSError, subprocess.SubprocessError):
-                    raise PendingVerify(name) from failure
+                    raise PendingVerify(name, detail=detail) from failure
+                if (
+                    state == "unstarted"
+                    and gen == 1
+                    and time.time() < min(create_by, stop_by)
+                    and not (slot.parent / "release").exists()
+                ):
+                    try:
+                        self.start(slot, spec, stop_by, create_by=create_by)
+                        return EnsureResult(name, spec.offer)
+                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as retry_exc:
+                        failure = retry_exc
+                        detail = redact(f"{type(failure).__name__}: {failure}")[:512]
+                        try:
+                            state = self.state(slot)
+                        except (OSError, subprocess.SubprocessError):
+                            raise PendingVerify(name, detail=detail) from failure
                 if state not in ("running", "finished"):
                     if gen == 1:
                         self.release(did, name)
-                    raise PendingVerify(name) from failure
+                    raise PendingVerify(name, detail=detail) from failure
         return EnsureResult(name, spec.offer)
 
     def connection(self, did: str) -> tuple[list[str], str]:

@@ -49,6 +49,10 @@ class HealthResult:
 class PendingVerify(OrchError):
     code = "PENDING_VERIFY"
 
+    def __init__(self, *args: Any, detail: str = "") -> None:
+        super().__init__(*args)
+        self.detail = detail
+
 
 class NoCompatibleAccess(OrchError):
     code = "NO_COMPATIBLE_ACCESS"
