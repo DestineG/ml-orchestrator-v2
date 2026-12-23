@@ -169,7 +169,11 @@ def test_unverifiable_inventory_expires_without_replacement(tmp_path, monkeypatc
     m.reconcile(dispatch_due=True)
     status = m.status(current["run"])
     assert status["reason"] == ("CREATE_EXPIRED" if pending else "AGENT_LOST")
-    assert not status["auto_resumed_to"] and not c.allocations
+    if pending:
+        assert not status["auto_resumed_to"] and not c.allocations
+    else:
+        # #15: confirmed release after AGENT_LOST keeps stop_requested=0 so auto_resume can proceed.
+        assert status["auto_resumed_to"] and did not in c.allocations
 
 
 def test_colab_warm_session_absence_is_not_a_running_ack(tmp_path):

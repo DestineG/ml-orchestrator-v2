@@ -40,14 +40,19 @@ class RcloneTransport:
             raise ReadOnlyViolationError(uri)
         return u.netloc + ":" + unquote(u.path).lstrip("/")
 
+    @property
+    def control_timeout_s(self) -> float:
+        return min(self.metadata_timeout_s, max(self.api_timeout_s * 2, 30.0))
+
     def call(self, *args: str) -> bytes:
+        timeout = self.metadata_timeout_s if "-R" in args else self.control_timeout_s
         try:
             with span("rclone") as fields:
                 p = subprocess.run(
                     [*self.command, *args],
                     check=False,
                     capture_output=True,
-                    timeout=self.metadata_timeout_s,
+                    timeout=timeout,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
                 fields["rc"] = p.returncode
@@ -58,6 +63,11 @@ class RcloneTransport:
         if p.returncode:
             if status := re.search(rb"\b(429|5\d\d)\b", p.stderr):
                 raise OSError(int(status[1]), "Drive metadata request failed")
+            if re.search(
+                rb"(?i)(unexpected eof|eof|ssl|tls|timed?\s*out|connection\s+reset|broken\s+pipe|network\s+is\s+unreachable|temporary\s+failure)",
+                p.stderr,
+            ):
+                raise ConnectionError("Drive metadata request failed")
             raise OSError("Drive metadata request failed")
         return p.stdout
 

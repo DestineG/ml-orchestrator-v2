@@ -313,6 +313,7 @@ class InspectResult:
     actual_cost: float | None = None
     balance: float | None = None
     generation: int | None = None
+    agent_alive: bool = False
 
 
 @dataclass(frozen=True)

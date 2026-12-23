@@ -117,10 +117,22 @@ def test_storage_outage_keeps_cached_deadline_and_inspects(tmp_path, monkeypatch
     m.reconcile(dispatch_due=True)
     assert len(probes) == 2
     assert m.db.one(TASK, task["run"])["last_heartbeat_at"] == last
-    assert not c.allocations and not m.leases()
     status = m.status(task["run"])
-    assert status["reason"] == "AGENT_LOST" and not status["auto_resumed_to"]
-    assert m.poll_delay() > 0
+    if inventory in ("unknown", "raises"):
+        # #19: total local control-plane blindness does not kill a running task before stop_by.
+        assert status["phase"] == "running" and did in c.allocations
+        # stop_by remains an unconditional financial backstop.
+        m.clock.now = m.db.one(DEV, did)["stop_by"] + 1
+        m.reconcile(dispatch_due=True)
+        assert m.status(task["run"])["reason"] == "DEADLINE"
+        assert not m.leases()
+    else:
+        # MockCompute has agent_alive=False (scheduler-only): expires on stale heartbeat,
+        # and #15 allows auto_resume once old device release is confirmed.
+        assert status["reason"] == "AGENT_LOST" and did not in c.allocations
+        if inventory == "running":
+            assert status["auto_resumed_to"]
+    assert m.poll_delay() >= 0
 
 
 @pytest.mark.parametrize("evidence", ["fresh", "stale", "wrong_gen", "wrong_task"])

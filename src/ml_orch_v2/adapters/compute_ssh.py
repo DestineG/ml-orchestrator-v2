@@ -145,13 +145,17 @@ class SSHAdapter(DetachedLease):
             InspectResult(
                 s.parent.name,
                 s.parent.name,
-                "unknown"
-                if not (s / "active").exists() and not (s / "uncertain").exists() and pending(s)
-                else self.state(s),
+                state,
                 generation=int(s.name),
+                agent_alive=(state == "running"),
             )
             for s in slots(self.root, device_lease_id)
             if (s / "active").exists() or int(s.name) > 1
+            for state in [
+                "unknown"
+                if not (s / "active").exists() and not (s / "uncertain").exists() and pending(s)
+                else self.state(s)
+            ]
         ]
 
     def release(self, device_lease_id: str, backend_ref: str | None = None) -> ReleaseResult:

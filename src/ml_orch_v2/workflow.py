@@ -285,7 +285,13 @@ class WorkflowEngine:
                         AND active_task_lease_id IS NULL AND updated_at=? AND status='running'""",
                         ("pending" if deferred else "failed", workflow_id, name, claim[0]),
                     )
-                elif row["reason_code"] == "BIND_FAILED" and not deferred:
+                elif row["reason_code"] == "BIND_FAILED" and (
+                    not deferred
+                    or not c.execute(
+                        "SELECT 1 FROM run_acquisitions WHERE run_id=? AND state!='ended'",
+                        (row["run_id"],),
+                    ).fetchone()
+                ):
                     c.execute(
                         """UPDATE workflow_nodes SET status='failed',active_run_id=?,active_task_lease_id=?
                         WHERE workflow_id=? AND node_id=? AND updated_at=? AND status='running'

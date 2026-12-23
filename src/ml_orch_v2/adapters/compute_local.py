@@ -311,7 +311,7 @@ class LocalProcessCompute:
     def inspect(self, device_lease_id: str | None = None) -> list[InspectResult]:
         devices = [self.root / component(device_lease_id)] if device_lease_id else self.root.iterdir()
         return [
-            InspectResult(d.name, d.name, state, generation=gen)
+            InspectResult(d.name, d.name, state, generation=gen, agent_alive=(state == "running"))
             for d in devices
             if d.is_dir() and not (d / "released").exists()
             for state, gen in [self.state(d)]

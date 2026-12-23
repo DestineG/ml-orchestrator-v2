@@ -82,7 +82,11 @@ def progressed(c: sqlite3.Connection, t: sqlite3.Row) -> bool:
     if not previous:
         return True
     old = c.execute(query, (previous,)).fetchone()
-    return bool(old and out[0] > (old[0] or 0) and old[1] and out[1] != old[1])
+    if not old or out[0] <= (old[0] or 0):
+        return False
+    if old[1]:
+        return bool(out[1] != old[1])
+    return bool(old[2] != t["task_lease_id"])
 
 
 def eligible(c: sqlite3.Connection, t: sqlite3.Row, limit: int) -> bool:

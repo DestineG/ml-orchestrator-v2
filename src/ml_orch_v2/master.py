@@ -1321,7 +1321,30 @@ class LocalMaster:
                         )
             except Exception as exc:
                 self.diag.emit("dispatch", "ERROR", error_code="IO", **ids)
-                retry_bind = q["round_no"] > 1 and acquisition.transient(exc)
+                retry_bind = (
+                    q["round_no"] > 1 or q["acquire_by"] > q["started_at"]
+                ) and acquisition.transient(exc)
+                if gen >= 2:
+                    now_fail = self.clock()
+                    with self.db.transaction() as c:
+                        c.execute(
+                            """UPDATE device_leases SET phase='active',
+                            keep_warm_until=min(coalesce(handoff_until,stop_by),stop_by),
+                            handoff_until=NULL WHERE device_lease_id=? AND generation=?
+                            AND phase='acquiring' AND NOT release_requested""",
+                            (did, gen),
+                        )
+                        c.execute(
+                            """UPDATE task_leases SET phase='ended',task_result='lost',
+                            reason_code='BIND_FAILED',token_revoked=1,ended_at=?,log_gap=1
+                            WHERE task_lease_id=? AND phase!='ended'""",
+                            (now_fail, tid),
+                        )
+                        if retry_bind:
+                            acquisition.retry_binding(c, did, gen, now_fail, self.uniform)
+                    if retry_bind:
+                        return
+                    raise
                 self.release(did, "BIND_FAILED", gen, busy=retry_bind)
                 if retry_bind:
                     return
@@ -1946,7 +1969,7 @@ class LocalMaster:
         )
         c.execute(
             """UPDATE task_leases SET phase='ended',task_result=?,reason_code=?,token_revoked=1,
-            stop_requested=(stop_requested OR ? NOT IN ('CAPACITY_UNAVAILABLE','DEADLINE')),ended_at=?,log_gap=(receipt_ref IS NULL OR log_gap)
+            stop_requested=(stop_requested OR ? IN ('STOP','RELEASE','GRANT_REVOKED','LATE_CREATE')),ended_at=?,log_gap=(receipt_ref IS NULL OR log_gap)
             WHERE device_lease_id=? AND phase!='ended'""",
             (result, reason, reason, self.clock(), did),
         )
@@ -2647,6 +2670,7 @@ class LocalMaster:
                     gen,
                 )
                 storage_failed = False
+                storage_transient = False
                 try:
                     with self.diag.scope(device=did, generation=gen):
                         terminal = bool(verification and verification[0]["receipt_ref"]) or sync(
@@ -2664,6 +2688,14 @@ class LocalMaster:
                     self.diag.emit("reconcile", "WARN", device=did, generation=gen, error_code="IO")
                     self.db.event("storage_error", d, error=type(exc).__name__)
                     storage_failed = True
+                    storage_transient = (
+                        acquisition.transient(exc)
+                        or isinstance(exc, (TimeoutError, subprocess.SubprocessError))
+                        or (
+                            isinstance(exc, OSError)
+                            and not isinstance(exc, (FileNotFoundError, PermissionError))
+                        )
+                    )
                     terminal = False
                 if release_if_due(d):
                     continue
@@ -2748,6 +2780,13 @@ class LocalMaster:
                 except Exception:
                     if release_if_due(d):
                         continue
+                    if storage_transient and self.db.rows(
+                        "SELECT 1 FROM task_leases WHERE device_lease_id=? AND generation=? AND phase='running'",
+                        did,
+                        gen,
+                    ):
+                        self.db.event("controller_outage", d, reason="LOCAL_IO_OUTAGE")
+                        raise
                     self._expire_unknown(did, gen, now)
                     raise
                 if release_if_due(d):
@@ -2778,6 +2817,17 @@ class LocalMaster:
                 if item.state == "unknown" or (
                     storage_failed and item.state not in ("queued", "running")
                 ):
+                    if (
+                        item.state == "unknown"
+                        and storage_transient
+                        and self.db.rows(
+                            "SELECT 1 FROM task_leases WHERE device_lease_id=? AND generation=? AND phase='running'",
+                            did,
+                            gen,
+                        )
+                    ):
+                        self.db.event("controller_outage", d, reason="LOCAL_IO_OUTAGE")
+                        continue
                     self._expire_unknown(did, gen, now, terminated=item.state in ("finished", "lost"))
                     continue
                 if d["phase"] == "acquiring" and not self.activate(
@@ -2822,6 +2872,9 @@ class LocalMaster:
                 if item.state == "queued":
                     continue
                 if storage_failed:
+                    if storage_transient and item.state == "running" and item.agent_alive:
+                        self.db.event("storage_outage", d, reason="LOCAL_STORAGE_OUTAGE")
+                        continue
                     # Apply heartbeat expiry only after the scheduler has
                     # established whether the job is queued or executing.
                     self._expire_unknown(did, gen, now)

@@ -424,7 +424,14 @@ class ColabAdapter(DetachedLease):
                 if time.time() - gone.stat().st_mtime >= self.absence_grace_s:
                     status = "lost"
             rows.append(
-                InspectResult(did, "orch-" + did, status, balance=balance, generation=int(slot.name))
+                InspectResult(
+                    did,
+                    "orch-" + did,
+                    status,
+                    balance=balance,
+                    generation=int(slot.name),
+                    agent_alive=(status == "running"),
+                )
             )
         return rows
 
