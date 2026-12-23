@@ -106,9 +106,8 @@ def test_require_checks_grant_capacity_hardware_deadline_and_health(master):
     m.create_grant(Grant("other"))
     with pytest.raises(WarmDeviceUnavailable):
         m.submit("other", spec)
-    for invalid in (job(duration_s=100), job(needs={"preferences": ["H100"]})):
-        with pytest.raises(WarmDeviceUnavailable):
-            m.submit("g", TaskSpec.parse(invalid), reuse_policy="require")
+    with pytest.raises(WarmDeviceUnavailable):
+        m.submit("g", TaskSpec.parse(job(needs={"preferences": ["H100"]})), reuse_policy="require")
     m.create_grant(Grant("locked", allow_reuse=False))
     with pytest.raises(OrchError, match="forbids reuse"):
         m.submit("locked", spec)

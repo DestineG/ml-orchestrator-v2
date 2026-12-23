@@ -98,6 +98,7 @@ class StorageService(Protocol):
     driver: str
 
     def compatible(self, caps: ComputeCapabilities) -> bool: ...
+    def exists(self, uri: str) -> bool: ...
     def stat(self, uri: str) -> ObjectMeta: ...
     def seal(self, uri: str) -> ObjectMeta: ...
     def bind(
@@ -172,6 +173,13 @@ class Service:
 
     def stat(self, uri: str) -> ObjectMeta:
         raise NotImplementedError
+
+    def exists(self, uri: str) -> bool:
+        try:
+            self.stat(uri)
+            return True
+        except FileNotFoundError:
+            return False
 
     def seal(self, uri: str) -> ObjectMeta:
         meta = self.stat(uri)

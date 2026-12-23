@@ -8,14 +8,15 @@ from http.client import HTTPException
 
 from . import acquisition
 from .acquisition import transient
-from .agent.node_agent import training_env
-from .master import GRANT, LocalMaster, retry_root
-from .protocols import canonical, component
+from .agent.node_agent import redact, training_env
+from .master import GRANT, LocalMaster, policy, retry_root
+from .protocols import canonical, component, within
 from .types import (
     CapacityUnavailable,
     ConcurrencyLimit,
     Json,
     OrchError,
+    ReadOnlyViolationError,
     TaskSpec,
     WarmDeviceUnavailable,
 )
@@ -80,8 +81,53 @@ class WorkflowEngine:
 
     def plan(self, grant_id: str, nodes: Json) -> Json:
         result = self._templates(nodes)
+        self._check_static_inputs(grant_id, result)
+        self._check_fallback_stages(grant_id, result)
         self._freeze_trees(grant_id, result)
         return result
+
+    def _check_fallback_stages(self, grant_id: str, result: Json) -> None:
+        grant = self.db.one(GRANT, grant_id)
+        limits = policy(grant)
+        allowed_compute = json.loads(grant["allowed_compute_json"])
+        for name, node in result.items():
+            raw_needs = node.get("needs")
+            if not raw_needs or not raw_needs.get("fallback_stages"):
+                continue
+            needs = TaskSpec.parse({"command": node.get("command", ("_",)), "needs": raw_needs}).needs
+            for stage in needs.fallback_stages:
+                for hw in stage.preferences:
+                    if not any(limits.permits(pid, hw) for pid in allowed_compute):
+                        raise OrchError(
+                            f"node {name} fallback stage hardware not permitted by grant: {hw}"
+                        )
+
+    def _check_static_inputs(self, grant_id: str, result: Json, changed: Json | None = None) -> None:
+        grant = self.db.one(GRANT, grant_id)
+        if changed is not None and not any(k in changed for k in ("inputs", "code", "resume_from")):
+            return
+        roots = [self.master.storage.resolve(r) for r in json.loads(grant["readonly_roots_json"])]
+        prefix = self.master.storage.resolve(grant["managed_output_prefix"])
+        checked: set[str] = set()
+        for name, node in result.items():
+            uris: list[str] = []
+            for key in ("code", "resume_from"):
+                val = node.get(key)
+                if val and not val.startswith(("@", "ref:")):
+                    uris.append(val)
+            for item in node.get("inputs", ()):
+                if item and not item.startswith(("@", "ref:")):
+                    uris.append(item)
+            for uri in uris:
+                if uri in checked:
+                    continue
+                resolved_path = self.master.storage.resolve(uri)
+                if roots and not any(within(resolved_path, r) for r in (*roots, prefix)):
+                    raise ReadOnlyViolationError(f"node {name}: {uri}")
+                service, resolved = self.master.storage.locate(uri)
+                if not service.exists(resolved):
+                    raise FileNotFoundError(f"missing input for node {name}: {uri}")
+                checked.add(uri)
 
     def _templates(self, nodes: Json) -> Json:
         result = {}
@@ -188,6 +234,8 @@ class WorkflowEngine:
         spec = plans[node_id]
         if "tree_refs" in changes or "code_refs" in changes:
             raise OrchError("tree references are generated from the specified roots")
+        self._check_static_inputs(wf["grant_id"], {node_id: spec}, changes)
+        self._check_fallback_stages(wf["grant_id"], {node_id: spec})
         self._freeze_trees(wf["grant_id"], {node_id: spec}, changes)
         now = time.time()
         with self.db.transaction() as c:
@@ -479,6 +527,7 @@ class WorkflowEngine:
                             workflow=workflow_id,
                             node=name,
                             reason=type(exc).__name__,
+                            detail=redact(str(exc))[:512],
                         )
                         continue
                     except (
@@ -503,6 +552,7 @@ class WorkflowEngine:
                             workflow=workflow_id,
                             node=name,
                             reason=type(exc).__name__,
+                            detail=redact(str(exc))[:512],
                         )
         result = self._summarize(workflow_id)
         while wait and any(n["status"] == "running" for n in result["nodes"].values()):

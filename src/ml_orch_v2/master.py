@@ -8,6 +8,7 @@ import random
 import secrets
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -589,6 +590,12 @@ class LocalMaster:
         limits = policy(grant)
         if spec.auto_resume != "off" and not limits.allow_auto_resume:
             raise OrchError("grant forbids auto_resume")
+        if spec.needs.fallback_stages:
+            allowed_compute = json.loads(grant["allowed_compute_json"])
+            for stage in spec.needs.fallback_stages:
+                for hw in stage.preferences:
+                    if not any(limits.permits(pid, hw) for pid in allowed_compute):
+                        raise OrchError(f"fallback stage hardware not permitted by grant: {hw}")
         limits.check_duration(spec.duration_s)
         limits.check_window(spec.keep_warm_s)
         if reuse_device == "":
@@ -710,7 +717,9 @@ class LocalMaster:
         if (explicit or spec.reuse_policy != "never") and policy(grant).allow_reuse:
             now = self.clock()
             grant_policy = policy(grant)
-            warm_cutoff = now if reclaim or explicit or grant_policy.allow_extension else now + spec.duration_s
+            warm_cutoff = (
+                now if reclaim or explicit or grant_policy.allow_extension else now + spec.duration_s
+            )
             warm = self.db.rows(
                 WARM + " ORDER BY d.stop_by",
                 grant["grant_id"],
@@ -727,18 +736,21 @@ class LocalMaster:
                         not explicit
                         and row["device_lease_id"] != reclaim
                         and row["stop_by"] < now + spec.duration_s
-                    ):
-                        if not (
+                        and not (
                             grant_policy.allow_extension
                             and getattr(self.compute[offer.provider_id], "supports_extension", True)
-                            and (grant["expires_at"] is None or now + spec.duration_s <= grant["expires_at"])
+                            and (
+                                grant["expires_at"] is None
+                                or now + spec.duration_s <= grant["expires_at"]
+                            )
                             and (
                                 grant_policy.max_duration_s is None
                                 or (now + spec.duration_s) - row["created_at"]
                                 <= grant_policy.max_duration_s
                             )
-                        ):
-                            continue
+                        )
+                    ):
+                        continue
                     actual = Offer(**json.loads(row["spec_actual_json"]))
                     if (
                         actual.hardware != offer.hardware
@@ -1117,10 +1129,28 @@ class LocalMaster:
             return
         raw, parent, reuse_device = q["spec_json"], q["parent_run_id"], q["reuse_device"]
         spec = TaskSpec.parse(json.loads(raw))
+        elapsed_wait = max(0.0, self.clock() - q["started_at"])
+        effective_needs = spec.needs.effective(elapsed_wait)
+        if effective_needs.preferences != spec.needs.preferences:
+            unlocked = [s.after_s for s in spec.needs.fallback_stages if s.after_s <= elapsed_wait]
+            stage_after = unlocked[-1]
+            if not self.db.rows(
+                """SELECT 1 FROM events WHERE event_type='hardware_stage_unlocked'
+                AND run_id=? AND json_extract(payload_json,'$.after_s')=?""",
+                run,
+                stage_after,
+            ):
+                self.db.event(
+                    "hardware_stage_unlocked",
+                    {"grant_id": grant_id, "run_id": run},
+                    after_s=stage_after,
+                    preferences=list(effective_needs.preferences),
+                )
+        spec_for_round = replace(spec, needs=effective_needs)
         files = self.files(grant, spec)
         offers = self._offers(
             grant,
-            spec.needs,
+            effective_needs,
             spec.prefer,
             self._sources(grant, files),
             bool(reuse_device or spec.keep_warm_s),
@@ -1133,7 +1163,7 @@ class LocalMaster:
         ):
             reclaim = self.db.one(TASK, parent)["device_lease_id"]
         candidates = self._candidates(
-            grant, spec, offers, reuse_device, retire_lost=True, reclaim=reclaim
+            grant, spec_for_round, offers, reuse_device, retire_lost=True, reclaim=reclaim
         )
         if not reuse_device:
             demoted = recovery.demoted(q["hw_faults_json"], policy(grant), self.clock())
@@ -1267,7 +1297,9 @@ class LocalMaster:
                                 grant_id,
                                 did,
                                 gen,
-                                json.dumps({"reason": "warm_handoff", "seconds": delta, "stop_by": stop}),
+                                json.dumps(
+                                    {"reason": "warm_handoff", "seconds": delta, "stop_by": stop}
+                                ),
                             ),
                         )
                 else:
@@ -1645,6 +1677,7 @@ class LocalMaster:
             "phase": t["phase"],
             "task_result": t["task_result"],
             "reason": t["reason_code"],
+            "stop_by": d["stop_by"],
             "recovery_pending": d["release_reason"] == "DEADLINE"
             and recovery_pending(t)
             and self.db.one(GRANT, t["grant_id"])["status"] != "revoked",
@@ -2704,6 +2737,7 @@ class LocalMaster:
                 if release_if_due(d):
                     continue
                 if now < d["stop_by"]:
+                    self._check_deadline_warning(d, now, auto_extend=dispatch_due)
                     self._control(did, gen)
                     if release_if_due(d):
                         continue
@@ -3006,7 +3040,7 @@ class LocalMaster:
         # A general scheduler can plan its next wakeup, but a due detached job
         # must not keep an unscoped maintenance loop spinning.
         for q in self.db.rows(
-            f"""SELECT next_attempt_at,acquire_by,started_at
+            f"""SELECT next_attempt_at,acquire_by,started_at,spec_json
             FROM run_acquisitions WHERE {acquisition.UNBOUND}
             AND (?1 IS NULL OR run_id IN (SELECT value FROM json_each(?1)))""",
             None if runs is None else json.dumps(runs),
@@ -3014,6 +3048,15 @@ class LocalMaster:
             due = q["next_attempt_at"]
             if q["acquire_by"] > q["started_at"]:
                 due = min(due, q["acquire_by"])
+            spec_q = json.loads(q["spec_json"])
+            stages_q = (spec_q.get("needs") or {}).get("fallback_stages") or ()
+            if stages_q:
+                elapsed_q = max(0.0, now - q["started_at"])
+                for st_q in stages_q:
+                    after_q = st_q["after_s"]
+                    if after_q > elapsed_q:
+                        due = min(due, q["started_at"] + after_q)
+                        break
             if runs is not None or due > now:
                 interval = min(interval, max(0.0, due - now))
         verify = self.db.one(
@@ -3031,11 +3074,94 @@ class LocalMaster:
             interval = min(interval, verify - now if verify > now else 0.25)
         return probe_delay(self.db, now, interval)
 
+    def _check_deadline_warning(self, d: Json, now: float, *, auto_extend: bool = False) -> None:
+        did, gen = d["device_lease_id"], d["generation"]
+        t = self.db.one("SELECT * FROM task_leases WHERE device_lease_id=? AND generation=?", did, gen)
+        if not t or t["phase"] != "running" or t["stop_requested"]:
+            return
+        spec = TaskSpec.parse(json.loads(t["spec_json"]))
+        remaining = d["stop_by"] - now
+        lead = min(600.0, 0.15 * spec.duration_s) if spec.duration_s >= 120 else 0.0
+        g = self.db.one(GRANT, d["grant_id"])
+        can_ext = bool(
+            g["status"] == "active"
+            and policy(g).allow_extension
+            and getattr(self.compute.get(d["provider_id"]), "supports_extension", True)
+        )
+        if (
+            lead > 0
+            and remaining <= lead
+            and not self.db.rows(
+                """SELECT 1 FROM events WHERE event_type='deadline_approaching'
+            AND device_lease_id=? AND generation=? AND json_extract(payload_json,'$.stop_by')=?""",
+                did,
+                gen,
+                d["stop_by"],
+            )
+        ):
+            self.db.event(
+                "deadline_approaching",
+                t,
+                remaining_s=round(remaining, 1),
+                stop_by=d["stop_by"],
+                can_extend=can_ext,
+            )
+        if (
+            auto_extend
+            and can_ext
+            and spec.auto_extend_s > 0
+            and spec.auto_extend_max_s > 0
+            and remaining <= spec.auto_extend_lead_s
+        ):
+            timeout = spec.heartbeat_timeout_s or self.heartbeat_timeout_s
+            last_hb = t["last_heartbeat_at"] or t["started_at"] or t["created_at"]
+            if now - last_hb >= min(timeout, 120.0):
+                return
+            used = sum(
+                float(json.loads(r["payload_json"]).get("seconds", 0.0))
+                for r in self.db.rows(
+                    "SELECT payload_json FROM events WHERE event_type='auto_extended' AND run_id=?",
+                    t["run_id"],
+                )
+            )
+            step = min(spec.auto_extend_s, spec.auto_extend_max_s - used)
+            if step <= 0:
+                return
+            try:
+                self.extend(t["run_id"], step)
+            except (OrchError, OSError, subprocess.SubprocessError):
+                return
+            new_stop = self.db.one(DEV, did)["stop_by"]
+            self.db.event(
+                "auto_extended",
+                t,
+                seconds=step,
+                stop_by=new_stop,
+                total_auto_extended_s=used + step,
+            )
+
     def wait(self, run: str, interval: float | None = None) -> Json:
         self.poll_delay(interval)
+        warned: set[tuple[str | None, int | None, float | None]] = set()
         while True:
             self.reconcile()
             status = self.advance_acquisition(run)
+            if status["phase"] == "running" and status.get("stop_by") is not None:
+                drow = self.db.one(DEV, status["device_lease"])
+                if drow and self.clock() < drow["stop_by"]:
+                    self._check_deadline_warning(drow, self.clock(), auto_extend=True)
+                    drow = self.db.one(DEV, status["device_lease"])
+                rem = max(0.0, drow["stop_by"] - self.clock()) if drow else float("inf")
+                trow = self.db.one(TASK, run)
+                spec = TaskSpec.parse(json.loads(trow["spec_json"]))
+                lead = min(600.0, 0.15 * spec.duration_s) if spec.duration_s >= 120 else 0.0
+                key = (status["device_lease"], status["generation"], drow["stop_by"] if drow else None)
+                if lead > 0 and rem <= lead and key not in warned and sys.stderr.isatty():
+                    warned.add(key)
+                    sys.stderr.write(
+                        f"[ml-orch-v2] WARNING: run {run} approaching stop_by ({rem:.0f}s remaining)\n"
+                    )
+                    sys.stderr.flush()
             if status["phase"] == "ended" and not status["recovery_pending"]:
                 child = self.evaluate_auto_resume(run)
                 if not child:

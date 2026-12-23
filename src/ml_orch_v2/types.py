@@ -171,10 +171,69 @@ class Grant(GrantPolicy):
 
 
 @dataclass(frozen=True)
+class HardwareStage:
+    after_s: float
+    preferences: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.after_s) not in (int, float) or not 0 < self.after_s < float("inf"):
+            raise OrchError("stage after_s must be a positive finite number")
+        if (
+            not isinstance(self.preferences, (tuple, list))
+            or not self.preferences
+            or not all(isinstance(p, str) and p for p in self.preferences)
+        ):
+            raise OrchError("stage preferences must be a non-empty list of hardware names")
+        if isinstance(self.preferences, list):
+            object.__setattr__(self, "preferences", tuple(self.preferences))
+
+
+@dataclass(frozen=True)
 class HardwareNeeds:
     preferences: tuple[str, ...] = ()
     ram_gb: float = 0
     disk_gb: float = 0
+    fallback_stages: tuple[HardwareStage, ...] = ()
+
+    def __post_init__(self) -> None:
+        if isinstance(self.preferences, list):
+            object.__setattr__(self, "preferences", tuple(self.preferences))
+        if isinstance(self.fallback_stages, list):
+            object.__setattr__(self, "fallback_stages", tuple(self.fallback_stages))
+        if self.fallback_stages:
+            if not self.preferences:
+                raise OrchError("fallback_stages require non-empty base preferences")
+            if len(self.fallback_stages) > 8:
+                raise OrchError("at most 8 fallback_stages are allowed")
+            prev = 0.0
+            for stage in self.fallback_stages:
+                if not isinstance(stage, HardwareStage):
+                    raise OrchError("invalid fallback_stages entry")
+                if stage.after_s <= prev:
+                    raise OrchError("fallback_stages after_s must be strictly increasing")
+                prev = stage.after_s
+
+    def effective(self, elapsed_s: float) -> Self:
+        if not self.fallback_stages:
+            return self
+        ordered = list(self.preferences)
+        for stage in self.fallback_stages:
+            if stage.after_s <= elapsed_s:
+                for hw in stage.preferences:
+                    if hw not in ordered:
+                        ordered.append(hw)
+        return type(self)(
+            preferences=tuple(ordered),
+            ram_gb=self.ram_gb,
+            disk_gb=self.disk_gb,
+            fallback_stages=self.fallback_stages,
+        )
+
+    def next_stage_after(self, elapsed_s: float) -> float | None:
+        for stage in self.fallback_stages:
+            if stage.after_s > elapsed_s:
+                return stage.after_s
+        return None
 
 
 @dataclass(frozen=True)
@@ -208,12 +267,26 @@ class TaskSpec:
     code_refs: tuple[str, ...] | None = None
     acquire_timeout_s: float | None = None
     auto_resume: str = "off"
+    auto_extend_s: float = 0.0
+    auto_extend_max_s: float = 0.0
+    auto_extend_lead_s: float = 300.0
 
     def __post_init__(self) -> None:
         if self.auto_resume not in ("off", "infra", "progress"):
             raise OrchError("invalid auto_resume")
         if self.acquire_timeout_s is not None:
             check_timeout(self.acquire_timeout_s)
+        if (
+            type(self.auto_extend_s) not in (int, float)
+            or not 0 <= self.auto_extend_s < float("inf")
+            or type(self.auto_extend_max_s) not in (int, float)
+            or not 0 <= self.auto_extend_max_s < float("inf")
+            or type(self.auto_extend_lead_s) not in (int, float)
+            or not 0 < self.auto_extend_lead_s < float("inf")
+        ):
+            raise OrchError("invalid auto_extend settings")
+        if self.auto_extend_s > 0 and self.auto_extend_max_s <= 0:
+            raise OrchError("auto_extend_s requires a positive finite auto_extend_max_s cap")
         if type(self.download_workers) is not int or not 1 <= self.download_workers <= 16:
             raise OrchError("download_workers must be in 1..16")
         if not 0 <= self.final_ckpt_grace_s < float("inf"):
@@ -273,7 +346,16 @@ class TaskSpec:
             values["code_refs"] = tuple(refs)
         if isinstance(values.get("retry_backoff_s"), list):
             values["retry_backoff_s"] = tuple(values["retry_backoff_s"])
-        values["needs"] = HardwareNeeds(**data.get("needs", {}))
+        raw_needs_val = data.get("needs", {})
+        if not isinstance(raw_needs_val, dict):
+            raise OrchError("needs must be a mapping")
+        raw_needs = dict(raw_needs_val)
+        if raw_needs.get("fallback_stages"):
+            raw_needs["fallback_stages"] = tuple(
+                s if isinstance(s, HardwareStage) else HardwareStage(**s)
+                for s in raw_needs["fallback_stages"]
+            )
+        values["needs"] = HardwareNeeds(**raw_needs)
         return cls(**values)
 
 

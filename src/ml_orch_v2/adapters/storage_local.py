@@ -27,6 +27,9 @@ class LocalFSStorage(Service):
     def compatible(self, caps: ComputeCapabilities) -> bool:
         return super().compatible(caps) and self.volume_id in caps.mounted_volumes
 
+    def exists(self, uri: str) -> bool:
+        return local_path(self.check(uri)).is_file()
+
     def stat(self, uri: str) -> ObjectMeta:
         return self._metadata(local_path(self.check(uri)))
 

@@ -186,6 +186,14 @@ class GDriveAdapter(Service):
         return self.refresh_token(remote)
 
     @retry_api
+    def exists(self, uri: str) -> bool:
+        try:
+            self.transport.call("lsjson", "--stat", self.path(uri))
+            return True
+        except FileNotFoundError:
+            return False
+
+    @retry_api
     def stat(self, uri: str) -> ObjectMeta:
         row = json.loads(self.transport.call("lsjson", "--stat", "--hash", self.path(uri)))
         return self.metadata(uri, row)

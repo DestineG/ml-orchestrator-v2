@@ -205,7 +205,16 @@ def reserve(c: sqlite3.Connection, q: Json, tid: str, candidate: list[str | None
 
 def next_attempt(q: Json | sqlite3.Row, now: float, uniform: Callable[[float, float], float]) -> float:
     period = min(300.0, 10.0 * 2 ** min(q["round_no"] - 1, 5)) * uniform(0.8, 1.0)
-    return float(max(now + uniform(3.0, 8.0), q["round_start"] + period))
+    due = float(max(now + uniform(3.0, 8.0), q["round_start"] + period))
+    spec_raw = dict(q).get("spec_json")
+    if spec_raw:
+        stages = (json.loads(spec_raw).get("needs") or {}).get("fallback_stages") or ()
+        elapsed = max(0.0, now - q["started_at"])
+        for stage in stages:
+            if stage["after_s"] > elapsed:
+                due = min(due, float(q["started_at"] + stage["after_s"]))
+                break
+    return due
 
 
 def retry_binding(
