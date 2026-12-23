@@ -238,3 +238,36 @@ def test_p1_4_plan_supports_warm_extend_and_validates_fallback_stages(tmp_path: 
         TaskSpec.parse(
             {"command": ["train"], "needs": {"preferences": ["G4"], "fallback_stages": ["bad"]}}
         )
+
+
+def test_p1_new_concurrent_stop_during_gen2_access_error_preserves_stop_and_release(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Concurrent stop during gen>=2 access() SSLEOFError must not clobber STOP or detach device_lease_id."""
+    m, c = setup(tmp_path)
+    first = m.submit("g", replace(SPEC, duration_s=600, keep_warm_s=300))
+    did = first["device_lease"]
+    m.clock.now += 400
+    end(m, c, code=0)
+
+    from ml_orch_v2.types import ReleaseResult
+
+    monkeypatch.setattr(c, "release", lambda *a, **kw: ReleaseResult(False, warning="unconfirmed"))
+
+    def racing_access(*args, **kwargs):
+        # Simulate concurrent run stop committing release_requested=1 before access() fails.
+        running_runs = m.db.rows(
+            "SELECT run_id FROM task_leases WHERE device_lease_id=? AND generation=2", did
+        )
+        assert running_runs
+        m.stop(running_runs[0]["run_id"])
+        raise ssl.SSLEOFError("EOF after concurrent stop")
+
+    monkeypatch.setattr(m, "access", racing_access)
+    res = m.submit(
+        "g",
+        replace(SPEC, duration_s=600, keep_warm_s=0, reuse_policy="prefer", acquire_timeout_s=3600),
+    )
+    assert res["reason"] == "STOP"
+    assert res["device_lease"] == did
+    assert res["device_released"] is False

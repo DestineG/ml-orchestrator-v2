@@ -1455,7 +1455,7 @@ class LocalMaster:
                         else min(old_handoff_until, old_stop_by)
                     )
                     with self.db.transaction() as c:
-                        c.execute(
+                        rolled = c.execute(
                             """UPDATE device_leases SET generation=?,phase='active',
                             stop_by=?,worst_case_cost=?,keep_warm_until=?,handoff_until=NULL
                             WHERE device_lease_id=? AND generation=?
@@ -1468,39 +1468,42 @@ class LocalMaster:
                                 did,
                                 gen,
                             ),
-                        )
-                        c.execute(
-                            """DELETE FROM events WHERE event_type='lease_extended'
-                            AND device_lease_id=? AND generation=?
-                            AND json_extract(payload_json,'$.reason')='warm_handoff'""",
-                            (did, gen),
-                        )
-                        if retry_bind:
-                            next_at = acquisition.next_attempt(q, now_fail, self.uniform)
+                        ).rowcount
+                        if rolled:
                             c.execute(
-                                """UPDATE run_acquisitions SET state='waiting_capacity',
-                                active_task_lease_id=NULL,last_reason='CONTROL_UNAVAILABLE',
-                                next_attempt_at=? WHERE run_id=? AND active_task_lease_id=?""",
-                                (next_at, run, tid),
+                                """DELETE FROM events WHERE event_type='lease_extended'
+                                AND device_lease_id=? AND generation=?
+                                AND json_extract(payload_json,'$.reason')='warm_handoff'""",
+                                (did, gen),
                             )
-                            acquisition.expire(c, now_fail)
-                        else:
+                            if retry_bind:
+                                next_at = acquisition.next_attempt(q, now_fail, self.uniform)
+                                c.execute(
+                                    """UPDATE run_acquisitions SET state='waiting_capacity',
+                                    active_task_lease_id=NULL,last_reason='CONTROL_UNAVAILABLE',
+                                    next_attempt_at=? WHERE run_id=? AND active_task_lease_id=?
+                                    AND NOT cancel_requested""",
+                                    (next_at, run, tid),
+                                )
+                                acquisition.expire(c, now_fail)
+                            else:
+                                c.execute(
+                                    """UPDATE run_acquisitions SET state='ended',
+                                    active_task_lease_id=NULL,last_reason='BIND_FAILED',
+                                    next_attempt_at=NULL WHERE run_id=? AND active_task_lease_id=?
+                                    AND NOT cancel_requested""",
+                                    (run, tid),
+                                )
                             c.execute(
-                                """UPDATE run_acquisitions SET state='ended',
-                                active_task_lease_id=NULL,last_reason='BIND_FAILED',
-                                next_attempt_at=NULL WHERE run_id=? AND active_task_lease_id=?""",
-                                (run, tid),
+                                """UPDATE task_leases SET device_lease_id=NULL,generation=NULL,
+                                phase='ended',task_result='failed',reason_code='BIND_FAILED',
+                                token_revoked=1,ended_at=?,log_gap=1
+                                WHERE task_lease_id=? AND ensure_started=0 AND phase!='ended'""",
+                                (now_fail, tid),
                             )
-                        c.execute(
-                            """UPDATE task_leases SET device_lease_id=NULL,generation=NULL,
-                            phase='ended',task_result='failed',reason_code='BIND_FAILED',
-                            token_revoked=1,ended_at=?,log_gap=1
-                            WHERE task_lease_id=? AND ensure_started=0""",
-                            (now_fail, tid),
-                        )
-                    if release_idle:
+                    if rolled and release_idle:
                         self.release(did, "DEADLINE", gen - 1)
-                    if retry_bind:
+                    if not rolled or retry_bind:
                         return
                     raise
                 self.release(did, "BIND_FAILED", gen, busy=retry_bind)
