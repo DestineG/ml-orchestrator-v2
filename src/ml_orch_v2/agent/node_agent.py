@@ -283,7 +283,13 @@ def _no_proxy_match(host: str) -> bool:
                 if host_ip in ipaddress.ip_network(entry, strict=False):
                     return True
             continue
-        target = entry.split(":")[0].lower().lstrip("*.")
+        if entry.startswith("["):
+            target = entry[1:].partition("]")[0].lower()
+        elif entry.count(":") > 1:
+            target = entry.lower()
+        else:
+            target = entry.split(":", 1)[0].lower()
+        target = target.lstrip("*.")
         if target and (h == target or h.endswith("." + target)):
             return True
     return False

@@ -228,11 +228,11 @@ def validate_code_root_command(
             parts = rp.split("/")
             for i in range(1, len(parts)):
                 code_dirs.add("/".join(parts[:i]))
-    pattern = re.compile(r"""(?<![\w/.-])\.\./code/([^\s"'`;&|]+)""")
+    pattern = re.compile(r"""(?<![\w/.-])\.\./code/([^\s"'`;&|():<>,]+)""")
     for token in command:
         for match in pattern.finditer(token):
             rel = match.group(1).rstrip("/")
-            if not rel:
+            if not rel or any(ch in rel for ch in "$*?[]{}"):
                 continue
             first = rel.split("/", 1)[0]
             if first != code_name:
@@ -242,7 +242,6 @@ def validate_code_root_command(
                 )
             if (
                 staged_code_relpaths is not None
-                and not any(ch in rel for ch in "$*?[]{}")
                 and rel not in staged_code_relpaths
                 and rel not in code_dirs
             ):
@@ -2940,22 +2939,11 @@ class LocalMaster:
                     and now
                     >= min(d["create_by"] + d["visibility_grace_s"], d["created_at"] + verify_timeout)
                 ):
-                    q_row = c.execute(
-                        """SELECT run_id, acquire_by, cancel_requested FROM run_acquisitions
-                        WHERE active_task_lease_id=? AND state='pending_verify'""",
-                        (t["task_lease_id"],),
-                    ).fetchone()
-                    if q_row and q_row["acquire_by"] > now and not q_row["cancel_requested"]:
-                        c.execute(
-                            """UPDATE run_acquisitions SET state='acquiring', last_reason='CLEARING',
-                            next_attempt_at=NULL WHERE run_id=? AND state='pending_verify'""",
-                            (q_row["run_id"],),
-                        )
-                        self._release_intent(c, d, "CAPACITY_UNAVAILABLE")
-                        return
-                if now < d["create_by"] + d["visibility_grace_s"]:
+                    reason = "CREATE_EXPIRED"
+                elif now < d["create_by"] + d["visibility_grace_s"]:
                     return
-                reason = "CREATE_EXPIRED"
+                else:
+                    reason = "CREATE_EXPIRED"
             elif t["phase"] == "running":
                 if now - (t["last_heartbeat_at"] or t["started_at"] or t["created_at"]) < timeout:
                     return
@@ -3506,9 +3494,11 @@ class LocalMaster:
             status = self.advance_acquisition(run)
             if status["phase"] == "running" and status.get("stop_by") is not None:
                 drow = self.db.one(DEV, status["device_lease"])
+                old_stop_by = drow["stop_by"] if drow else None
                 if drow and self.clock() < drow["stop_by"]:
                     self._check_deadline_warning(drow, self.clock(), auto_extend=True)
                     drow = self.db.one(DEV, status["device_lease"])
+                extended = bool(drow and old_stop_by is not None and drow["stop_by"] > old_stop_by)
                 rem = max(0.0, drow["stop_by"] - self.clock()) if drow else float("inf")
                 trow = self.db.one(TASK, run)
                 spec = TaskSpec.parse(json.loads(trow["spec_json"]))
@@ -3520,13 +3510,27 @@ class LocalMaster:
                         f"[ml-orch-v2] WARNING: run {run} approaching stop_by ({rem:.0f}s remaining)\n"
                     )
                     sys.stderr.flush()
-                    if exit_on_deadline_warning:
-                        return {
-                            **self.status(run),
-                            "deadline_warning": True,
-                            "remaining_s": round(rem, 1),
-                            "next": "extend",
-                        }
+                auto_ext_enabled = (
+                    spec.auto_extend_s > 0
+                    and spec.auto_extend_max_s > 0
+                    and drow is not None
+                    and policy(self.db.one(GRANT, drow["grant_id"])).allow_extension
+                    and getattr(self.compute.get(drow["provider_id"]), "supports_extension", True)
+                )
+                ready_to_wake = (
+                    exit_on_deadline_warning
+                    and not extended
+                    and lead > 0
+                    and rem <= lead
+                    and (not auto_ext_enabled or rem <= spec.auto_extend_lead_s)
+                )
+                if ready_to_wake:
+                    return {
+                        **self.status(run),
+                        "deadline_warning": True,
+                        "remaining_s": round(rem, 1),
+                        "next": "extend",
+                    }
             if status["phase"] == "ended" and not status["recovery_pending"]:
                 child = self.evaluate_auto_resume(run)
                 if not child:

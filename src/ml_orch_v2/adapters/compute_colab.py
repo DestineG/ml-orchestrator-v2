@@ -79,12 +79,28 @@ def _deterministic_nbh(did: str) -> str:
     return hashlib.sha256(f"ml-orch-v2:{did}".encode()).hexdigest()[:32]
 
 
+def _sdk_client_compatible(client: Any) -> bool:
+    has_create = callable(getattr(client, "assign", None)) or callable(
+        getattr(client, "create_session", None)
+    )
+    has_sessions = callable(getattr(client, "list_sessions", None)) or callable(
+        getattr(client, "sessions", None)
+    )
+    has_stop = callable(getattr(client, "stop_session", None)) or callable(
+        getattr(client, "unassign", None)
+    )
+    return has_create and has_sessions and has_stop
+
+
 def _load_sdk_client() -> Any:
     mod = importlib.import_module("colab_cli.client")
     client_cls = getattr(mod, "Client", None)
     if client_cls is None:
         raise ImportError("colab_cli.client.Client not found")
-    return client_cls()
+    client = client_cls()
+    if not _sdk_client_compatible(client):
+        raise ImportError("colab_cli.client.Client does not expose required transport methods")
+    return client
 
 
 class ColabAdapter(DetachedLease):
@@ -195,7 +211,10 @@ class ColabAdapter(DetachedLease):
         )
         if not callable(fn):
             return None
-        info = fn()
+        try:
+            info = fn()
+        except Exception as exc:
+            raise OSError(f"Colab SDK ccu_info failed: {type(exc).__name__}: {exc}") from exc
         if not isinstance(info, dict):
             return None
         eligible: set[str] = set()
@@ -279,8 +298,12 @@ class ColabAdapter(DetachedLease):
                 self._sdk_client, "sessions", None
             )
             if callable(fn):
+                try:
+                    entries = list(fn())
+                except Exception as exc:
+                    raise OSError(f"Colab SDK sessions failed: {type(exc).__name__}: {exc}") from exc
                 names: set[str] = set()
-                for entry in fn():
+                for entry in entries:
                     if isinstance(entry, dict):
                         s_name = str(entry.get("name") or "?")
                         ep = str(entry.get("endpoint") or "")
@@ -439,15 +462,22 @@ class ColabAdapter(DetachedLease):
             }
             baseline_anon: set[str] | None = None
             with slot_lock(self.root / ".account_flight"):
-                try:
-                    pre_sessions = self.sessions(timeout=min(self.control_timeout_s, timeout))
-                    baseline_anon = {s[1:] for s in pre_sessions if s.startswith("?")}
-                except (OSError, subprocess.SubprocessError):
-                    if (
-                        self._last_sessions is not None
-                        and time.monotonic() - self._last_sessions[1] <= 60.0
-                    ):
-                        baseline_anon = {s[1:] for s in self._last_sessions[0] if s.startswith("?")}
+                timeout = min(self.timeout, stop_by - time.time())
+                if timeout <= 0:
+                    (slot / "pending").unlink(missing_ok=True)
+                    raise CapacityUnavailable("deadline expired")
+                if self._last_sessions is not None and time.monotonic() - self._last_sessions[1] <= 5.0:
+                    baseline_anon = {s[1:] for s in self._last_sessions[0] if s.startswith("?")}
+                else:
+                    try:
+                        pre_sessions = self.sessions(timeout=min(self.control_timeout_s, timeout))
+                        baseline_anon = {s[1:] for s in pre_sessions if s.startswith("?")}
+                    except (OSError, subprocess.SubprocessError):
+                        if (
+                            self._last_sessions is not None
+                            and time.monotonic() - self._last_sessions[1] <= 60.0
+                        ):
+                            baseline_anon = {s[1:] for s in self._last_sessions[0] if s.startswith("?")}
                 call_start = time.monotonic()
                 if self._active_transport == "sdk" and self._sdk_client is not None:
                     result = self._sdk_create(
@@ -466,12 +496,14 @@ class ColabAdapter(DetachedLease):
                             name, detail=redact(f"{type(exc).__name__}: {exc}")[:512]
                         ) from exc
                 call_elapsed = time.monotonic() - call_start
-            if result.returncode:
-                (slot / "uncertain").touch()
-                self._classify_create_failure(did, name, slot, result, call_elapsed, baseline_anon)
-            else:
-                self._fast_503_streak = 0
-                self._post_create_drop_streak = 0
+                if result.returncode:
+                    (slot / "uncertain").touch()
+                    self._classify_create_failure(did, name, slot, result, call_elapsed, baseline_anon)
+                else:
+                    self._fast_503_streak = 0
+                    self._post_create_drop_streak = 0
+                    # Invalidate pre-create session cache so send_control never false-rejects the new VM.
+                    self._last_sessions = None
         if new:
             if (
                 spec.bind_access is not None
@@ -722,12 +754,11 @@ class ColabAdapter(DetachedLease):
         )
 
     def send_control(self, device_lease_id: str, generation: int, payload: Json) -> None:
-        # Guard against colab ssh --proxy-mode auto-creating a default CPU session after prune.
-        if (
-            self._last_sessions is not None
-            and time.monotonic() - self._last_sessions[1] <= 5.0
-            and device_lease_id not in self._last_sessions[0]
-        ):
+        # Fail-closed guard against `colab ssh --proxy-mode` auto-creating a default CPU session
+        # after the session was pruned on Colab.
+        if self._last_sessions is None or time.monotonic() - self._last_sessions[1] > 5.0:
+            self.sessions(timeout=min(self.control_timeout_s, 10.0))
+        if self._last_sessions is None or device_lease_id not in self._last_sessions[0]:
             raise OSError(f"Colab session orch-{device_lease_id} absent; refusing SSH proxy-mode")
         super().send_control(device_lease_id, generation, payload)
 

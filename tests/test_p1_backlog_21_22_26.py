@@ -32,9 +32,23 @@ def test_21_validate_code_root_command_and_plan_wf_plan(tmp_path: Path) -> None:
             {"repo_src/scripts/train.py"},
         )
 
-    # Valid path passes.
+    # Valid path passes (including shell PYTHONPATH, redirects, subshells, and variables).
     validate_code_root_command(
         ["python", "../code/repo_src/scripts/train.py"],
+        str(code_dir),
+        {"repo_src/scripts/train.py"},
+    )
+    validate_code_root_command(
+        [
+            "sh",
+            "-c",
+            "PYTHONPATH=../code/repo_src:$PYTHONPATH (python ../code/repo_src/scripts/train.py>out.log)",
+        ],
+        str(code_dir),
+        {"repo_src/scripts/train.py"},
+    )
+    validate_code_root_command(
+        ["sh", "-c", "python ../code/$REPO/scripts/train.py"],
         str(code_dir),
         {"repo_src/scripts/train.py"},
     )

@@ -226,7 +226,15 @@ class GDriveAdapter(Service):
         with slot_lock(Path(gettempdir()) / "ml-orch-v2-drive" / remote):
             parent: str = getattr(self.transport, "root_ids", {}).get(remote, self.transport.root_id)
             for name in filter(None, path.split("/")):
-                existing = drive_find(self.api, token, parent, name, self.api_timeout_s, folder=True)
+                existing = drive_find(
+                    self.api,
+                    token,
+                    parent,
+                    name,
+                    self.api_timeout_s,
+                    folder=True,
+                    proxy_mode=self.proxy,
+                )
                 if existing:
                     parent = existing
                     continue
@@ -235,7 +243,13 @@ class GDriveAdapter(Service):
                 ).encode()
                 url = drive_url(self.api, "/drive/v3/files")
                 with request(
-                    "POST", url, token, self.api_timeout_s, data, {"Content-Type": "application/json"}
+                    "POST",
+                    url,
+                    token,
+                    self.api_timeout_s,
+                    data,
+                    {"Content-Type": "application/json"},
+                    proxy_mode=self.proxy,
                 ) as r:
                     parent = json.load(r)["id"]
         return parent
@@ -269,6 +283,7 @@ class GDriveAdapter(Service):
             "transfer_timeout_s": self.transfer_timeout_s,
             "api_base": self.api,
             "write_folder_id": folder,
+            "proxy": self.proxy,
         }
 
     @retry_api
@@ -297,6 +312,7 @@ class GDriveAdapter(Service):
             drive_url(self.api, "/drive/v3/files/" + m.file_id, alt="media"),
             self.token(urlsplit(uri).netloc),
             self.api_timeout_s,
+            proxy_mode=self.proxy,
         ) as response:
             return small(response.read(SMALL))
 
@@ -308,6 +324,7 @@ class GDriveAdapter(Service):
             "api_base": self.api,
             "write_folder_id": self.folder(parent),
             "access_token": self.token(urlsplit(uri).netloc),
+            "proxy": self.proxy,
         }
         drive_put(plan, unquote(name), BytesIO(small(data)), len(data), self.api_timeout_s)
 
@@ -319,5 +336,6 @@ class GDriveAdapter(Service):
             drive_url(self.api, "/drive/v3/files/" + self.stat(uri).file_id),
             self.token(urlsplit(uri).netloc),
             self.api_timeout_s,
+            proxy_mode=self.proxy,
         ):
             pass

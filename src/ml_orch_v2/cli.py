@@ -4,6 +4,7 @@ import argparse
 import json
 import sqlite3
 from dataclasses import asdict
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
@@ -257,6 +258,7 @@ def main() -> int:
         TypeError,
         OverflowError,
         OSError,
+        HTTPException,
     ) as exc:
         result = failure(exc)
     print(json.dumps(result, indent=None if args.json else 2))

@@ -9,6 +9,7 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from http.client import HTTPException
 from pathlib import Path
 from weakref import WeakSet
 
@@ -159,6 +160,7 @@ def invoke(master: LocalMaster, name: str, values: Json) -> Json:
         TypeError,
         OverflowError,
         OSError,
+        HTTPException,
     ) as exc:
         result = failure(exc)
     return tool_result(result)

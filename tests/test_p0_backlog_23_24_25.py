@@ -35,11 +35,14 @@ def test_24_no_proxy_and_private_ip_bypass_windows_registry_proxy(monkeypatch) -
     # Public host still uses system proxy.
     assert node_agent._resolve_proxy("http", "example.com") == "http://127.0.0.1:7890"
 
-    # Explicit NO_PROXY bypasses even when HTTP_PROXY is explicitly set.
+    # Explicit NO_PROXY bypasses even when HTTP_PROXY is explicitly set (including IPv6).
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
-    monkeypatch.setenv("NO_PROXY", "172.27.87.34,*.internal.lan")
+    monkeypatch.setenv("NO_PROXY", "172.27.87.34,*.internal.lan,[fe80::1]:8080,2001:db8::1")
     assert node_agent._resolve_proxy("http", "172.27.87.34") is None
     assert node_agent._resolve_proxy("http", "store.internal.lan") is None
+    assert node_agent._resolve_proxy("http", "fe80::1") is None
+    assert node_agent._resolve_proxy("http", "2001:db8::1") is None
+    assert node_agent._resolve_proxy("http", "2001") == "http://127.0.0.1:7890"
     assert node_agent._resolve_proxy("http", "example.com") == "http://127.0.0.1:7890"
 
     # Explicit proxy_mode='direct' always bypasses even for public host with HTTP_PROXY set.
