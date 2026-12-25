@@ -229,16 +229,28 @@ def launch(command: list[str], root: Path, env: Json) -> tuple[Popen[bytes], Cal
             kernel.TerminateJobObject(job, 1)
     else:
         # A dedicated group leader gets EOF even when the supervisor dies by SIGKILL.
-        watch = "import os,signal; os.read(0,1); os.killpg(0,signal.SIGKILL)"
-        leader_kw: dict[str, Any] = (
-            {"process_group": 0} if sys.version_info >= (3, 11) else {"start_new_session": True}
-        )
-        leader = Popen(
-            [sys.executable, "-IS", "-c", watch],
-            stdin=PIPE,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            **leader_kw,
-        )
+        if sys.version_info >= (3, 11):  # noqa: UP036 - remote agent runs on Py3.8+ containers
+            watch = "import os,signal; os.read(0,1); os.killpg(0,signal.SIGKILL)"
+            leader = Popen(
+                [sys.executable, "-IS", "-c", watch],
+                stdin=PIPE,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                process_group=0,
+            )
+        else:
+            # Stay in the supervisor's session (not setsid) so child os.setpgid(0, leader.pid) works.
+            watch = "import os,signal; os.setpgid(0,0); os.write(1,b'1'); os.read(0,1); os.killpg(0,signal.SIGKILL)"
+            leader = Popen(
+                [sys.executable, "-IS", "-c", watch],
+                stdin=PIPE,
+                stdout=PIPE,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            assert leader.stdout
+            ready = leader.stdout.read(1)
+            leader.stdout.close()
+            if ready != b"1":
+                raise OSError("group leader failed to initialize")
 
         def kill() -> None:
             assert leader.stdin
