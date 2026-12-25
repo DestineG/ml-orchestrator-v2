@@ -1,5 +1,7 @@
 """Standalone supervisor. Read one JSON assignment from stdin. No project imports."""
 
+from __future__ import annotations
+
 import hashlib
 import http.client
 import ipaddress
@@ -27,11 +29,31 @@ from typing import Any, BinaryIO, TypedDict
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 from urllib.request import getproxies, proxy_bypass
 
-type Json = dict[str, Any]
+Json = dict[str, Any]
 Streams = TypedDict("Streams", {"stdin": int, "stdout": int, "stderr": int})
 BLOCK = 256 * 1024
 TAIL = 64 * 1024
 ERRORS = (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError)
+
+
+def _is_relative_to(path: Path, base: Path) -> bool:
+    try:
+        path.relative_to(base)
+        return True
+    except ValueError:
+        return False
+
+
+def _is_junction(path: Path) -> bool:
+    fn = getattr(path, "is_junction", None)
+    return bool(fn()) if callable(fn) else False
+
+
+def _md5() -> Any:
+    try:
+        return hashlib.md5(usedforsecurity=False)
+    except TypeError:
+        return hashlib.md5()
 
 
 def telemetry(root: Path = Path("/sys/fs/cgroup"), proc: Path = Path("/proc/self/cgroup")) -> Json:
@@ -39,7 +61,7 @@ def telemetry(root: Path = Path("/sys/fs/cgroup"), proc: Path = Path("/proc/self
     with suppress(OSError, ValueError):
         if membership := re.search(r"(?m)^0::/(.*)$", proc.read_text()):
             group = (root / membership[1]).resolve()
-            if group.is_relative_to(root.resolve()) and group.is_dir():
+            if _is_relative_to(group, root.resolve()) and group.is_dir():
                 root = group
     with suppress(OSError, ValueError):
         stats["current"] = int((root / "memory.current").read_text())
@@ -166,7 +188,7 @@ def training_env(extra: dict[str, str]) -> dict[str, str]:
 def environment(root: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
     allowed = {"PATH", "SystemRoot", "WINDIR", "LANG", "LC_ALL", "ROCR_VISIBLE_DEVICES", "PJRT_DEVICE"}
     allowed.update(("CUDA_VISIBLE_DEVICES", "NVIDIA_VISIBLE_DEVICES", "LD_LIBRARY_PATH"))
-    env = {k: os.environ[k] for k in allowed if k in os.environ} | training_env(extra or {})
+    env = {**{k: os.environ[k] for k in allowed if k in os.environ}, **training_env(extra or {})}
     (root / "control").mkdir(parents=True)
     for directory in ("code", "inputs", "resume", "work", "ckpt", "out"):
         key = {"inputs": "INPUT", "out": "OUTPUT"}.get(directory, directory.upper())
@@ -175,7 +197,7 @@ def environment(root: Path, extra: dict[str, str] | None = None) -> dict[str, st
         env[f"ML_{key}_DIR"] = str(path)
     (root / "ckpt/ready").mkdir()
     env.update(dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(root / "work")))
-    return env | {"ML_STOP_FILE": str(root / "control/STOP"), "PYTHONDONTWRITEBYTECODE": "1"}
+    return {**env, "ML_STOP_FILE": str(root / "control/STOP"), "PYTHONDONTWRITEBYTECODE": "1"}
 
 
 def launch(command: list[str], root: Path, env: Json) -> tuple[Popen[bytes], Callable[[], None]]:
@@ -342,7 +364,7 @@ def request(
     else:
         conn = client(u.netloc, timeout=max(0.01, timeout))
     with closing(conn):
-        conn.request(method, target, body, auth | (headers or {}))
+        conn.request(method, target, body, {**auth, **(headers or {})})
         with conn.getresponse() as r:
             if a := getattr(_local, "agent", None):
                 status = r.status
@@ -374,7 +396,7 @@ def replace_file(temp: Path | str, path: Path) -> None:
 class Digests:
     def __init__(self) -> None:
         self.sha = hashlib.sha256()
-        self.md5 = hashlib.md5(usedforsecurity=False)
+        self.md5 = _md5()
 
     def update(self, block: bytes) -> None:
         self.sha.update(block)
@@ -718,7 +740,7 @@ def upload(plan: Json, name: str, data: Path | bytes, timeout: float) -> Json:
     with BytesIO(data) if isinstance(data, bytes) else data.open("rb") as src:
         if isinstance(data, Path):
             _local.size = size
-            sha256, md5 = hashlib.sha256(), hashlib.md5(usedforsecurity=False)
+            sha256, md5 = hashlib.sha256(), _md5()
             while block := src.read(BLOCK):
                 check_checkpoint()
                 sha256.update(block)
@@ -766,7 +788,7 @@ def input_path(root: Path, item: Json) -> Path:
     base = root / folder
     path = base.joinpath(*parts)
     resolved = resolve_path(path)
-    if not resolved.is_relative_to(base) or resolved != path:
+    if not _is_relative_to(resolved, base) or resolved != path:
         raise ValueError("unsafe input path")
     path.parent.mkdir(parents=True, exist_ok=True)
     return path
@@ -951,7 +973,8 @@ class InputCache:
             shutil.copyfile(cached, path)
             path.chmod(0o444)
         st = os.lstat(cached)
-        self.meta[cached.name] = self.sealed[cached.name] = self._stamp(st) | {
+        self.meta[cached.name] = self.sealed[cached.name] = {
+            **self._stamp(st),
             "ctime_ns": st.st_ctime_ns,
             "change_ns": change_time(cached, st),
             "md5": md5,
@@ -964,7 +987,7 @@ class InputCache:
             download(plan, item, path, timeout)
             return
         self.root.mkdir(mode=0o700, exist_ok=True)
-        if self.root.resolve() != self.root or self.root.is_junction():
+        if self.root.resolve() != self.root or _is_junction(self.root):
             raise ValueError("unsafe cache directory")
         sha = item.get("sha256")
         key = (
@@ -1069,11 +1092,11 @@ class InputCache:
                     # Never refresh the seal of an untouched, unverified entry.
                     change = change_time(path, st)
                     if path.name in self.sealed or entry.get("change_ns") == change:
-                        records[path.name] = entry | {"ctime_ns": st.st_ctime_ns, "change_ns": change}
+                        records[path.name] = {**entry, "ctime_ns": st.st_ctime_ns, "change_ns": change}
         if final:
             remaining = {k: v for k, v in self.keys.items() if v in records}
             for sidecar, data in ((self.index, remaining), (self.sidecar, records)):
-                if not sidecar.is_symlink() and not sidecar.is_junction():
+                if not sidecar.is_symlink() and not _is_junction(sidecar):
                     atomic_copy(sidecar, BytesIO(json.dumps(data).encode()))
 
 
@@ -1190,7 +1213,7 @@ class Agent:
         limit = TAIL if terminal else 4096
         text = redact(self.tail).encode()[-limit:].decode(errors="ignore")
         while True:
-            data = json.dumps(fields | {"tail": text}, ensure_ascii=False).encode()
+            data = json.dumps({**fields, "tail": text}, ensure_ascii=False).encode()
             if terminal or len(data) < 8192:
                 break
             if not text:
@@ -1220,8 +1243,12 @@ class Agent:
             return
         _local.agent = self
         self.upload_start = time.monotonic()
-        meta = upload(self.target, f"ckpt-{seq}", file, self.timeout) | {"seq": seq, "name": file.name}
-        pointer = json.dumps(meta | {"fence": self.fence}).encode()
+        meta = {
+            **upload(self.target, f"ckpt-{seq}", file, self.timeout),
+            "seq": seq,
+            "name": file.name,
+        }
+        pointer = json.dumps({**meta, "fence": self.fence}).encode()
         check_checkpoint()
         upload(self.target, "latest.json", pointer, self.timeout)
         self.ckpt["committed"] += 1
@@ -1248,7 +1275,7 @@ class Agent:
                     meta = upload(
                         self.target, "out-" + name, self.root / "out" / name, min(left, self.timeout)
                     )
-                    outputs.append(meta | {"name": name})
+                    outputs.append({**meta, "name": name})
                     break
                 except (ValueError, FileNotFoundError):
                     self.box.append({"op": "outputs", "error_code": "MISSING"})

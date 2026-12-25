@@ -330,7 +330,7 @@ class AutoDLAdapter(DetachedLease):
         mounted_volumes: tuple[str, ...] = (),
         protocols: tuple[str, ...] = ("http", "gdrive", "posix"),
         remote_root: str = "/root/autodl-tmp/.ml-orch-v2",
-        python: str = RemoteConfig.python,
+        python: str = "/root/miniconda3/bin/python3",
         connect_timeout_s: int = RemoteConfig.connect_timeout_s,
         keepalive_interval_s: int = RemoteConfig.keepalive_interval_s,
         keepalive_count: int = RemoteConfig.keepalive_count,
@@ -1334,6 +1334,8 @@ class AutoDLAdapter(DetachedLease):
                     return None
                 raise
             if not status or status in GONE_STATUSES:
+                return None
+            if status in ("removing", "releasing") and not self._find_instances_for_did(did):
                 return None
             if time.time() >= rel_deadline:
                 return f"AutoDL release not confirmed (status={status})"
