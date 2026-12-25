@@ -25,11 +25,14 @@ from multiprocessing.connection import Listener
 from pathlib import Path
 from subprocess import DEVNULL, PIPE, STDOUT, Popen
 from tempfile import mkstemp
-from typing import Any, BinaryIO, TypedDict
+from typing import TYPE_CHECKING, Any, BinaryIO, TypedDict
 from urllib.parse import quote, urlencode, urljoin, urlsplit
 from urllib.request import getproxies, proxy_bypass
 
-Json = dict[str, Any]
+if TYPE_CHECKING:
+    Json = dict[str, Any]
+else:
+    Json = dict
 Streams = TypedDict("Streams", {"stdin": int, "stdout": int, "stderr": int})
 BLOCK = 256 * 1024
 TAIL = 64 * 1024
