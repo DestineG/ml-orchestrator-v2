@@ -323,8 +323,18 @@ class TaskSpec:
     auto_extend_s: float = 0.0
     auto_extend_max_s: float = 0.0
     auto_extend_lead_s: float = 300.0
+    image_uuid: str | None = None
+    save_image_name: str | None = None
 
     def __post_init__(self) -> None:
+        if self.image_uuid is not None and (
+            not isinstance(self.image_uuid, str) or not self.image_uuid.strip()
+        ):
+            raise OrchError("invalid image_uuid")
+        if self.save_image_name is not None and (
+            not isinstance(self.save_image_name, str) or not self.save_image_name.strip()
+        ):
+            raise OrchError("invalid save_image_name")
         if self.auto_resume not in ("off", "infra", "progress"):
             raise OrchError("invalid auto_resume")
         if self.acquire_timeout_s is not None:

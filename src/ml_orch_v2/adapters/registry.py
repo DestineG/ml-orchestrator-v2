@@ -16,6 +16,7 @@ from ..protocols import (
     within,
 )
 from ..types import Json, ObjectMeta, ReadOnlyViolationError
+from .compute_autodl import AutoDLAdapter
 from .compute_colab import ColabAdapter
 from .compute_local import LocalProcessCompute
 from .compute_mock import MockCloudCompute
@@ -36,7 +37,7 @@ def targets(root: Path, config: Json | None = None) -> dict[str, ComputeAdapter]
         "mock": MockCloudCompute(root / "mock"),
     }
     config = config or {}
-    kinds = ("local", "colab", "ssh", "slurm")
+    kinds = ("local", "colab", "ssh", "slurm", "autodl")
     entries = {kind: {**config[kind], "type": kind} for kind in kinds if kind in config}
     for name, options in [*config.get("targets", {}).items(), *config.get("compute", {}).items()]:
         if name in entries or name in result:
@@ -60,6 +61,8 @@ def targets(root: Path, config: Json | None = None) -> dict[str, ComputeAdapter]
             result[name] = SSHAdapter(root=slot, provider_id=name, **params)
         elif kind == "slurm":
             result[name] = SlurmAdapter(root=slot, provider_id=name, **params)
+        elif kind == "autodl":
+            result[name] = AutoDLAdapter(root=slot, provider_id=name, **params)
         else:
             result[name] = ColabAdapter(root=slot, provider_id=name, **params)
     return result

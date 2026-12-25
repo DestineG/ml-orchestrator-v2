@@ -1049,6 +1049,8 @@ class LocalMaster:
             "auto_extend_s",
             "auto_extend_max_s",
             "auto_extend_lead_s",
+            "image_uuid",
+            "save_image_name",
         ):
             if fields[name] == getattr(TaskSpec, name):
                 del fields[name]
@@ -2686,15 +2688,18 @@ class LocalMaster:
                 }
                 result, reason = classify(t, state, outputs)
                 grant = c.execute(GRANT, (d["grant_id"],)).fetchone()
+                spec_data = json.loads(t["spec_json"])
+                save_img_name = spec_data.get("save_image_name")
                 until = min(
                     d["stop_by"],
                     grant["expires_at"] or math.inf,
-                    d["keep_warm_until"] or now + json.loads(t["spec_json"])["keep_warm_s"],
+                    d["keep_warm_until"] or now + spec_data["keep_warm_s"],
                 )
                 current = max(now, self.clock())
                 eligible = (
                     result != "lost"
                     and state == "finished"
+                    and not save_img_name
                     and d["reusable"]
                     and not d["release_requested"]
                     and grant["status"] == "active"
@@ -2729,6 +2734,27 @@ class LocalMaster:
                     self._release_intent(c, c.execute(DEV, (did,)).fetchone(), release_reason)
                     break
             health = self._health(d, deep=result == "failed")
+        if (
+            save_img_name
+            and result == "succeeded"
+            and (saver := getattr(self.compute.get(d["provider_id"]), "save_image", None))
+            and callable(saver)
+        ):
+            try:
+                saved_uuid = saver(did, str(save_img_name))
+                self.db.event(
+                    "image_saved",
+                    d,
+                    image_uuid=str(saved_uuid),
+                    image_name=str(save_img_name),
+                )
+            except Exception as exc:  # noqa: BLE001 - always proceed to release GPU
+                self.db.event(
+                    "image_save_failed",
+                    d,
+                    image_name=str(save_img_name),
+                    error=redact(f"{type(exc).__name__}: {exc}")[:240],
+                )
         self.release(did, release_reason, gen)
 
     def _control(self, did: str, gen: int) -> None:
