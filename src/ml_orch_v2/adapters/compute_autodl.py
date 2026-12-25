@@ -464,6 +464,11 @@ class AutoDLAdapter(DetachedLease):
         return any(k in low for k in ("instancenotfound", "not found", "实例不存在", "已释放", "不存在"))
 
     @staticmethod
+    def _is_saving_image_error(exc: BaseException) -> bool:
+        low = str(exc).lower()
+        return any(k in low for k in ("正在保存镜像", "saving image", "saving_image"))
+
+    @staticmethod
     def _raise_api_error(code: str, msg: str, *, token: str | None = None) -> None:
         combined = _scrub(f"{code}: {msg}" if msg else code, token)[:240]
         low = combined.lower()
@@ -1347,16 +1352,22 @@ class AutoDLAdapter(DetachedLease):
 
         # Stage 2: Release (destroy) instance and poll until disappeared/gone.
         if status not in ("releasing", "removing"):
-            try:
-                self._api(
-                    "POST",
-                    "/api/v1/dev/instance/pro/release",
-                    {"instance_uuid": instance_uuid},
-                )
-            except OSError as exc:
-                if self._is_not_found_error(exc):
-                    return None
-                raise
+            save_wait_deadline = time.time() + min(self.save_image_timeout_s, 180.0)
+            while True:
+                try:
+                    self._api(
+                        "POST",
+                        "/api/v1/dev/instance/pro/release",
+                        {"instance_uuid": instance_uuid},
+                    )
+                    break
+                except OSError as exc:
+                    if self._is_not_found_error(exc):
+                        return None
+                    if self._is_saving_image_error(exc) and time.time() < save_wait_deadline:
+                        time.sleep(3.0)
+                        continue
+                    raise
         rel_deadline = time.time() + 45.0
         while True:
             try:
