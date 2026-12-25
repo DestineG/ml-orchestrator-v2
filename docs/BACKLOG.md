@@ -84,3 +84,39 @@
 
 ### [x] 20. 抢卡 `dispatch` 阶段遇瞬时网络/代理 I/O 异常（`SSLEOFError`）时直接落入 `BIND_FAILED` 并终止工作流，未在 `acquire_timeout_s` 窗口内继续重试
 - **现场现象**：2026-12-22 `22:57:06–22:57:44`，`repro-v3-full-v2-r1` 中 `M3`（`re854dfdd666904cf3df7`，`acquire_timeout_s=43200`，`auto_resume="progress"`）在 `plan` 与 `admit` 成功后，`dispatch` 仅首次尝试遇本地代理 `SSLEOFError`（`orch.jsonl` 记 `op="dispatch", error_code="IO"`），随后节点直接以 `reason="BIND_FAILED"` 结束并导致 `wf watch` 退出为 `failed`，未继续在 `acquire_timeout_s` 窗口内重试或触发自动恢复。
+
+## P3 · 三轮实盘新发现（2026-12-23，已完成 2026-12-25）
+
+### [x] 21. `plan` 阶段未校验 `command` 中引用的 `../code/...` 相对路径与 `code_root` 实际落盘层级是否匹配
+- **现场现象**：2026-12-23 `09:44`，在 `tc-omnipolar-v3-runs` 的 `v3_rain` Grant 下提交 `v3-gfs-6h-r1`（`rd2d13cb8e58fdc61f1f9`），配置 `"code_root": "store://v3_inputs/code/stage_gfs_6h"` 与 `"command": ["python3", "../code/run_v3_gfs_fetch.py"]`。本地 `plan` 校验 `ok: true` 通过；但云端实际将 `code_root` 保留最末层目录名落盘至 `sandbox/code/stage_gfs_6h/run_v3_gfs_fetch.py`，导致 Colab 开机并拉完 276 MB 环境包后执行阶段才报 `can't open file '.../sandbox/work/../code/run_v3_gfs_fetch.py': [Errno 2] No such file or directory`（`exit_code=2`）失败并释放节点。
+
+### [x] 22. 达到 `auto_extend_max_s` 自动续期上限且任务临近 `stop_by` 仍未完成时，阻塞式 `run submit` 仅打印 stdout 预警，无法主动唤醒/通知上层 Agent 介入决策
+- **现场现象**：在 `ml-orch-v2`（`e5e95a1`）中，阻塞运行的 `run submit` 在临近 `stop_by` 时仅向标准输出写入 `[ml-orch-v2] WARNING: run ... approaching stop_by (...)`；一旦任务耗尽 `auto_extend_max_s` 自动续期上限且仍在运行，CLI 进程仍持续阻塞不返回，后台挂起的上层 Agent 无法收到临期通知以判断是否手动 `run extend`，只能被动等到 `stop_by` 到点强停并释放设备后才被进程退出唤醒。
+
+### [x] 23. `run fetch` 下载 Google Drive 大文件（~434 MB）时持续阻塞超过 10 分钟且无进度/超时退出
+- **现场现象**：2026-12-24 `11:22–11:33`，在 `tc-omnipolar-v3-runs` 中执行 `ml-orch-v2 --root ... run fetch r04500d5f37bcb3d756e6 ref:8c266da4... obs_aeqd_2021.h5`（已配置 `HTTP_PROXY`/`HTTPS_PROXY=http://127.0.0.1:7890`，目标文件 433.7 MB，`targets.toml` 中 `transfer_timeout_s = 300.0`）。命令在目标目录创建 0 字节临时文件 `tmpc2o854yw` 后静默挂起超过 608 秒，未产生任何字节写入、进度日志或超时报错退出，直至被外部手动终止。
+
+### [x] 24. Windows 系统代理开启时，`type="http"` 局域网存储（`172.27.87.34:18765`）在 `NO_PROXY=172.27.87.34` 或清空 `HTTP_PROXY` 下仍触发 `reconcile` `IO` 错误，导致已成功完成的 SSH 任务被误判为 `AGENT_LOST`
+- **现场现象**：2026-12-24 `16:24–16:31`，在 `545server4` 启动内置 `ml_orch_v2.storage_server`（`172.27.87.34:18765`，HMAC 鉴权）并提交两次 SSH 冒烟任务（`s4-http-smoke-1` / `reae3733ae056d305591a` 与 `s4-http-smoke-2` / `ddbf5f5f60fea808e2fbd`）。远端节点均在 6.5 秒内执行成功并向存储写入 `out-smoke.txt` 与 `terminal.json`（`exit_code: 0`）；但 Windows 控制器在设置 `NO_PROXY=172.27.87.34,localhost,127.0.0.1` 或清空 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量时，仍持续在 `orch.jsonl` 报 `op="reconcile", error_code="IO"`，直至 `stop_by` 到点释放槽位并将任务判定为 `task_result="lost", reason="AGENT_LOST"`。
+
+### [x] 25. `run submit` 提交阶段遇本地代理瞬时 `SSL: UNEXPECTED_EOF_WHILE_READING` 时，被归类为 `INVALID_REQUEST`（`retryable: false`）
+- **现场现象**：2026-12-24 `16:38`，在 `tc-omnipolar-v3-runs` 执行 `ml-orch-v2 --root ... --json run submit phase3_colab_v2 '@task_ms_wp_topo_aeqd_2000km.json' --key p3-wp-topo-push-1`。命令在 21 秒后返回 `ok: false, error.code: "INVALID_REQUEST", error.retryable: false, error.message: "[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1010)"`。
+
+### [x] 26. `SKILL.md` 对 `auto_extend_s` / `auto_extend_max_s` 自动续期功能的写法过于隐蔽，导致 Agent 启动长任务前未与用户确认并漏配该参数
+- **现场现象**：2026-12-24 `20:22–22:16`，在 `tc-omnipolar-v3-runs` 的 `phase3_colab_v2` Grant 下连续提交 2 个预计耗时 ~2 小时的 Colab CPU 回填任务（`rfdb6f36ee196db563604`、`rd599a50cc6a27bdc8813`，`duration_s = 7200`）。由于 `SKILL.md` 仅在第 14 行括号内一笔带过 `auto_extend_s` + `auto_extend_max_s`、未将其列为发车前显式必确认项与标准长任务模板字段，Agent 启动前未与用户对齐是否开启自动续期、任务 JSON 亦未配置这两个字段；运行至 `22:16` 临近 `stop_by`（仅剩 533s / 578s）才在用户主动追问进度时被发现并手动 `run extend`。
+
+### [x] 27. Colab 抢卡阶段 `compute_colab.py` 未覆盖 `colab-cli` 内置 4 次重试（`COLAB_CLI_ASSIGN_RETRIES=3`），叠加外层 300s 指数退避导致单轮多卡试探耗时长达 5–10 分钟
+- **关联设计方案**：[COLAB_ACQUISITION_DESIGN_20261225.md](./COLAB_ACQUISITION_DESIGN_20261225.md)（双盲冷启动架构师汇总方案，对应 #27–#31）
+- **现场现象**：2026-12-25 `15:23–15:35`，在 `phase3_colab_gpu`（`preferences: ["H100", "G4"]`）排队抢卡期间，实测单次 H100 试探切到 G4 耗时接近 10 分钟；核查源码（`compute_colab.py:297` 与 `colab_cli/client.py:447-476`）及本机 27 天 `colab.log`（5,400+ 次 503）发现，Colab 后端每次 GPU 503 挂起约 `30.5s`，而 `colab new` 默认在内部串行重试 4 次并额外休眠 `10+20+40=70s`（单卡耗时 ~196s），叠加 `acquisition.py:206-217` 封顶 `240–300s` 的外层退避，导致单卡有效在队占空比跌至 20–40%。
+
+### [x] 28. `compute_colab.py` 拒卡正则仅匹配 `HTTP 503`，遇到 `412 / 400 / 502 / 504 / 429 / SSLEOFError` 时误入 `PendingVerify` 冻结 600s 并直接终止整个 Run
+- **现场现象**：2026-12-25 源码核查（`compute_colab.py:308-344`、`master.py:1577-1591`、`db.py:162-169`）结合本机 27 天 `colab.log`（184 次 0.4s 瞬回 `HTTP 412`、28 次 `SSLEOFError` 及 `502/504`）证实，`refusal_re` 未覆盖 `412/400/502/504/429` 与代理断流，未命中时抛 `PendingVerify` 占住租约等待 `create_timeout(480s) + visibility_grace(120s) = 600s`，到期标 `CREATE_EXPIRED` 并经 SQLite 触发器直接将 `run_acquisitions.state` 置为 `ended`（且不触发 `auto_resume`）。
+
+### [x] 29. 同 Google 账号下存在任意外部 Colab 会话（`[?] <endpoint>`）时，`compute_colab.py` 503 释放路径触发 `Unattributed Colab endpoint(s)` 直接判死排队 Run
+- **现场现象**：2026-12-25 源码核查（`compute_colab.py:302, 483-514`、`master.py:2271-2278`）：`ensure()` 在 503 判定前写入 `slot/1/uncertain` 且未在干净拒配时清除，随后 `_release()` 调必败的 `colab stop` 并检查全局 `colab sessions` 中的未知 `[?] <endpoint>`；当同账号浏览器或其他终端存在已有 Colab 会话时，返 `ReleaseResult(False, warning="Unattributed Colab endpoint(s)")`，上层直接将排队 Run 置为 `ended`。
+
+### [x] 30. `colab ssh --proxy-mode -s orch-<did>` 在远端会话被清理（prune）后存在静默自动新建默认 CPU 实例的副作用
+- **现场现象**：2026-12-25 源码核查（`compute_colab.py:407` 与 `colab_cli/commands/ssh.py:631-634`）：`ColabAdapter.connection()` 通过 `ProxyCommand=colab ssh --proxy-mode -s orch-<did>` 连接远端；当该会话已被 `colab` 从本地 `sessions.json` 移除后，`colab_cli` 的 `_select_proxy_session` 会自动调用 `_auto_create_session(..., name=session)` 在后台新建一台默认 CPU 会话。
+
+### [x] 31. `waiting_capacity` 期间 `diagnose` 直接短路返回空记录，且 `status` 不展示分卡型探测错误/冷却/账户并发信息；同时每次 503 试卡前都会在 Google Drive 创建空目录并触发多轮冗余 CLI 调用
+- **现场现象**：2026-12-25 源码核查（`diagnostics.py:145-158`、`master.py:1425, 1721-1746`、`storage_gdrive.py:218-268`）：① `active_task_lease_id IS NULL` 时 `diagnose()` 直接返回 `records=[]`；② 每次 503 尝试前 `master.py` 已调用 `GDriveAdapter.bind()` 在 Drive 实际创建空写目录，失败后又串联调用 `colab sessions` / `stop` / `sessions` / `usage`；③ 上游进入 `keep_warm_until` 或释放槽位时未唤醒同 Grant 处于 `waiting_capacity` 退避睡眠期的下游任务。
