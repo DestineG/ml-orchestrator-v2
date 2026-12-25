@@ -620,7 +620,7 @@ class AutoDLAdapter(DetachedLease):
             "-o",
             "StrictHostKeyChecking=accept-new",
             "-o",
-            f"UserKnownHostsFile={kh}",
+            f'UserKnownHostsFile="{kh}"',
             "-p",
             str(port),
         ]
@@ -723,8 +723,10 @@ class AutoDLAdapter(DetachedLease):
         time.sleep(0.3)
         if proc.poll() is not None:
             raise OSError(f"AutoDL SSH reverse tunnel exited immediately (rc={proc.returncode})")
-        self._tunnel_procs[d.name] = proc
         birth = _process_birth(proc.pid)
+        if self._tunnel_launcher is None and birth is None:
+            raise OSError("AutoDL SSH reverse tunnel exited before birth timestamp capture")
+        self._tunnel_procs[d.name] = proc
         write_marker(
             d / "tunnel.json",
             json.dumps(
@@ -1224,7 +1226,7 @@ class AutoDLAdapter(DetachedLease):
                 inst_status = ""
                 with suppress(OSError):
                     inst_status = str(self._instance_snapshot(instance_uuid).get("status") or "").lower()
-                if inst_status not in SAVING_STATUSES:
+                if inst_status and inst_status not in SAVING_STATUSES:
                     with suppress(OSError):
                         matched_uid, img_status = self._find_saved_image_status(
                             image_uuid, clean_name, before_uuids
@@ -1235,7 +1237,9 @@ class AutoDLAdapter(DetachedLease):
                                 raise OrchError(
                                     f"AutoDL save_image failed for {image_uuid}: {img_status}"
                                 )
-                            if img_status in IMAGE_DONE:
+                            if img_status in IMAGE_DONE and (
+                                img_status != "" or inst_status in STOPPED_STATUSES
+                            ):
                                 return image_uuid
                 if time.time() >= save_deadline:
                     raise TimeoutError(
@@ -1349,19 +1353,27 @@ class AutoDLAdapter(DetachedLease):
             (d / "released").touch()
             return ReleaseResult(True, balance=self._cached_snapshot(), never_created=True)
 
-        managed_rows = self._find_instances_for_did(did)
+        all_rows = self.list_instances()
+        unmanaged_uuids = {
+            _row_uuid(r) for r in all_rows if _row_uuid(r) and not _is_managed_row(r, did)
+        }
+        known_uuids = {
+            p.read_text(encoding="utf-8").strip() for p in d.glob("*/instance_uuid") if p.is_file()
+        } - {""}
+        managed_rows = [
+            r
+            for r in all_rows
+            if _is_managed_row(r, did)
+            and str(r.get("status") or "").lower() not in GONE_STATUSES
+            and ((_row_uuid(r) and _row_uuid(r) in known_uuids) or _row_name(r) == "orch-" + did)
+        ]
         targets_to_release: list[tuple[str, str]] = [
             (_row_uuid(r), str(r.get("status") or "").lower()) for r in managed_rows if _row_uuid(r)
         ]
 
         # Snapshot fallback for locally recorded instance_uuid if list_instances() lagged.
         if not targets_to_release:
-            local_uuids = {
-                (s / "instance_uuid").read_text(encoding="utf-8").strip()
-                for s in known
-                if (s / "instance_uuid").is_file()
-            } - {""}
-            for uid in sorted(local_uuids):
+            for uid in sorted(known_uuids - unmanaged_uuids):
                 try:
                     snap = self._instance_snapshot(uid)
                 except OSError as exc:
@@ -1370,7 +1382,7 @@ class AutoDLAdapter(DetachedLease):
                     raise
                 if not snap:
                     continue
-                if _row_name(snap) and not _is_managed_row(snap, did):
+                if ("name" in snap or "instance_name" in snap) and not _is_managed_row(snap, did):
                     continue
                 st = str(snap.get("status") or "").lower()
                 if st and st not in GONE_STATUSES:

@@ -406,6 +406,33 @@ def test_autodl_redteam_hardening_suite(
     assert "pro-manual999" in api_iso.instances
     assert api_iso.instances["pro-manual999"]["status"] == "running"
 
+    # 6. AutoDL OutOfStock (CapacityBusy) queues in waiting_capacity (not shadowed by OrchError)!
+    api_oos = _FakeAutoDLAPI()
+    api_oos.create_error = {"code": "OutOfStock", "data": None, "msg": "GPU库存不足"}
+    ad_oos = AutoDLAdapter(
+        root=tmp_path / "s_oos",
+        api_client=api_oos,
+        shapes={"3090-48G": ("v-48g-350w", 1, 60, 50, 1.5)},
+    )
+    m3 = LocalMaster(tmp_path / "state_oos", compute={"autodl": ad_oos})
+    try:
+        m3.create_grant(
+            Grant(
+                "g_oos",
+                ("autodl",),
+                managed_output_prefix=http_root + "/jobs",
+                budgets={"CNY": Budget(50.0)},
+            )
+        )
+        st_oos = m3.submit(
+            "g_oos",
+            TaskSpec(("echo", "hi"), duration_s=120, acquire_timeout_s=300),
+        )
+        assert st_oos["phase"] == "waiting_capacity"
+        assert not m3.leases()
+    finally:
+        m3.close()
+
 
 def test_autodl_save_image_sequence_and_non_orch_isolation(tmp_path: Path) -> None:
     api = _FakeAutoDLAPI()

@@ -822,15 +822,21 @@ class LocalMaster:
                         continue
                     if explicit and row["device_lease_id"] != explicit:
                         continue
-                    if not explicit and spec.image_uuid:
+                    if not explicit:
                         prev_task = self.db.rows(
                             "SELECT spec_json FROM task_leases WHERE device_lease_id=? AND generation=?",
                             row["device_lease_id"],
                             row["generation"],
                         )
                         if prev_task:
-                            prev_img = json.loads(prev_task[0]["spec_json"]).get("image_uuid")
-                            if prev_img and prev_img != spec.image_uuid:
+                            default_img = getattr(self.compute[offer.provider_id], "image_uuid", None)
+                            prev_img = (
+                                json.loads(prev_task[0]["spec_json"]).get("image_uuid") or default_img
+                            )
+                            want_img = spec.image_uuid or default_img
+                            if (prev_img or want_img) and (prev_img or "").strip() != (
+                                want_img or ""
+                            ).strip():
                                 continue
                     if (
                         not explicit
@@ -1720,15 +1726,6 @@ class LocalMaster:
             except WarmHandoffUnstarted:
                 self._unstarted(did, gen)
                 return
-            except (ProviderAuthError, BalanceBelowFloor, OrchError) as exc:
-                self.release(did, exc.code, gen, busy=False)
-                with self.db.transaction() as c:
-                    c.execute(
-                        """UPDATE run_acquisitions SET state='ended',active_task_lease_id=NULL,
-                        next_attempt_at=NULL,last_reason=? WHERE run_id=? AND active_task_lease_id=?""",
-                        (exc.code, run, tid),
-                    )
-                raise
             except CapacityUnavailable as exc:
                 warm_fallback = (
                     device is not None and reuse_device is None and spec.reuse_policy == "prefer"
@@ -1775,6 +1772,15 @@ class LocalMaster:
                     detail=detail,
                 )
                 return
+            except (ProviderAuthError, BalanceBelowFloor, OrchError) as exc:
+                self.release(did, exc.code, gen, busy=False)
+                with self.db.transaction() as c:
+                    c.execute(
+                        """UPDATE run_acquisitions SET state='ended',active_task_lease_id=NULL,
+                        next_attempt_at=NULL,last_reason=? WHERE run_id=? AND active_task_lease_id=?""",
+                        (exc.code, run, tid),
+                    )
+                raise
             if not self.activate(did, gen, result.backend_ref, asdict(result.offer)):
                 return
             self.db.event(
@@ -2682,87 +2688,88 @@ class LocalMaster:
         last_task_row: Json | None = None
         shielded = False
         # A crash between the two transactions leaves the receipt in finalizing.
-        while True:
-            with self.db.transaction() as c:
-                t = c.execute(
-                    "SELECT * FROM task_leases WHERE device_lease_id=? AND generation=?", (did, gen)
-                ).fetchone()
-                d = dict(c.execute(DEV, (did,)).fetchone())
-                if t["phase"] == "ended" or d["generation"] != gen or d["device_released"]:
-                    return
-                if (
-                    heartbeat_cutoff is not None
-                    and t["last_heartbeat_at"] is not None
-                    and t["last_heartbeat_at"] > heartbeat_cutoff
-                ):
-                    return
-                outputs = {
-                    (json.loads(a["meta_json"] or "{}").get("name") or artifact_name(a["uri"])): a[
-                        "artifact_ref"
-                    ]
-                    for a in c.execute(
-                        "SELECT * FROM artifacts WHERE producer_task_lease_id=? AND kind='output'",
-                        (t["task_lease_id"],),
-                    )
-                }
-                result, reason = classify(t, state, outputs)
-                grant = c.execute(GRANT, (d["grant_id"],)).fetchone()
-                spec_data = json.loads(t["spec_json"])
-                save_img_name = spec_data.get("save_image_name")
-                last_task_row = dict(t)
-                until = min(
-                    d["stop_by"],
-                    grant["expires_at"] or math.inf,
-                    d["keep_warm_until"] or now + spec_data["keep_warm_s"],
-                )
-                current = max(now, self.clock())
-                eligible = (
-                    result != "lost"
-                    and state == "finished"
-                    and not save_img_name
-                    and d["reusable"]
-                    and not d["release_requested"]
-                    and grant["status"] == "active"
-                    and policy(grant).allow_reuse
-                    and until > current
-                )
-                if eligible and health is None:
-                    c.execute(
-                        "UPDATE task_leases SET phase='finalizing' WHERE task_lease_id=?",
-                        (t["task_lease_id"],),
-                    )
-                else:
-                    retire_reason = retirement(health) if health and not health.healthy else None
-                    if health:
-                        self._record_health(c, did, health)
-                    if retire_reason == "DEVICE_UNHEALTHY" and reason == "EXIT_NONZERO":
-                        reason = retire_reason
-                    c.execute(
-                        """UPDATE task_leases SET phase='ended',task_result=?,reason_code=?,token_revoked=1,
-                        ended_at=?,log_gap=(receipt_ref IS NULL OR log_gap),outputs_json=? WHERE task_lease_id=?""",
-                        (result, reason, now, json.dumps(outputs), t["task_lease_id"]),
-                    )
-                    recovery.record(c, t, d, result, reason, current, retirement=retire_reason)
-                    if eligible and health and health.healthy:
-                        c.execute(
-                            "UPDATE device_leases SET phase='active',keep_warm_until=? WHERE device_lease_id=?",
-                            (until, did),
-                        )
-                        acquisition.wake_waiting(c, d["grant_id"], current)
-                        return
-                    release_reason = retire_reason or reason or "COMPLETE"
-                    if (
-                        save_img_name
-                        and result == "succeeded"
-                        and callable(getattr(self.compute.get(d["provider_id"]), "save_image", None))
-                    ):
-                        with self._maintenance_lock:
-                            self._releasing[did] = self._releasing.get(did, 0) + 1
-                            shielded = True
-                    self._release_intent(c, c.execute(DEV, (did,)).fetchone(), release_reason)
-                    break
-            health = self._health(d, deep=result == "failed")
         try:
+            while True:
+                with self.db.transaction() as c:
+                    t = c.execute(
+                        "SELECT * FROM task_leases WHERE device_lease_id=? AND generation=?",
+                        (did, gen),
+                    ).fetchone()
+                    d = dict(c.execute(DEV, (did,)).fetchone())
+                    if t["phase"] == "ended" or d["generation"] != gen or d["device_released"]:
+                        return
+                    if (
+                        heartbeat_cutoff is not None
+                        and t["last_heartbeat_at"] is not None
+                        and t["last_heartbeat_at"] > heartbeat_cutoff
+                    ):
+                        return
+                    outputs = {
+                        (json.loads(a["meta_json"] or "{}").get("name") or artifact_name(a["uri"])): a[
+                            "artifact_ref"
+                        ]
+                        for a in c.execute(
+                            "SELECT * FROM artifacts WHERE producer_task_lease_id=? AND kind='output'",
+                            (t["task_lease_id"],),
+                        )
+                    }
+                    result, reason = classify(t, state, outputs)
+                    grant = c.execute(GRANT, (d["grant_id"],)).fetchone()
+                    spec_data = json.loads(t["spec_json"])
+                    save_img_name = spec_data.get("save_image_name")
+                    last_task_row = dict(t)
+                    until = min(
+                        d["stop_by"],
+                        grant["expires_at"] or math.inf,
+                        d["keep_warm_until"] or now + spec_data["keep_warm_s"],
+                    )
+                    current = max(now, self.clock())
+                    eligible = (
+                        result != "lost"
+                        and state == "finished"
+                        and not save_img_name
+                        and d["reusable"]
+                        and not d["release_requested"]
+                        and grant["status"] == "active"
+                        and policy(grant).allow_reuse
+                        and until > current
+                    )
+                    if eligible and health is None:
+                        c.execute(
+                            "UPDATE task_leases SET phase='finalizing' WHERE task_lease_id=?",
+                            (t["task_lease_id"],),
+                        )
+                    else:
+                        retire_reason = retirement(health) if health and not health.healthy else None
+                        if health:
+                            self._record_health(c, did, health)
+                        if retire_reason == "DEVICE_UNHEALTHY" and reason == "EXIT_NONZERO":
+                            reason = retire_reason
+                        c.execute(
+                            """UPDATE task_leases SET phase='ended',task_result=?,reason_code=?,token_revoked=1,
+                            ended_at=?,log_gap=(receipt_ref IS NULL OR log_gap),outputs_json=? WHERE task_lease_id=?""",
+                            (result, reason, now, json.dumps(outputs), t["task_lease_id"]),
+                        )
+                        recovery.record(c, t, d, result, reason, current, retirement=retire_reason)
+                        if eligible and health and health.healthy:
+                            c.execute(
+                                "UPDATE device_leases SET phase='active',keep_warm_until=? WHERE device_lease_id=?",
+                                (until, did),
+                            )
+                            acquisition.wake_waiting(c, d["grant_id"], current)
+                            return
+                        release_reason = retire_reason or reason or "COMPLETE"
+                        if (
+                            save_img_name
+                            and result == "succeeded"
+                            and callable(getattr(self.compute.get(d["provider_id"]), "save_image", None))
+                        ):
+                            with self._maintenance_lock:
+                                self._releasing[did] = self._releasing.get(did, 0) + 1
+                                shielded = True
+                        self._release_intent(c, c.execute(DEV, (did,)).fetchone(), release_reason)
+                        break
+                health = self._health(d, deep=result == "failed")
             if (
                 save_img_name
                 and result == "succeeded"
