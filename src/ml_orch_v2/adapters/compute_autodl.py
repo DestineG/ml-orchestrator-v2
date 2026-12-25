@@ -10,6 +10,7 @@ import os
 import re
 import signal
 import subprocess
+import threading
 import time
 from collections.abc import Callable
 from contextlib import suppress
@@ -710,14 +711,13 @@ class AutoDLAdapter(DetachedLease):
 
         cmd = [
             *self._ssh_base_args(d, host, port),
-            "-N",
             "-o",
             "ExitOnForwardFailure=yes",
             *self.remote.keepalive(),
         ]
         for lp in desired_ports:
             cmd.extend(["-R", f"127.0.0.1:{lp}:127.0.0.1:{lp}"])
-        cmd.extend(["--", "root@" + host])
+        cmd.extend(["--", "root@" + host, "printf 'TUNNEL_READY\\n'; exec sleep 2147483647"])
 
         sub_env = {k: v for k, v in os.environ.items() if k != self.token_env}
         if self._tunnel_launcher is not None:
@@ -729,13 +729,46 @@ class AutoDLAdapter(DetachedLease):
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 env=sub_env,
                 start_new_session=(os.name != "nt"),
                 creationflags=flags if os.name == "nt" else 0,
             )
-        time.sleep(0.3)
+            ready_line: list[bytes] = []
+
+            def _read_ready() -> None:
+                if proc.stdout is not None:
+                    with suppress(OSError):
+                        ready_line.append(proc.stdout.readline())
+
+            reader = threading.Thread(target=_read_ready, daemon=True)
+            reader.start()
+            reader.join(timeout=float(self.remote.connect_timeout_s))
+            if not ready_line or b"TUNNEL_READY" not in ready_line[0]:
+                err_txt = ""
+                with suppress(OSError):
+                    if proc.poll() is None:
+                        proc.terminate()
+                        proc.wait(timeout=2.0)
+                    if proc.stderr is not None:
+                        err_txt = proc.stderr.read().decode("utf-8", "replace").strip()[:300]
+                if proc.stdout is not None:
+                    with suppress(OSError):
+                        proc.stdout.close()
+                if proc.stderr is not None:
+                    with suppress(OSError):
+                        proc.stderr.close()
+                raise OSError(
+                    f"AutoDL SSH reverse tunnel failed to bind (rc={proc.returncode}): {err_txt}"
+                )
+            # Close pipes now that tunnel is bound and sleeping remotely.
+            if proc.stdout is not None:
+                with suppress(OSError):
+                    proc.stdout.close()
+            if proc.stderr is not None:
+                with suppress(OSError):
+                    proc.stderr.close()
         if proc.poll() is not None:
             raise OSError(f"AutoDL SSH reverse tunnel exited immediately (rc={proc.returncode})")
         birth = _process_birth(proc.pid)
