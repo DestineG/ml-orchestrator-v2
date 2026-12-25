@@ -478,6 +478,8 @@ class AutoDLAdapter(DetachedLease):
             k in low
             for k in (
                 "库存不足",
+                "暂无库存",
+                "无库存",
                 "资源不足",
                 "无可用",
                 "售罄",
