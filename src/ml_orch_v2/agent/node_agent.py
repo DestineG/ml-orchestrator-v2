@@ -230,11 +230,14 @@ def launch(command: list[str], root: Path, env: Json) -> tuple[Popen[bytes], Cal
     else:
         # A dedicated group leader gets EOF even when the supervisor dies by SIGKILL.
         watch = "import os,signal; os.read(0,1); os.killpg(0,signal.SIGKILL)"
+        leader_kw: dict[str, Any] = (
+            {"process_group": 0} if sys.version_info >= (3, 11) else {"start_new_session": True}
+        )
         leader = Popen(
             [sys.executable, "-IS", "-c", watch],
             stdin=PIPE,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            process_group=0,
+            **leader_kw,
         )
 
         def kill() -> None:
@@ -243,20 +246,45 @@ def launch(command: list[str], root: Path, env: Json) -> tuple[Popen[bytes], Cal
             leader.wait()
 
         try:
-            if sys.platform == "linux":
-                # Set the death signal before exec, never preexec_fn in a threaded supervisor.
+            proc_kw: dict[str, Any] = {}
+            if sys.version_info >= (3, 11):  # noqa: UP036 - remote agent runs on Py3.8+ containers
+                if sys.platform == "linux":
+                    # Set the death signal before exec, never preexec_fn in a threaded supervisor.
+                    setup = (
+                        "import ctypes,os,sys; p=int(sys.argv[1]); "
+                        "ctypes.CDLL(None).prctl(1,9,0,0,0)==0 and os.getppid()==p "
+                        "and os.execvpe(sys.argv[2],sys.argv[2:],os.environ); sys.exit(1)"
+                    )
+                    command = [sys.executable, "-IS", "-c", setup, str(os.getpid()), *command]
+                proc_kw["process_group"] = leader.pid
+            elif sys.platform == "linux":
                 setup = (
-                    "import ctypes,os,sys; p=int(sys.argv[1]); "
+                    "import ctypes,os,sys; p=int(sys.argv[1]); g=int(sys.argv[2]); "
+                    "os.setpgid(0,g); "
                     "ctypes.CDLL(None).prctl(1,9,0,0,0)==0 and os.getppid()==p "
-                    "and os.execvpe(sys.argv[2],sys.argv[2:],os.environ); sys.exit(1)"
+                    "and os.execvpe(sys.argv[3],sys.argv[3:],os.environ); sys.exit(1)"
                 )
-                command = [sys.executable, "-IS", "-c", setup, str(os.getpid()), *command]
+                command = [
+                    sys.executable,
+                    "-IS",
+                    "-c",
+                    setup,
+                    str(os.getpid()),
+                    str(leader.pid),
+                    *command,
+                ]
+            else:
+                setup = (
+                    "import os,sys; os.setpgid(0,int(sys.argv[1])); "
+                    "os.execvpe(sys.argv[2],sys.argv[2:],os.environ)"
+                )
+                command = [sys.executable, "-IS", "-c", setup, str(leader.pid), *command]
             proc = Popen(
                 command,
                 cwd=cwd,
                 env=env,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                process_group=leader.pid,
+                **proc_kw,
                 **io,
             )
             (root.parent / "child_pgid").write_text(str(leader.pid))
@@ -799,15 +827,16 @@ def input_modes(root: Path, mode: int) -> None:
     for folder in INPUT_DIRS:
         base = root / folder
         if base.is_dir() and base.resolve() == base:
-            for directory, children, _ in base.walk():
-                children[:] = [p for p in children if not (directory / p).is_junction()]
+            for dirpath, children, _ in os.walk(base):
+                directory = Path(dirpath)
+                children[:] = [p for p in children if not _is_junction(directory / p)]
                 directory.chmod(mode)
 
 
 def cleanup_sandbox(root: Path) -> None:
     if not root.exists():
         return
-    if root.is_symlink() or root.is_junction() or root.resolve() != root:
+    if root.is_symlink() or _is_junction(root) or root.resolve() != root:
         raise ValueError("invalid sandbox")
 
     def retry(fn: Callable[..., Any], path: str, exc: BaseException) -> None:
@@ -821,7 +850,14 @@ def cleanup_sandbox(root: Path) -> None:
 
     with suppress(OSError):
         input_modes(root, 0o755)
-    shutil.rmtree(root, onexc=retry)
+    if sys.version_info >= (3, 12):  # noqa: UP036 - remote agent runs on Py3.8+ containers
+        shutil.rmtree(root, onexc=retry)
+    else:
+
+        def _onerror(fn: Callable[..., Any], path: str, exc_info: Any) -> None:
+            retry(fn, path, exc_info[1])
+
+        shutil.rmtree(root, onerror=_onerror)
 
 
 def discard(path: Path) -> None:

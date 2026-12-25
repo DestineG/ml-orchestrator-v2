@@ -97,7 +97,8 @@ def probe(
 
 
 def source(path: str, hardware: str, gpus: tuple[int, ...] | None, deep: bool) -> str:
-    return f"""import os,re,shutil,subprocess,sys,json,time
+    return f"""from __future__ import annotations
+import os,re,shutil,subprocess,sys,json,time
 TPU_PREFIXES={TPU_PREFIXES!r}
 CUDA={CUDA!r}
 {inspect.getsource(probe)}
