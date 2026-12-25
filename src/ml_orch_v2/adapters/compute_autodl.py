@@ -16,7 +16,7 @@ from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from ..agent.node_agent import redact, request
 from ..types import (
@@ -492,7 +492,7 @@ class AutoDLAdapter(DetachedLease):
             )
         ):
             raise CapacityBusy(combined, subcode="POOL_EMPTY")
-        if code == "InvalidParameter":
+        if code in ("InvalidParameter", "RequestParameterIsWrong"):
             raise OrchError(combined)
         raise OSError(combined)
 
@@ -586,14 +586,27 @@ class AutoDLAdapter(DetachedLease):
             page += 1
         return items
 
+    def _instance_status(self, instance_uuid: str) -> str:
+        res = self._api(
+            "GET",
+            f"/api/v1/dev/instance/pro/status?instance_uuid={quote(instance_uuid, safe='')}",
+        )
+        data = res.get("data")
+        return str(data or "").lower() if isinstance(data, str) else ""
+
     def _instance_snapshot(self, instance_uuid: str) -> Json:
         res = self._api(
             "GET",
-            "/api/v1/dev/instance/pro/snapshot",
-            {"instance_uuid": instance_uuid},
+            f"/api/v1/dev/instance/pro/snapshot?instance_uuid={quote(instance_uuid, safe='')}",
         )
         data = res.get("data")
-        return data if isinstance(data, dict) else {}
+        snap: Json = dict(data) if isinstance(data, dict) else {}
+        if not snap.get("status"):
+            with suppress(OSError):
+                st = self._instance_status(instance_uuid)
+                if st:
+                    snap["status"] = st
+        return snap
 
     def _find_instances_for_did(self, did: str) -> list[Json]:
         """Return all managed non-gone instances belonging to `orch-<did>`."""
@@ -1268,8 +1281,8 @@ class AutoDLAdapter(DetachedLease):
         if status in SAVING_STATUSES:
             return f"AutoDL instance {instance_uuid} still saving image"
 
-        # Stage 1: Power off if not already stopped or releasing.
-        if status not in STOPPED_STATUSES and status != "releasing":
+        # Stage 1: Power off if not already stopped or releasing/removing.
+        if status not in STOPPED_STATUSES and status not in ("releasing", "removing"):
             if status not in STOPPING_STATUSES:
                 try:
                     self._api(
@@ -1300,7 +1313,7 @@ class AutoDLAdapter(DetachedLease):
             return None
 
         # Stage 2: Release (destroy) instance and poll until disappeared/gone.
-        if status != "releasing":
+        if status not in ("releasing", "removing"):
             try:
                 self._api(
                     "POST",
@@ -1311,7 +1324,7 @@ class AutoDLAdapter(DetachedLease):
                 if self._is_not_found_error(exc):
                     return None
                 raise
-        rel_deadline = time.time() + 30.0
+        rel_deadline = time.time() + 45.0
         while True:
             try:
                 snap = self._instance_snapshot(instance_uuid)

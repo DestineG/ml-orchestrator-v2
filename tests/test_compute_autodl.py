@@ -68,12 +68,16 @@ class _FakeAutoDLAPI:
                 "data": {"list": list(self.instances.values()), "page_index": 1, "max_page": 1},
                 "msg": "",
             }
-        if path == "/api/v1/dev/instance/pro/snapshot":
-            uid = str((body or {}).get("instance_uuid") or "")
+        if path.startswith("/api/v1/dev/instance/pro/snapshot"):
+            uid = path.partition("instance_uuid=")[2] or str((body or {}).get("instance_uuid") or "")
             inst = self.instances.get(uid)
             if inst is None:
                 return {"code": "Success", "data": {"status": "released"}, "msg": ""}
             return {"code": "Success", "data": dict(inst), "msg": ""}
+        if path.startswith("/api/v1/dev/instance/pro/status"):
+            uid = path.partition("instance_uuid=")[2] or str((body or {}).get("instance_uuid") or "")
+            inst = self.instances.get(uid)
+            return {"code": "Success", "data": inst["status"] if inst else "released", "msg": ""}
         if path == "/api/v1/dev/instance/pro/power_off":
             uid = str((body or {}).get("instance_uuid") or "")
             if uid in self.instances:
