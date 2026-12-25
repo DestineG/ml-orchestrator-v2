@@ -1,5 +1,7 @@
 """Named Colab sessions with detached SSH bootstrap."""
 
+import hashlib
+import importlib
 import os
 import re
 import shlex
@@ -8,6 +10,7 @@ import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from ..agent.node_agent import redact
 from ..types import (
@@ -71,6 +74,19 @@ def clean(text: str) -> str:
     )
 
 
+def _deterministic_nbh(did: str) -> str:
+    """Deterministic notebook hash for idempotent Colab assign correlation."""
+    return hashlib.sha256(f"ml-orch-v2:{did}".encode()).hexdigest()[:32]
+
+
+def _load_sdk_client() -> Any:
+    mod = importlib.import_module("colab_cli.client")
+    client_cls = getattr(mod, "Client", None)
+    if client_cls is None:
+        raise ImportError("colab_cli.client.Client not found")
+    return client_cls()
+
+
 class ColabAdapter(DetachedLease):
     is_active: Callable[[str], bool] | None = None
     probe_profile: str = "long_poll"
@@ -104,7 +120,11 @@ class ColabAdapter(DetachedLease):
         usage_cache_ttl_s: float = 20.0,
         assign_request_timeout_s: int = 45,
         breaker_cooldown_s: float = 900.0,
+        transport: str = "auto",
+        sdk_client: Any = None,
     ):
+        if transport not in ("auto", "sdk", "cli"):
+            raise ValueError("transport must be 'auto', 'sdk', or 'cli'")
         self.root, self.runner, self.timeout = root, runner, timeout
         self.reusable, self.billing_account_id = reusable, billing_account_id
         self.capabilities = ComputeCapabilities(
@@ -136,6 +156,24 @@ class ColabAdapter(DetachedLease):
         self._fast_503_streak: int = 0
         self._post_create_drop_streak: int = 0
         self._last_sessions: tuple[set[str], float] | None = None
+        self._eligible_hw_cache: tuple[set[str], float] | None = None
+        self.transport = transport
+        self._sdk_client: Any = None
+        self._active_transport = "cli"
+        if transport == "sdk":
+            self._sdk_client = sdk_client if sdk_client is not None else _load_sdk_client()
+            self._active_transport = "sdk"
+        elif transport == "auto":
+            if sdk_client is not None:
+                self._sdk_client = sdk_client
+                self._active_transport = "sdk"
+            elif runner is run and tuple(command) == ("colab",):
+                try:
+                    self._sdk_client = _load_sdk_client()
+                    self._active_transport = "sdk"
+                except Exception:  # noqa: BLE001 - optional SDK, cleanly fall back to CLI
+                    self._sdk_client = None
+                    self._active_transport = "cli"
         if high_mem:
             for model, (ram, disk, rate) in self.shapes.items():
                 if model.lower() in self.fixed_ram:
@@ -145,7 +183,34 @@ class ColabAdapter(DetachedLease):
                 elif model.upper() == "T4":
                     self.shapes[model] = (max(ram, 51), disk, 1.27 if rate == SHAPES["T4"][2] else rate)
 
+    @property
+    def active_transport(self) -> str:
+        return self._active_transport
+
+    def _sdk_ccu_info(self) -> Json | None:
+        if self._active_transport != "sdk" or self._sdk_client is None:
+            return None
+        fn = getattr(self._sdk_client, "ccu_info", None) or getattr(
+            self._sdk_client, "get_ccu_info", None
+        )
+        if not callable(fn):
+            return None
+        info = fn()
+        if not isinstance(info, dict):
+            return None
+        eligible: set[str] = set()
+        for key in ("eligibleGpus", "eligibleTpus"):
+            vals = info.get(key)
+            if isinstance(vals, (list, tuple, set)):
+                eligible.update(str(v).upper() for v in vals if isinstance(v, str))
+        if eligible:
+            self._eligible_hw_cache = (eligible, time.monotonic())
+        return info
+
     def usage(self) -> float | None:
+        if (info := self._sdk_ccu_info()) is not None:
+            bal = info.get("currentBalance")
+            return float(bal) if isinstance(bal, (int, float)) else None
         report = clean(
             checked(
                 invoke("colab", self.runner, [*self.command, "usage"], timeout=self.control_timeout_s)
@@ -162,6 +227,11 @@ class ColabAdapter(DetachedLease):
         if not self.shapes:
             return []
         balance = self._cached_snapshot()
+        eligible: set[str] | None = None
+        if self._eligible_hw_cache is not None and time.monotonic() - self._eligible_hw_cache[1] < max(
+            self.usage_cache_ttl_s, 20.0
+        ):
+            eligible = self._eligible_hw_cache[0]
         return [
             Offer(
                 self.provider_id,
@@ -176,6 +246,7 @@ class ColabAdapter(DetachedLease):
                 billing_account_id=self.billing_account_id,
             )
             for model, (ram, disk, rate) in self.shapes.items()
+            if eligible is None or model.upper() == "CPU" or model.upper() in eligible
         ]
 
     def snapshot(self) -> float | None:
@@ -203,6 +274,29 @@ class ColabAdapter(DetachedLease):
         return None
 
     def sessions(self, timeout: float | None = None) -> set[str]:
+        if self._active_transport == "sdk" and self._sdk_client is not None:
+            fn = getattr(self._sdk_client, "list_sessions", None) or getattr(
+                self._sdk_client, "sessions", None
+            )
+            if callable(fn):
+                names: set[str] = set()
+                for entry in fn():
+                    if isinstance(entry, dict):
+                        s_name = str(entry.get("name") or "?")
+                        ep = str(entry.get("endpoint") or "")
+                    else:
+                        s_name = str(getattr(entry, "name", None) or "?")
+                        ep = str(getattr(entry, "endpoint", None) or "")
+                    if s_name == "?" and ep:
+                        names.add("?" + ep)
+                    elif re.fullmatch(r"orch-[\w-]+", s_name):
+                        did = s_name[5:]
+                        names.add(did)
+                        if ep:
+                            for slot in slots(self.root, did):
+                                write_marker(slot / "endpoint", ep)
+                self._last_sessions = (set(names), time.monotonic())
+                return names
         raw = checked(
             invoke(
                 "colab",
@@ -355,13 +449,22 @@ class ColabAdapter(DetachedLease):
                     ):
                         baseline_anon = {s[1:] for s in self._last_sessions[0] if s.startswith("?")}
                 call_start = time.monotonic()
-                try:
-                    result = invoke("colab", self.runner, cmd, timeout=timeout, env=assign_env)
-                except (OSError, subprocess.TimeoutExpired) as exc:
-                    (slot / "uncertain").touch()
-                    raise PendingVerify(
-                        name, detail=redact(f"{type(exc).__name__}: {exc}")[:512]
-                    ) from exc
+                if self._active_transport == "sdk" and self._sdk_client is not None:
+                    result = self._sdk_create(
+                        did,
+                        name,
+                        model,
+                        high_mem=self.high_mem and model.lower() not in self.fixed_ram,
+                        timeout=min(float(self.assign_request_timeout_s), timeout),
+                    )
+                else:
+                    try:
+                        result = invoke("colab", self.runner, cmd, timeout=timeout, env=assign_env)
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        (slot / "uncertain").touch()
+                        raise PendingVerify(
+                            name, detail=redact(f"{type(exc).__name__}: {exc}")[:512]
+                        ) from exc
                 call_elapsed = time.monotonic() - call_start
             if result.returncode:
                 (slot / "uncertain").touch()
@@ -436,6 +539,43 @@ class ColabAdapter(DetachedLease):
                         self.release(did, name)
                     raise PendingVerify(name, detail=detail) from failure
         return EnsureResult(name, spec.offer)
+
+    def _sdk_create(
+        self,
+        did: str,
+        name: str,
+        model: str,
+        *,
+        high_mem: bool,
+        timeout: float,
+    ) -> subprocess.CompletedProcess[str]:
+        fn = getattr(self._sdk_client, "assign", None) or getattr(
+            self._sdk_client, "create_session", None
+        )
+        if not callable(fn):
+            raise PendingVerify(name, detail="SDK client lacks assign/create_session")
+        nbh = _deterministic_nbh(did)
+        try:
+            res = fn(
+                name=name,
+                hardware=model,
+                high_mem=high_mem,
+                timeout=timeout,
+                nbh=nbh,
+            )
+            ep = res.get("endpoint") if isinstance(res, dict) else getattr(res, "endpoint", None)
+            if isinstance(ep, str) and ep:
+                for slot in slots(self.root, did):
+                    write_marker(slot / "endpoint", ep)
+            return subprocess.CompletedProcess(["sdk", "assign", name], 0, "", "")
+        except Exception as exc:  # noqa: BLE001 - map SDK error to unified classifier
+            status = getattr(exc, "status_code", None) or getattr(
+                getattr(exc, "response", None), "status_code", None
+            )
+            prefix = f"HTTP {status} " if status else ""
+            return subprocess.CompletedProcess(
+                ["sdk", "assign", name], 1, "", f"{prefix}{type(exc).__name__}: {exc}"
+            )
 
     def _check_absent(self, did: str, baseline_anon: set[str] | None) -> tuple[bool, bool]:
         """Return (did_absent, clean_anon_proof).
@@ -687,14 +827,24 @@ class ColabAdapter(DetachedLease):
             (d / "released").touch()
             return ReleaseResult(True, balance=self._cached_balance(), never_created=True)
         try:
-            stopped = invoke(
-                "colab",
-                self.runner,
-                [*self.command, "stop", "-s", "orch-" + did],
-                timeout=self.control_timeout_s,
-            )
-            failed = bool(stopped.returncode)
-        except (OSError, subprocess.SubprocessError):
+            if self._active_transport == "sdk" and self._sdk_client is not None:
+                stop_fn = getattr(self._sdk_client, "stop_session", None) or getattr(
+                    self._sdk_client, "unassign", None
+                )
+                if callable(stop_fn):
+                    stop_fn("orch-" + did)
+                    failed = False
+                else:
+                    failed = True
+            else:
+                stopped = invoke(
+                    "colab",
+                    self.runner,
+                    [*self.command, "stop", "-s", "orch-" + did],
+                    timeout=self.control_timeout_s,
+                )
+                failed = bool(stopped.returncode)
+        except Exception:  # noqa: BLE001 - release must still verify absence via sessions
             failed = True
         sessions = self.sessions()
         anonymous = {s[1:] for s in sessions if s.startswith("?")}
