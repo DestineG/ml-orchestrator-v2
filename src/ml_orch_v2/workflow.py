@@ -9,7 +9,7 @@ from http.client import HTTPException
 from . import acquisition
 from .acquisition import transient
 from .agent.node_agent import redact, training_env
-from .master import GRANT, LocalMaster, policy, retry_root
+from .master import GRANT, LocalMaster, policy, retry_root, validate_code_root_command
 from .protocols import canonical, component, within
 from .types import (
     CapacityUnavailable,
@@ -84,7 +84,27 @@ class WorkflowEngine:
         self._check_static_inputs(grant_id, result)
         self._check_fallback_stages(grant_id, result)
         self._freeze_trees(grant_id, result)
+        self._check_code_root_commands(result)
         return result
+
+    def _check_code_root_commands(self, result: Json) -> None:
+        for node in result.values():
+            code_root = node.get("code_root")
+            if not code_root:
+                continue
+            code_refs = node.get("code_refs")
+            staged: set[str] | None = None
+            if code_refs:
+                rows = self.db.rows(
+                    "SELECT meta_json, uri FROM artifacts WHERE artifact_ref IN (SELECT value FROM json_each(?))",
+                    json.dumps(list(code_refs)),
+                )
+                staged = set()
+                for row in rows:
+                    meta = json.loads(row["meta_json"] or "{}")
+                    if rp := meta.get("relpath"):
+                        staged.add(str(rp))
+            validate_code_root_command(node.get("command", ()), code_root, staged)
 
     def _check_fallback_stages(self, grant_id: str, result: Json) -> None:
         grant = self.db.one(GRANT, grant_id)

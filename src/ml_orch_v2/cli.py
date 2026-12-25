@@ -93,7 +93,11 @@ def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
             if not args.wait:
                 return run
             try:
-                return m.wait(run["run"], args.interval)
+                return m.wait(
+                    run["run"],
+                    args.interval,
+                    exit_on_deadline_warning=bool(getattr(args, "exit_on_deadline_warning", False)),
+                )
             except KeyboardInterrupt:
                 m.stop(run["run"])
                 return m.status(run["run"])
@@ -206,6 +210,11 @@ def main() -> int:
                 p.add_argument("--key")
                 p.add_argument("--acquire-timeout-s", type=float)
                 p.add_argument("--reuse-device")
+                p.add_argument(
+                    "--exit-on-deadline-warning",
+                    action="store_true",
+                    help="Return structured JSON when stop_by approaches and auto-extend is exhausted (does not stop remote VM)",
+                )
             if name == "handoff":
                 group_args = p.add_mutually_exclusive_group(required=True)
                 group_args.add_argument("--window", type=float)

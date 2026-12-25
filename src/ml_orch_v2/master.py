@@ -5,6 +5,7 @@ import json
 import math
 import os
 import random
+import re
 import secrets
 import sqlite3
 import subprocess
@@ -210,6 +211,44 @@ def retry_root(
     if count >= grant["max_retries_per_run"]:
         raise OrchError("retry limit")
     return root
+
+
+def validate_code_root_command(
+    command: tuple[str, ...] | list[str],
+    code_root: str | None,
+    staged_code_relpaths: set[str] | None = None,
+) -> None:
+    """Precheck `../code/...` relative paths in `command` against `code_root` staging layout."""
+    if not code_root:
+        return
+    code_name = component(artifact_name(code_root) or urlsplit(code_root).netloc)
+    code_dirs: set[str] = {code_name}
+    if staged_code_relpaths is not None:
+        for rp in staged_code_relpaths:
+            parts = rp.split("/")
+            for i in range(1, len(parts)):
+                code_dirs.add("/".join(parts[:i]))
+    pattern = re.compile(r"""(?<![\w/.-])\.\./code/([^\s"'`;&|]+)""")
+    for token in command:
+        for match in pattern.finditer(token):
+            rel = match.group(1).rstrip("/")
+            if not rel:
+                continue
+            first = rel.split("/", 1)[0]
+            if first != code_name:
+                raise OrchError(
+                    f"command references '../code/{rel}', but code_root '{code_root}' "
+                    f"stages files under '../code/{code_name}/...'"
+                )
+            if (
+                staged_code_relpaths is not None
+                and not any(ch in rel for ch in "$*?[]{}")
+                and rel not in staged_code_relpaths
+                and rel not in code_dirs
+            ):
+                raise OrchError(
+                    f"command references '../code/{rel}', which is not present under code_root '{code_root}'"
+                )
 
 
 def policy(grant: Json | sqlite3.Row) -> GrantPolicy:
@@ -884,7 +923,14 @@ class LocalMaster:
                 False,
             )
         spec = self._task(grant, spec)
-        sources = (*sources, *self._sources(grant, self.files(grant, spec)))
+        files = self.files(grant, spec)
+        if spec.code_root:
+            validate_code_root_command(
+                spec.command,
+                spec.code_root,
+                {f["relpath"] for f in files if f["dir"] == "code"},
+            )
+        sources = (*sources, *self._sources(grant, files))
         offers = self._offers(
             grant,
             spec.needs,
@@ -3446,7 +3492,13 @@ class LocalMaster:
             except (OrchError, OSError, subprocess.SubprocessError):
                 return
 
-    def wait(self, run: str, interval: float | None = None) -> Json:
+    def wait(
+        self,
+        run: str,
+        interval: float | None = None,
+        *,
+        exit_on_deadline_warning: bool = False,
+    ) -> Json:
         self.poll_delay(interval)
         warned: set[tuple[str | None, int | None, float | None]] = set()
         while True:
@@ -3468,6 +3520,13 @@ class LocalMaster:
                         f"[ml-orch-v2] WARNING: run {run} approaching stop_by ({rem:.0f}s remaining)\n"
                     )
                     sys.stderr.flush()
+                    if exit_on_deadline_warning:
+                        return {
+                            **self.status(run),
+                            "deadline_warning": True,
+                            "remaining_s": round(rem, 1),
+                            "next": "extend",
+                        }
             if status["phase"] == "ended" and not status["recovery_pending"]:
                 child = self.evaluate_auto_resume(run)
                 if not child:
