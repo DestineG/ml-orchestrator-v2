@@ -203,9 +203,27 @@ def reserve(c: sqlite3.Connection, q: Json, tid: str, candidate: list[str | None
     )
 
 
-def next_attempt(q: Json | sqlite3.Row, now: float, uniform: Callable[[float, float], float]) -> float:
-    period = min(300.0, 10.0 * 2 ** min(q["round_no"] - 1, 5)) * uniform(0.8, 1.0)
-    due = float(max(now + uniform(3.0, 8.0), q["round_start"] + period))
+def next_attempt(
+    q: Json | sqlite3.Row,
+    now: float,
+    uniform: Callable[[float, float], float],
+    *,
+    probe_profile: str = "exponential",
+    min_retry_after_s: float | None = None,
+) -> float:
+    if probe_profile == "long_poll":
+        # Colab /tun/m/assign is a ~30s server-side long poll; steady 4-10s jitter
+        # keeps queue duty cycle ~80%+ without exponential backoff starvation.
+        # Slight tidal acceleration within +-120s of :00 and :30 boundaries.
+        mod_half_hour = now % 1800.0
+        near_tide = mod_half_hour <= 120.0 or mod_half_hour >= 1680.0
+        jitter = uniform(3.0, 6.0) if near_tide else uniform(4.0, 10.0)
+        due = float(now + jitter)
+    else:
+        period = min(300.0, 10.0 * 2 ** min(q["round_no"] - 1, 5)) * uniform(0.8, 1.0)
+        due = float(max(now + uniform(3.0, 8.0), q["round_start"] + period))
+    if min_retry_after_s is not None and min_retry_after_s > 0:
+        due = max(due, float(now + min_retry_after_s))
     spec_raw = dict(q).get("spec_json")
     if spec_raw:
         stages = (json.loads(spec_raw).get("needs") or {}).get("fallback_stages") or ()
@@ -215,6 +233,88 @@ def next_attempt(q: Json | sqlite3.Row, now: float, uniform: Callable[[float, fl
                 due = min(due, float(q["started_at"] + stage["after_s"]))
                 break
     return due
+
+
+def wake_waiting(c: sqlite3.Connection, grant_id: str, now: float) -> int:
+    """Wake waiting_capacity runs in this grant immediately when a warm slot or capacity frees."""
+    return c.execute(
+        """UPDATE run_acquisitions SET next_attempt_at=min(coalesce(next_attempt_at, ?1), ?1)
+        WHERE grant_id=?2 AND state='waiting_capacity' AND active_task_lease_id IS NULL
+        AND NOT cancel_requested AND (next_attempt_at IS NULL OR next_attempt_at > ?1)""",
+        (now, grant_id),
+    ).rowcount
+
+
+def record_capacity_failure(
+    c: sqlite3.Connection,
+    provider_id: str,
+    account_key: str,
+    hardware: str,
+    now: float,
+    *,
+    subcode: str = "POOL_EMPTY",
+    retry_after_s: float | None = None,
+) -> float:
+    row = c.execute(
+        """SELECT consecutive_failures FROM provider_capacity_state
+        WHERE provider_id=? AND account_key=? AND hardware=?""",
+        (provider_id, account_key, hardware),
+    ).fetchone()
+    failures = (int(row["consecutive_failures"]) if row else 0) + 1
+    if retry_after_s is not None and retry_after_s > 0:
+        cooldown_s = float(retry_after_s)
+    elif failures >= 6:
+        cooldown_s = 600.0
+    elif failures >= 3:
+        cooldown_s = 180.0
+    else:
+        cooldown_s = 0.0
+    cooldown_until = now + cooldown_s if cooldown_s > 0 else 0.0
+    c.execute(
+        """INSERT INTO provider_capacity_state(
+            provider_id, account_key, hardware, consecutive_failures,
+            last_failure_at, cooldown_until, last_subcode
+        ) VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(provider_id, account_key, hardware) DO UPDATE SET
+            consecutive_failures=excluded.consecutive_failures,
+            last_failure_at=excluded.last_failure_at,
+            cooldown_until=excluded.cooldown_until,
+            last_subcode=excluded.last_subcode""",
+        (provider_id, account_key, hardware, failures, now, cooldown_until, subcode),
+    )
+    return cooldown_until
+
+
+def record_capacity_success(
+    c: sqlite3.Connection,
+    provider_id: str,
+    account_key: str,
+    hardware: str,
+    now: float,
+) -> None:
+    c.execute(
+        """INSERT INTO provider_capacity_state(
+            provider_id, account_key, hardware, consecutive_failures,
+            last_success_at, cooldown_until, last_subcode
+        ) VALUES(?,?,?,0,?,0.0,NULL)
+        ON CONFLICT(provider_id, account_key, hardware) DO UPDATE SET
+            consecutive_failures=0,
+            last_success_at=excluded.last_success_at,
+            cooldown_until=0.0,
+            last_subcode=NULL""",
+        (provider_id, account_key, hardware, now),
+    )
+
+
+def capacity_cooldowns(
+    c: sqlite3.Connection, provider_id: str, account_key: str, now: float
+) -> dict[str, float]:
+    rows = c.execute(
+        """SELECT hardware, cooldown_until FROM provider_capacity_state
+        WHERE provider_id=? AND account_key=? AND cooldown_until>?""",
+        (provider_id, account_key, now),
+    ).fetchall()
+    return {str(r["hardware"]): float(r["cooldown_until"]) for r in rows}
 
 
 def retry_binding(
@@ -245,6 +345,8 @@ def complete_round(
     reason: str,
     *,
     busy: bool = False,
+    probe_profile: str = "exponential",
+    min_retry_after_s: float | None = None,
 ) -> None:
     with db.transaction() as c:
         live = c.execute(RUN, (q["run_id"],)).fetchone()
@@ -256,7 +358,13 @@ def complete_round(
             if now >= live["acquire_by"]:
                 reason = "ACQUIRE_TIMEOUT"
             else:
-                due = next_attempt(live, now, uniform)
+                due = next_attempt(
+                    live,
+                    now,
+                    uniform,
+                    probe_profile=probe_profile,
+                    min_retry_after_s=min_retry_after_s,
+                )
                 state = "waiting_capacity"
         c.execute(
             f"""UPDATE run_acquisitions SET state=?,next_attempt_at=?,last_reason=?

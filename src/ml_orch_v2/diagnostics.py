@@ -145,15 +145,34 @@ class Diagnostics:
         if db.rows(
             "SELECT 1 FROM run_acquisitions WHERE run_id=? AND active_task_lease_id IS NULL", run
         ):
+            prior_tasks = db.rows(
+                """SELECT t.task_lease_id,t.device_lease_id,t.generation,e.payload_json
+                FROM task_leases t
+                LEFT JOIN events e ON e.task_lease_id=t.task_lease_id AND e.event_type='dispatch'
+                WHERE t.run_id=? ORDER BY t.attempt_no""",
+                run,
+            )
+            devices = {(t["device_lease_id"], t["generation"]) for t in prior_tasks}
+            queue_records: deque[Json] = deque(maxlen=min(limit, 500))
+            count = 0
+            dropped = self.dropped_events
+            for row in self.records():
+                device = row.get("device"), row.get("generation")
+                if row.get("run") != run and device not in devices:
+                    continue
+                dropped = max(dropped, row.get("dropped_events", 0))
+                if (not op or row.get("op") == op) and row.get("level") in LEVELS[1 : threshold + 1]:
+                    count += 1
+                    queue_records.append(row)
             return dict(
                 run=run,
                 capture_level=self.capture_level,
                 **{k: {} for k in GROUPS},
                 retries=0,
-                dropped_events=self.dropped_events,
+                dropped_events=dropped,
                 diagnostic_gap=False,
-                records=[],
-                truncated=False,
+                records=list(queue_records),
+                truncated=count > len(queue_records),
                 device_released=bool(db.one(acquisition.RELEASED, run)["released"]),
             )
         tasks = db.rows(

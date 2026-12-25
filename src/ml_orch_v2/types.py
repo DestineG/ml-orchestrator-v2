@@ -1,5 +1,6 @@
 """Wire values are plain JSON. Only the supervisor receives an EnsureSpec."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Self
 
@@ -26,6 +27,58 @@ class CapacityUnavailable(OrchError):
 
 class CapacityBusy(CapacityUnavailable):
     """Temporary rejection. A clean release is still required before fallback."""
+
+    def __init__(
+        self,
+        *args: Any,
+        subcode: str = "POOL_EMPTY",
+        scope: str = "hardware",
+        retry_after_s: float | None = None,
+    ) -> None:
+        super().__init__(*args)
+        self.subcode = subcode
+        self.scope = scope
+        self.retry_after_s = retry_after_s
+
+
+class AccountConcurrencyBusy(CapacityBusy):
+    """Provider account-level concurrency or assignment limit reached."""
+
+    def __init__(
+        self,
+        *args: Any,
+        subcode: str = "CONCURRENCY",
+        retry_after_s: float | None = 30.0,
+    ) -> None:
+        super().__init__(*args, subcode=subcode, scope="account", retry_after_s=retry_after_s)
+
+
+class HardwareIneligible(CapacityUnavailable):
+    """Requested hardware is not eligible for the current account."""
+
+    code = "HARDWARE_INELIGIBLE"
+    retryable = False
+
+
+class ProviderRateLimited(CapacityBusy):
+    """Provider rate limit or anti-ban circuit breaker triggered."""
+
+    code = "PROVIDER_RATE_LIMITED"
+
+    def __init__(
+        self,
+        *args: Any,
+        subcode: str = "RATE_LIMITED",
+        retry_after_s: float | None = 900.0,
+    ) -> None:
+        super().__init__(*args, subcode=subcode, scope="account", retry_after_s=retry_after_s)
+
+
+class ProviderAuthError(OrchError):
+    """Provider authentication/authorization failed."""
+
+    code = "PROVIDER_AUTH_ERROR"
+    retryable = False
 
 
 class WarmDeviceUnavailable(CapacityUnavailable):
@@ -394,6 +447,7 @@ class EnsureSpec:
     fence: str
     access_plan: Json = field(default_factory=dict, repr=False)
     diag_level: str = "info"
+    bind_access: Callable[[], Json] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)

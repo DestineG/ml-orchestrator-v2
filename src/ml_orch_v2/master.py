@@ -62,6 +62,7 @@ from .types import (
     EnsureSpec,
     Grant,
     GrantPolicy,
+    HardwareIneligible,
     HardwareNeeds,
     HealthResult,
     IdempotencyConflict,
@@ -72,6 +73,7 @@ from .types import (
     Offer,
     OrchError,
     PendingVerify,
+    ProviderAuthError,
     ReadOnlyViolationError,
     ReleaseResult,
     StaleLease,
@@ -586,6 +588,55 @@ class LocalMaster:
             for k, items in groups.items()
         )
         return {"stores": plans}
+
+    def preflight_access(self, grant: Json, files: tuple[Json, ...], caps: ComputeCapabilities) -> None:
+        """Read-only storage validation without creating remote write folders (Lazy Storage Bind)."""
+        (target_id, target, base), *locations = self.storage.bindings(
+            grant["managed_output_prefix"], files
+        )
+        groups: dict[str, list[Json]] = {target_id: []}
+        services = {target_id: target}
+        for item, (key, service, uri) in zip(files, locations, strict=True):
+            if service.storage_id != item["storage_id"]:
+                raise ReadOnlyViolationError(uri)
+            services[key] = service
+            groups.setdefault(key, []).append(item | {"uri": uri})
+        for key, service in services.items():
+            if service.driver not in caps.protocols:
+                raise NoCompatibleAccess(f"protocol {service.driver} unsupported")
+            if service.driver != "posix" and not (service.reachable_from & caps.network_zones):
+                raise NoCompatibleAccess(f"network zone incompatible for {key}")
+            if key == target_id and (req_write := getattr(service, "require_write", None)):
+                req_write()
+            if pre := getattr(service, "preflight", None):
+                pre(groups.get(key, []), join_uri(base, "preflight") if key == target_id else None)
+
+    def _bind_and_record_expiries(
+        self,
+        grant: Json,
+        files: tuple[Json, ...],
+        tid: str,
+        stop: float,
+        spec: TaskSpec,
+        caps: ComputeCapabilities,
+    ) -> Json:
+        access = self.access(
+            grant,
+            files,
+            tid,
+            stop + min(spec.receipt_grace_s, MAX_RECEIPT_GRACE_S),
+            caps,
+        )
+        expiries = {
+            p["storage_id"]: p["token_expires_at"] for p in access["stores"] if p.get("token_expires_at")
+        }
+        if expiries:
+            with self.db.transaction() as c:
+                c.execute(
+                    "UPDATE task_leases SET token_expiries_json=? WHERE task_lease_id=?",
+                    (json.dumps(expiries), tid),
+                )
+        return access
 
     def _task(self, grant: Json, spec: TaskSpec, reuse_device: str | None = None) -> TaskSpec:
         limits = policy(grant)
@@ -1208,8 +1259,49 @@ class LocalMaster:
         )
         if not reuse_device:
             demoted = recovery.demoted(q["hw_faults_json"], policy(grant), self.clock())
-            candidates.sort(key=lambda x: (x[0].provider_id, x[0].hardware) in demoted)
+            now_sort = self.clock()
+            cooldown_map: dict[tuple[str, str, str], float] = {}
+            with closing(self.db.connect()) as c:
+                seen_keys: set[tuple[str, str]] = set()
+                for offer, device, _ in candidates:
+                    if device is not None:
+                        continue
+                    acct = offer.billing_account_id or "default"
+                    if (offer.provider_id, acct) not in seen_keys:
+                        seen_keys.add((offer.provider_id, acct))
+                        for hw, until in acquisition.capacity_cooldowns(
+                            c, offer.provider_id, acct, now_sort
+                        ).items():
+                            cooldown_map[offer.provider_id, acct, hw] = until
+
+            def _cand_key(item: tuple[Offer, str | None, int | None]) -> tuple[int, int, float]:
+                o, dev, _ = item
+                is_demoted = int((o.provider_id, o.hardware) in demoted)
+                if dev is not None:
+                    return (is_demoted, 0, 0.0)
+                cd = cooldown_map.get(
+                    (o.provider_id, o.billing_account_id or "default", o.hardware), 0.0
+                )
+                return (is_demoted, 1 if cd > now_sort else 0, cd if cd > now_sort else 0.0)
+
+            candidates.sort(key=_cand_key)
+        probe_profile = (
+            "long_poll"
+            if any(
+                device is None
+                and getattr(self.compute[offer.provider_id], "probe_profile", "exponential")
+                == "long_poll"
+                for offer, device, _ in candidates
+            )
+            else "exponential"
+        )
+        min_retry_after_s: float | None = None
+        skipped_accounts: set[tuple[str, str]] = set()
+        preflighted_caps: set[ComputeCapabilities] = set()
         for index, (offer, device, inspected) in enumerate(candidates):
+            acct_key = (offer.provider_id, offer.billing_account_id or "default")
+            if device is None and acct_key in skipped_accounts:
+                continue
             later_warm = (
                 any(d is not None for _, d, _ in candidates[index + 1 :]) if device is None else False
             )
@@ -1421,25 +1513,28 @@ class LocalMaster:
                 acquisition.reserve(c, q, tid, candidate)
             ids = {"run": run, "device": did, "generation": gen, "task": tid, "attempt": attempt}
             self.diag.emit("admit", duration_ms=round((monotonic() - started) * 1000), **ids)
+            adapter = self.compute[offer.provider_id]
+            use_lazy_bind = device is None and bool(getattr(adapter, "lazy_storage_bind", False))
+            access: Json = {}
+            bind_fn = None
             try:
-                access = self.access(
-                    grant,
-                    files,
-                    tid,
-                    stop + min(spec.receipt_grace_s, MAX_RECEIPT_GRACE_S),
-                    self.compute[offer.provider_id].capabilities,
-                )
-                expiries = {
-                    p["storage_id"]: p["token_expires_at"]
-                    for p in access["stores"]
-                    if p.get("token_expires_at")
-                }
-                if expiries:
-                    with self.db.transaction() as c:
-                        c.execute(
-                            "UPDATE task_leases SET token_expiries_json=? WHERE task_lease_id=?",
-                            (json.dumps(expiries), tid),
-                        )
+                if use_lazy_bind:
+                    if adapter.capabilities not in preflighted_caps:
+                        self.preflight_access(grant, files, adapter.capabilities)
+                        preflighted_caps.add(adapter.capabilities)
+                    bind_fn = partial(
+                        self._bind_and_record_expiries,
+                        grant,
+                        files,
+                        tid,
+                        stop,
+                        spec,
+                        adapter.capabilities,
+                    )
+                else:
+                    access = self._bind_and_record_expiries(
+                        grant, files, tid, stop, spec, adapter.capabilities
+                    )
             except Exception as exc:
                 self.diag.emit("dispatch", "ERROR", error_code="IO", **ids)
                 retry_bind = (
@@ -1511,7 +1606,12 @@ class LocalMaster:
                     return
                 raise
             assignment = EnsureSpec(
-                offer, spec, f"{did}:{gen}:{tid}", access, self.diag.capture_level.lower()
+                offer,
+                spec,
+                f"{did}:{gen}:{tid}",
+                access,
+                self.diag.capture_level.lower(),
+                bind_access=bind_fn,
             )
             # Serialize the last cancellable point with stop/revoke and late inventory.
             with self.db.transaction() as c:
@@ -1563,16 +1663,39 @@ class LocalMaster:
             except WarmHandoffUnstarted:
                 self._unstarted(did, gen)
                 return
+            except ProviderAuthError:
+                self.release(did, "PROVIDER_AUTH_ERROR", gen, busy=False)
+                raise
             except CapacityUnavailable as exc:
                 warm_fallback = (
                     device is not None and reuse_device is None and spec.reuse_policy == "prefer"
                 )
-                can_retry = warm_fallback or (isinstance(exc, CapacityBusy) and device is None)
+                is_ineligible = isinstance(exc, HardwareIneligible)
+                can_retry = (
+                    warm_fallback
+                    or (isinstance(exc, CapacityBusy) and device is None)
+                    or (is_ineligible and device is None and index + 1 < len(candidates))
+                )
+                if isinstance(exc, CapacityBusy) and device is None:
+                    with self.db.transaction() as c:
+                        acquisition.record_capacity_failure(
+                            c,
+                            offer.provider_id,
+                            offer.billing_account_id or "default",
+                            offer.hardware,
+                            self.clock(),
+                            subcode=exc.subcode,
+                            retry_after_s=exc.retry_after_s,
+                        )
+                    if exc.scope == "account":
+                        skipped_accounts.add((offer.provider_id, offer.billing_account_id or "default"))
+                    if exc.retry_after_s is not None:
+                        min_retry_after_s = max(min_retry_after_s or 0.0, exc.retry_after_s)
                 if not self.release(did, "CAPACITY_UNAVAILABLE", gen, busy=can_retry) or not can_retry:
                     return
                 if self.db.one(acquisition.RUN, run)["active_task_lease_id"]:
                     return
-                busy = busy or not warm_fallback
+                busy = busy or (not warm_fallback and not is_ineligible)
                 continue
             except (PendingVerify, OSError, subprocess.SubprocessError) as exc:
                 with self.db.transaction() as c:
@@ -1608,6 +1731,8 @@ class LocalMaster:
                 if isinstance(rejected, ConcurrencyLimit)
                 else "CAPACITY_UNAVAILABLE",
                 busy=True,
+                probe_profile=probe_profile,
+                min_retry_after_s=min_retry_after_s,
             )
             return
         if rejected:
@@ -1677,6 +1802,14 @@ class LocalMaster:
                               AND generation=? AND phase='acquiring'""",
                         (now, did, gen),
                     )
+                    if hw := offer.get("hardware"):
+                        acquisition.record_capacity_success(
+                            c,
+                            d["provider_id"],
+                            offer.get("billing_account_id") or "default",
+                            str(hw),
+                            now,
+                        )
         if d["device_released"]:
             try:
                 _, frozen = self._inventory(d["provider_id"], did, timeout=20)
@@ -2330,6 +2463,8 @@ class LocalMaster:
                     )
                 if changed and changed["release_reason"] == "DEADLINE":
                     arm_recovery(c, did, d["generation"])
+                if changed:
+                    acquisition.wake_waiting(c, d["grant_id"], self.clock())
             if changed:
                 # Account movement can include siblings. Keep it separate from provider-attributed cost.
                 delta = (
@@ -2543,6 +2678,7 @@ class LocalMaster:
                             "UPDATE device_leases SET phase='active',keep_warm_until=? WHERE device_lease_id=?",
                             (until, did),
                         )
+                        acquisition.wake_waiting(c, d["grant_id"], current)
                         return
                     release_reason = retire_reason or reason or "COMPLETE"
                     self._release_intent(c, c.execute(DEV, (did,)).fetchone(), release_reason)
@@ -2748,6 +2884,29 @@ class LocalMaster:
                         (t["last_heartbeat_at"], t["task_lease_id"]),
                     )
                     return
+                verify_timeout = getattr(
+                    self.compute.get(d["provider_id"]), "pending_verify_timeout_s", None
+                )
+                if (
+                    gen == 1
+                    and d["creation_state"] == "UNKNOWN"
+                    and verify_timeout is not None
+                    and now
+                    >= min(d["create_by"] + d["visibility_grace_s"], d["created_at"] + verify_timeout)
+                ):
+                    q_row = c.execute(
+                        """SELECT run_id, acquire_by, cancel_requested FROM run_acquisitions
+                        WHERE active_task_lease_id=? AND state='pending_verify'""",
+                        (t["task_lease_id"],),
+                    ).fetchone()
+                    if q_row and q_row["acquire_by"] > now and not q_row["cancel_requested"]:
+                        c.execute(
+                            """UPDATE run_acquisitions SET state='acquiring', last_reason='CLEARING',
+                            next_attempt_at=NULL WHERE run_id=? AND state='pending_verify'""",
+                            (q_row["run_id"],),
+                        )
+                        self._release_intent(c, d, "CAPACITY_UNAVAILABLE")
+                        return
                 if now < d["create_by"] + d["visibility_grace_s"]:
                     return
                 reason = "CREATE_EXPIRED"

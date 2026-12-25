@@ -82,8 +82,13 @@ class Runner(Protocol):
 
 
 def run(
-    argv: list[str], *, input: str | None = None, timeout: float | None
+    argv: list[str],
+    *,
+    input: str | None = None,
+    timeout: float | None,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    proc_env = (os.environ | env) if env else None
     try:
         if isinstance(input, BatchScript):
             if not hasattr(os, "memfd_create"):
@@ -99,6 +104,7 @@ def run(
                     encoding="utf8",
                     capture_output=True,
                     timeout=timeout,
+                    env=proc_env,
                     pass_fds=(fd.fileno(),),
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     check=False,
@@ -112,6 +118,7 @@ def run(
             errors="replace",
             capture_output=True,
             timeout=timeout,
+            env=proc_env,
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
@@ -119,14 +126,35 @@ def run(
 
 
 def invoke(
-    op: str, runner: Runner, argv: list[str], *, input: str | None = None, timeout: float | None
+    op: str,
+    runner: Runner,
+    argv: list[str],
+    *,
+    input: str | None = None,
+    timeout: float | None,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     with span(op) as fields:
-        result = (
-            runner(argv, timeout=timeout)
-            if input is None
-            else runner(argv, input=input, timeout=timeout)
-        )
+        accepts_env = False
+        if env is not None:
+            try:
+                sig = inspect.signature(runner)
+                accepts_env = "env" in sig.parameters
+            except (TypeError, ValueError):
+                accepts_env = False
+        if accepts_env and env is not None:
+            env_runner: Callable[..., subprocess.CompletedProcess[str]] = runner
+            result = (
+                env_runner(argv, timeout=timeout, env=env)
+                if input is None
+                else env_runner(argv, input=input, timeout=timeout, env=env)
+            )
+        else:
+            result = (
+                runner(argv, timeout=timeout)
+                if input is None
+                else runner(argv, input=input, timeout=timeout)
+            )
         fields["rc"] = result.returncode
         return result
 

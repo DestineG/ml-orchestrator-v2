@@ -149,6 +149,18 @@ CREATE TABLE IF NOT EXISTS acquisition_extensions (
     PRIMARY KEY(run_id,request_key)
 );
 
+CREATE TABLE IF NOT EXISTS provider_capacity_state (
+    provider_id          TEXT NOT NULL,
+    account_key          TEXT NOT NULL,
+    hardware             TEXT NOT NULL,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    last_failure_at      REAL,
+    last_success_at      REAL,
+    cooldown_until       REAL NOT NULL DEFAULT 0.0,
+    last_subcode         TEXT,
+    PRIMARY KEY (provider_id, account_key, hardware)
+);
+
 CREATE INDEX IF NOT EXISTS idx_acquire_due ON run_acquisitions(state,next_attempt_at);
 
 CREATE TABLE IF NOT EXISTS recovery_claims (

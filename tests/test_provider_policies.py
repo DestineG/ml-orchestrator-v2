@@ -81,8 +81,16 @@ def test_failed_stop_needs_independent_evidence(tmp_path, after, clean):
 def test_503_anonymous_endpoint_blocks_paid_fallback(tmp_path, http_root):
     cmd = Commands()
     cmd.reject = "H100"
-    cmd.sessions.add("?")
-    adapter = ColabAdapter(root=tmp_path / "slots", runner=cmd)
+    orig_call = cmd.__call__
+
+    def runner(argv, *, input=None, timeout=None):
+        res = orig_call(argv, input=input, timeout=timeout)
+        # Simulate an unattributed anonymous endpoint appearing *during* a rejected `colab new`.
+        if argv[:2] == ["colab", "new"] and res.returncode:
+            cmd.sessions.add("?")
+        return res
+
+    adapter = ColabAdapter(root=tmp_path / "slots", runner=runner)
     with closing(LocalMaster(tmp_path, {"colab": adapter})) as m:
         m.create_grant(
             Grant("g", ("colab",), managed_output_prefix=http_root + "/jobs", budgets={"CU": Budget(50)})

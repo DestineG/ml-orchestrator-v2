@@ -6,20 +6,26 @@ import shlex
 import subprocess
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 from ..agent.node_agent import redact
 from ..types import (
+    AccountConcurrencyBusy,
     CapacityBusy,
     CapacityUnavailable,
     ComputeCapabilities,
     EnsureResult,
     EnsureSpec,
+    HardwareIneligible,
     HardwareNeeds,
     HealthResult,
     InspectResult,
+    Json,
     Offer,
     PendingVerify,
+    ProviderAuthError,
+    ProviderRateLimited,
     ReleaseResult,
 )
 from .health import TPU_PREFIXES
@@ -67,6 +73,9 @@ def clean(text: str) -> str:
 
 class ColabAdapter(DetachedLease):
     is_active: Callable[[str], bool] | None = None
+    probe_profile: str = "long_poll"
+    pending_verify_timeout_s: float = 120.0
+    lazy_storage_bind: bool = True
 
     def __init__(
         self,
@@ -92,6 +101,9 @@ class ColabAdapter(DetachedLease):
         keepalive_count: int = RemoteConfig.keepalive_count,
         control_timeout_s: float = RemoteConfig.control_timeout_s,
         startup_timeout_s: float = RemoteConfig.startup_timeout_s,
+        usage_cache_ttl_s: float = 20.0,
+        assign_request_timeout_s: int = 45,
+        breaker_cooldown_s: float = 900.0,
     ):
         self.root, self.runner, self.timeout = root, runner, timeout
         self.reusable, self.billing_account_id = reusable, billing_account_id
@@ -116,6 +128,14 @@ class ColabAdapter(DetachedLease):
         self.shapes = dict(SHAPES if shapes is None else shapes)
         self.fixed_ram = set(FIXED) if fixed_ram is None else {s.lower() for s in fixed_ram}
         self.high_mem = high_mem
+        self.usage_cache_ttl_s = max(0.0, float(usage_cache_ttl_s))
+        self.assign_request_timeout_s = max(10, int(assign_request_timeout_s))
+        self.breaker_cooldown_s = max(0.0, float(breaker_cooldown_s))
+        self._balance_cache: tuple[float | None, float] | None = None
+        self._breaker_until: float = 0.0
+        self._fast_503_streak: int = 0
+        self._post_create_drop_streak: int = 0
+        self._last_sessions: tuple[set[str], float] | None = None
         if high_mem:
             for model, (ram, disk, rate) in self.shapes.items():
                 if model.lower() in self.fixed_ram:
@@ -141,7 +161,7 @@ class ColabAdapter(DetachedLease):
     def offers(self, needs: HardwareNeeds) -> list[Offer]:
         if not self.shapes:
             return []
-        balance = self.snapshot()
+        balance = self._cached_snapshot()
         return [
             Offer(
                 self.provider_id,
@@ -159,10 +179,28 @@ class ColabAdapter(DetachedLease):
         ]
 
     def snapshot(self) -> float | None:
+        now_m = time.monotonic()
         try:
-            return self.usage()
+            bal = self.usage()
         except (ValueError, OSError, subprocess.SubprocessError):
-            return None
+            return self._balance_cache[0] if self._balance_cache is not None else None
+        self._balance_cache = (bal, now_m)
+        return bal
+
+    def _cached_snapshot(self) -> float | None:
+        now_m = time.monotonic()
+        if (
+            self.usage_cache_ttl_s > 0
+            and self._balance_cache is not None
+            and now_m - self._balance_cache[1] < self.usage_cache_ttl_s
+        ):
+            return self._balance_cache[0]
+        return self.snapshot()
+
+    def _cached_balance(self) -> float | None:
+        if self._balance_cache is not None:
+            return self._balance_cache[0]
+        return None
 
     def sessions(self, timeout: float | None = None) -> set[str]:
         raw = checked(
@@ -195,6 +233,7 @@ class ColabAdapter(DetachedLease):
                 names.add(match[1])
             else:
                 raise OSError("unrecognized Colab sessions output")
+        self._last_sessions = (set(names), time.monotonic())
         return names
 
     def warm_sessions(
@@ -283,6 +322,13 @@ class ColabAdapter(DetachedLease):
                 (slot / "pending").unlink(missing_ok=True)
                 raise
         elif new:
+            if time.time() < self._breaker_until:
+                (slot / "rejected").touch()
+                (slot / "pending").unlink(missing_ok=True)
+                raise ProviderRateLimited(
+                    "account circuit breaker open",
+                    retry_after_s=max(1.0, self._breaker_until - time.time()),
+                )
             model = spec.offer.hardware
             cmd = [*self.command, "new", "-s", name]
             if model.lower() != "cpu":
@@ -293,56 +339,51 @@ class ColabAdapter(DetachedLease):
             if timeout <= 0:
                 (slot / "pending").unlink(missing_ok=True)
                 raise CapacityUnavailable("deadline expired")
-            try:
-                result = invoke("colab", self.runner, cmd, timeout=timeout)
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                (slot / "uncertain").touch()
-                raise PendingVerify(name, detail=redact(f"{type(exc).__name__}: {exc}")[:512]) from exc
+            assign_env = {
+                "COLAB_CLI_ASSIGN_RETRIES": "0",
+                "COLAB_CLI_REQUEST_TIMEOUT": str(self.assign_request_timeout_s),
+            }
+            baseline_anon: set[str] | None = None
+            with slot_lock(self.root / ".account_flight"):
+                try:
+                    pre_sessions = self.sessions(timeout=min(self.control_timeout_s, timeout))
+                    baseline_anon = {s[1:] for s in pre_sessions if s.startswith("?")}
+                except (OSError, subprocess.SubprocessError):
+                    if (
+                        self._last_sessions is not None
+                        and time.monotonic() - self._last_sessions[1] <= 60.0
+                    ):
+                        baseline_anon = {s[1:] for s in self._last_sessions[0] if s.startswith("?")}
+                call_start = time.monotonic()
+                try:
+                    result = invoke("colab", self.runner, cmd, timeout=timeout, env=assign_env)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    (slot / "uncertain").touch()
+                    raise PendingVerify(
+                        name, detail=redact(f"{type(exc).__name__}: {exc}")[:512]
+                    ) from exc
+                call_elapsed = time.monotonic() - call_start
             if result.returncode:
                 (slot / "uncertain").touch()
-                # Only an unambiguous refusal of creation (with zero acceptance or
-                # polling-phase indicators, and no unexpected stdout lines) can prove absence.
-                out_clean = clean(result.stdout).strip()
-                err_clean = clean(result.stderr).strip()
-                message = (out_clean + "\n" + err_clean).strip()
-                refusal_re = (
-                    r"(?:HTTP(?:/\d(?:\.\d)?)?(?:[ \t]+error)?[: \t]+503\b"
-                    r"|503[ \t:,-]+(?:service|capacity)[ \t]+unavailable"
-                    r"|\bcapacity[ \t]+unavailable\b)"
-                )
-                unexpected_out = any(
-                    line.strip()
-                    and not line.strip()
-                    .lower()
-                    .startswith(("[colab]", "error:", "create failed:", "creation failed:"))
-                    and not re.search(refusal_re, line, re.IGNORECASE)
-                    for line in out_clean.splitlines()
-                )
-                ambiguous = re.search(
-                    r"\b(?:created\s+session|session\s+created|assigned|endpoint|polling|connected|started)\b",
-                    message,
-                    re.IGNORECASE,
-                )
-                refusal = re.search(refusal_re, message, re.IGNORECASE)
-                if refusal and not ambiguous and not unexpected_out:
-                    present: set[str] | None = None
-                    for attempt in range(3):
-                        try:
-                            present = self.sessions()
-                            break
-                        except (OSError, subprocess.SubprocessError):
-                            if attempt < 2:
-                                time.sleep(2.0)
-                    if present is not None and did not in present:
-                        (slot / "rejected").touch()
-                        (slot / "pending").unlink(missing_ok=True)
-                        raise CapacityBusy("503")
-                excerpt = (err_clean or out_clean)[-400:]
-                raise PendingVerify(
-                    name,
-                    detail=redact(f"colab new rc={result.returncode}: {excerpt}")[:512],
-                )
+                self._classify_create_failure(did, name, slot, result, call_elapsed, baseline_anon)
+            else:
+                self._fast_503_streak = 0
+                self._post_create_drop_streak = 0
         if new:
+            if (
+                spec.bind_access is not None
+                and not (slot.parent / "release").exists()
+                and time.time() < stop_by
+            ):
+                try:
+                    spec = replace(spec, access_plan=spec.bind_access(), bind_access=None)
+                except Exception as exc:
+                    (slot / "uncertain").touch()
+                    if gen == 1:
+                        self.release(did, name)
+                    raise PendingVerify(
+                        name, detail=redact(f"lazy bind failed: {type(exc).__name__}: {exc}")[:512]
+                    ) from exc
             # Keep the pending marker until SSH has had a chance to create the
             # agent's alive file. A concurrent inventory must not report it lost.
             failure = None
@@ -395,6 +436,160 @@ class ColabAdapter(DetachedLease):
                         self.release(did, name)
                     raise PendingVerify(name, detail=detail) from failure
         return EnsureResult(name, spec.offer)
+
+    def _check_absent(self, did: str, baseline_anon: set[str] | None) -> tuple[bool, bool]:
+        """Return (did_absent, clean_anon_proof).
+        clean_anon_proof is True only if no new unattributed `[?]` endpoint appeared.
+        """
+        present: set[str] | None = None
+        for attempt in range(3):
+            try:
+                present = self.sessions()
+                break
+            except (OSError, subprocess.SubprocessError):
+                if attempt < 2:
+                    time.sleep(2.0)
+        if present is None or did in present:
+            return False, False
+        post_anon = {s[1:] for s in present if s.startswith("?")}
+        if not post_anon:
+            return True, True
+        return True, (baseline_anon is not None and post_anon <= baseline_anon)
+
+    def _mark_refusal(self, slot: Path, clean_anon: bool) -> None:
+        if clean_anon:
+            (slot / "uncertain").unlink(missing_ok=True)
+        (slot / "rejected").touch()
+        (slot / "pending").unlink(missing_ok=True)
+
+    def _classify_create_failure(
+        self,
+        did: str,
+        name: str,
+        slot: Path,
+        result: subprocess.CompletedProcess[str],
+        call_elapsed: float,
+        baseline_anon: set[str] | None,
+    ) -> None:
+        out_clean = clean(result.stdout).strip()
+        err_clean = clean(result.stderr).strip()
+        message = (out_clean + "\n" + err_clean).strip()
+        refusal_re = (
+            r"(?:HTTP(?:/\d(?:\.\d)?)?(?:[ \t]+error)?[: \t]+(?:503|412|400|401|403|429|502|504)\b"
+            r"|503[ \t:,-]+(?:service|capacity)[ \t]+unavailable"
+            r"|\bcapacity[ \t]+unavailable\b"
+            r"|\b412\b|\bprecondition[ \t]+failed\b|\btoo[ \t]+many[ \t]+sessions\b|\bassignment[ \t]+limit\b"
+            r"|\btoo[ \t]+many[ \t]+requests\b|\brate[ \t]+limit"
+            r"|\binvalid_grant\b|\bunauthenticated\b|\btoken[ \t]+expired\b"
+            r"|\bnot[ \t]+eligible\b|\bineligible\b|\bunsupported[ \t]+(?:gpu|accelerator)\b"
+            r"|\bSSLEOFError\b|\bConnectionResetError\b|\bRemoteDisconnected\b)"
+        )
+        unexpected_out = any(
+            line.strip()
+            and not line.strip()
+            .lower()
+            .startswith(("[colab]", "error:", "create failed:", "creation failed:"))
+            and not re.search(refusal_re, line, re.IGNORECASE)
+            for line in out_clean.splitlines()
+        )
+        ambiguous = re.search(
+            r"\b(?:created\s+session|session\s+created|assigned|endpoint|polling|connected|started)\b",
+            message,
+            re.IGNORECASE,
+        )
+        if not ambiguous and not unexpected_out:
+            # 1. Auth errors (401/403/invalid_grant)
+            if re.search(
+                r"(?:HTTP(?:/\d(?:\.\d)?)?(?:[ \t]+error)?[: \t]+(?:401|403)\b|\binvalid_grant\b|\bunauthenticated\b|\btoken[ \t]+expired\b)",
+                message,
+                re.IGNORECASE,
+            ):
+                absent, clean_anon = self._check_absent(did, baseline_anon)
+                if absent:
+                    self._mark_refusal(slot, clean_anon)
+                    raise ProviderAuthError(redact(message)[-200:])
+            # 2. Rate limit (429)
+            elif re.search(
+                r"(?:HTTP(?:/\d(?:\.\d)?)?(?:[ \t]+error)?[: \t]+429\b|\btoo[ \t]+many[ \t]+requests\b|\brate[ \t]+limit)",
+                message,
+                re.IGNORECASE,
+            ):
+                absent, clean_anon = self._check_absent(did, baseline_anon)
+                if absent:
+                    self._mark_refusal(slot, clean_anon)
+                    self._breaker_until = max(self._breaker_until, time.time() + self.breaker_cooldown_s)
+                    raise ProviderRateLimited("429", retry_after_s=self.breaker_cooldown_s)
+            # 3. Hardware ineligible (400 / ineligible)
+            elif re.search(
+                r"(?:HTTP(?:/\d(?:\.\d)?)?(?:[ \t]+error)?[: \t]+400\b|\bnot[ \t]+eligible\b|\bineligible\b|\bunsupported[ \t]+(?:gpu|accelerator)\b)",
+                message,
+                re.IGNORECASE,
+            ):
+                absent, clean_anon = self._check_absent(did, baseline_anon)
+                if absent:
+                    self._mark_refusal(slot, clean_anon)
+                    raise HardwareIneligible(redact(message)[-200:])
+            # 4. Account concurrency / precondition (412)
+            elif re.search(
+                r"(?:HTTP(?:/\d(?:\.\d)?)?(?:[ \t]+error)?[: \t]+412\b|\bprecondition[ \t]+failed\b|\btoo[ \t]+many[ \t]+sessions\b|\bassignment[ \t]+limit\b)",
+                message,
+                re.IGNORECASE,
+            ):
+                absent, clean_anon = self._check_absent(did, baseline_anon)
+                if absent:
+                    self._mark_refusal(slot, clean_anon)
+                    raise AccountConcurrencyBusy("412", retry_after_s=30.0)
+            # 5. Gateway / proxy transient (502/504/SSLEOFError/ConnectionResetError)
+            elif re.search(
+                r"(?:HTTP(?:/\d(?:\.\d)?)?(?:[ \t]+error)?[: \t]+(?:502|504)\b|\bSSLEOFError\b|\bConnectionResetError\b|\bRemoteDisconnected\b)",
+                message,
+                re.IGNORECASE,
+            ):
+                absent, clean_anon = self._check_absent(did, baseline_anon)
+                if absent:
+                    self._mark_refusal(slot, clean_anon)
+                    raise CapacityBusy(
+                        "502_504_TRANSIENT", subcode="GATEWAY_TRANSIENT", retry_after_s=10.0
+                    )
+            # 6. Capacity 503 (30s long-poll pool empty vs <5s fast rejection streak)
+            elif re.search(
+                r"(?:HTTP(?:/\d(?:\.\d)?)?(?:[ \t]+error)?[: \t]+503\b|503[ \t:,-]+(?:service|capacity)[ \t]+unavailable|\bcapacity[ \t]+unavailable\b)",
+                message,
+                re.IGNORECASE,
+            ):
+                absent, clean_anon = self._check_absent(did, baseline_anon)
+                if absent:
+                    self._mark_refusal(slot, clean_anon)
+                    if call_elapsed < 5.0:
+                        self._fast_503_streak += 1
+                    else:
+                        self._fast_503_streak = 0
+                    if self.breaker_cooldown_s > 0 and self._fast_503_streak >= 3:
+                        self._fast_503_streak = 0
+                        self._breaker_until = max(
+                            self._breaker_until, time.time() + self.breaker_cooldown_s
+                        )
+                        raise ProviderRateLimited(
+                            "fast 503 burst",
+                            subcode="FAST_503_BURST",
+                            retry_after_s=self.breaker_cooldown_s,
+                        )
+                    raise CapacityBusy("503", subcode="FAST_503" if call_elapsed < 5.0 else "POOL_EMPTY")
+        excerpt = (err_clean or out_clean)[-400:]
+        raise PendingVerify(
+            name,
+            detail=redact(f"colab new rc={result.returncode}: {excerpt}")[:512],
+        )
+
+    def send_control(self, device_lease_id: str, generation: int, payload: Json) -> None:
+        # Guard against colab ssh --proxy-mode auto-creating a default CPU session after prune.
+        if (
+            self._last_sessions is not None
+            and time.monotonic() - self._last_sessions[1] <= 5.0
+            and device_lease_id not in self._last_sessions[0]
+        ):
+            raise OSError(f"Colab session orch-{device_lease_id} absent; refusing SSH proxy-mode")
+        super().send_control(device_lease_id, generation, payload)
 
     def connection(self, did: str) -> tuple[list[str], str]:
         name = "orch-" + did
@@ -479,6 +674,18 @@ class ColabAdapter(DetachedLease):
     def _release(self, d: Path) -> ReleaseResult:
         did = d.name
         (d / "release").touch()
+        known = slots(self.root, did)
+        endpoints = {p.read_text() for p in d.glob("*/endpoint")}
+        # Clean refusal fast path: never created and no uncertainty -> skip doomed `colab stop`,
+        # redundant `sessions`, and redundant `usage`.
+        if (
+            (d / "1" / "rejected").exists()
+            and not endpoints
+            and not any((s / "uncertain").exists() for s in known)
+            and not any(pending(s) for s in known)
+        ):
+            (d / "released").touch()
+            return ReleaseResult(True, balance=self._cached_balance(), never_created=True)
         try:
             stopped = invoke(
                 "colab",
@@ -490,8 +697,6 @@ class ColabAdapter(DetachedLease):
         except (OSError, subprocess.SubprocessError):
             failed = True
         sessions = self.sessions()
-        known = slots(self.root, did)
-        endpoints = {p.read_text() for p in d.glob("*/endpoint")}
         anonymous = {s[1:] for s in sessions if s.startswith("?")}
         if did in sessions or endpoints & anonymous:
             return ReleaseResult(False, balance=self.snapshot(), warning="Colab stop not confirmed")
