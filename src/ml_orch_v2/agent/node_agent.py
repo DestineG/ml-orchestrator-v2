@@ -684,11 +684,9 @@ def http_put(
     # Negotiate before sending any partial PUT to a generic object service.
     chunks = False
     if size > CHUNK:
-        with (
-            suppress(OSError, http.client.HTTPException),
-            request("OPTIONS", url, token, remaining(timeout), proxy_mode=proxy_mode) as r,
-        ):
-            chunks = r.getheader("X-Orch-Upload") == "range-v1"
+        with suppress(OSError, http.client.HTTPException):  # noqa: SIM117 - Python 3.8 compat
+            with request("OPTIONS", url, token, remaining(timeout), proxy_mode=proxy_mode) as r:
+                chunks = r.getheader("X-Orch-Upload") == "range-v1"
     if not chunks:
         if size > CHUNK:
             timeout = remaining(timeout)
