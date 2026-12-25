@@ -62,6 +62,11 @@ def targets(root: Path, config: Json | None = None) -> dict[str, ComputeAdapter]
         elif kind == "slurm":
             result[name] = SlurmAdapter(root=slot, provider_id=name, **params)
         elif kind == "autodl":
+            for path_key in ("token_file", "ssh_identity"):
+                if isinstance(val := params.get(path_key), str) and val:
+                    p = Path(val).expanduser()
+                    if not p.is_absolute():
+                        params[path_key] = str((root.parent / p).resolve())
             result[name] = AutoDLAdapter(root=slot, provider_id=name, **params)
         else:
             result[name] = ColabAdapter(root=slot, provider_id=name, **params)

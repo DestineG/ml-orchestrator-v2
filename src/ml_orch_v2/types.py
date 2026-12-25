@@ -394,6 +394,10 @@ class TaskSpec:
             value = data.get(key)
             if value is not None and (not isinstance(value, str) or not value):
                 raise OrchError(f"{key} must be a path or artifact reference")
+        for key in ("image_uuid", "save_image_name"):
+            value = data.get(key)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise OrchError(f"invalid {key}")
 
     @classmethod
     def parse(cls, data: Json) -> Self:

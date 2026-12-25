@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import ctypes
+import http.client
 import json
+import math
 import os
 import re
 import signal
@@ -33,6 +36,7 @@ from ..types import (
     ProviderAuthError,
     ReleaseResult,
 )
+from . import health
 from .remote import (
     DetachedLease,
     RemoteConfig,
@@ -64,69 +68,154 @@ STOPPED_STATUSES = frozenset({"shutdown", "stopped"})
 GONE_STATUSES = frozenset({"released", "deleted"})
 BOOTING_STATUSES = frozenset({"creating", "created", "starting", "booting"})
 STOPPING_STATUSES = frozenset({"shutting_down", "stopping"})
+SAVING_STATUSES = frozenset({"saving", "saving_image", "creating_image", "image_saving"})
+IMAGE_IN_PROGRESS = frozenset({"saving", "creating", "building", "pending"})
+IMAGE_DONE = frozenset({"finished", "created", "active", "available", "normal", "success", ""})
+HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,253}[A-Za-z0-9])?$")
 
 
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
+def _scrub(text: str, token: str | None = None) -> str:
+    if token:
+        text = text.replace(token, "[REDACTED]")
+    return redact(text)
+
+
+def _win_kernel32() -> Any:
+    windll_cls = getattr(ctypes, "WinDLL", None)
+    if os.name != "nt" or windll_cls is None:
+        return None
+    k32 = windll_cls("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    k32.GetExitCodeProcess.restype = ctypes.c_int
+    k32.GetProcessTimes.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64),
+    ]
+    k32.GetProcessTimes.restype = ctypes.c_int
+    k32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    k32.TerminateProcess.restype = ctypes.c_int
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_int
+    return k32
+
+
+def _reap_child(pid: int) -> None:
+    waitpid = getattr(os, "waitpid", None)
+    wnohang = getattr(os, "WNOHANG", None)
+    if callable(waitpid) and wnohang is not None:
+        with suppress(ChildProcessError, OSError):
+            waitpid(pid, wnohang)
+
+
+def _process_birth(pid: int) -> int | None:
+    """Return OS process creation timestamp for PID-reuse verification, or None if not alive."""
+    if pid <= 1:
+        return None
     if os.name == "nt":
-        import ctypes
-
-        SYNCHRONIZE = 0x00100000
+        k32 = _win_kernel32()
+        if k32 is None:
+            return None
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        windll = getattr(ctypes, "windll", None)
-        if windll is None:
-            return False
-        kernel32 = windll.kernel32
-        handle = kernel32.OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
         if not handle:
-            return False
+            return None
         try:
-            code = ctypes.c_ulong(0)
-            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
-                return False
-            return code.value == 259  # STILL_ACTIVE
+            code = ctypes.c_uint32(0)
+            if not k32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 259:
+                return None
+            c_t, e_t, k_t, u_t = (
+                ctypes.c_uint64(0),
+                ctypes.c_uint64(0),
+                ctypes.c_uint64(0),
+                ctypes.c_uint64(0),
+            )
+            if not k32.GetProcessTimes(
+                handle, ctypes.byref(c_t), ctypes.byref(e_t), ctypes.byref(k_t), ctypes.byref(u_t)
+            ):
+                return None
+            return int(c_t.value)
         finally:
-            kernel32.CloseHandle(handle)
+            k32.CloseHandle(handle)
+    _reap_child(pid)
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        try:
+            raw = stat_path.read_text(encoding="utf-8", errors="replace")
+            after = raw.rsplit(")", 1)[1].split()
+            if not after or after[0] == "Z":
+                return None
+            return int(after[19])
+        except (OSError, IndexError, ValueError):
+            return None
     try:
         os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
+        return 0
+    except OSError:
+        return None
+
+
+def _pid_matches(pid: int, expected_birth: int | None) -> bool:
+    birth = _process_birth(pid)
+    if birth is None:
         return False
-    except PermissionError:
-        return True
+    return not (expected_birth is not None and birth != 0 and birth != expected_birth)
 
 
-def _terminate_pid(pid: int) -> None:
-    if pid <= 0 or not _pid_alive(pid):
+def _terminate_pid(pid: int, expected_birth: int | None = None) -> None:
+    if pid <= 1:
         return
     if os.name == "nt":
-        import ctypes
-
-        PROCESS_TERMINATE = 0x0001
-        windll = getattr(ctypes, "windll", None)
-        if windll is None:
+        k32 = _win_kernel32()
+        if k32 is None:
             return
-        kernel32 = windll.kernel32
-        handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
-        if handle:
-            try:
-                kernel32.TerminateProcess(handle, 1)
-            finally:
-                kernel32.CloseHandle(handle)
-        return
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except OSError:
-        return
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline and _pid_alive(pid):
-        time.sleep(0.05)
-    if _pid_alive(pid):
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        PROCESS_TERMINATE = 0x0001
+        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, 0, pid)
+        if not handle:
+            return
         try:
+            code = ctypes.c_uint32(0)
+            if not k32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 259:
+                return
+            if expected_birth is not None:
+                c_t, e_t, k_t, u_t = (
+                    ctypes.c_uint64(0),
+                    ctypes.c_uint64(0),
+                    ctypes.c_uint64(0),
+                    ctypes.c_uint64(0),
+                )
+                if (
+                    not k32.GetProcessTimes(
+                        handle,
+                        ctypes.byref(c_t),
+                        ctypes.byref(e_t),
+                        ctypes.byref(k_t),
+                        ctypes.byref(u_t),
+                    )
+                    or int(c_t.value) != expected_birth
+                ):
+                    return
+            k32.TerminateProcess(handle, 1)
+        finally:
+            k32.CloseHandle(handle)
+        return
+    if not _pid_matches(pid, expected_birth):
+        return
+    with suppress(OSError):
+        os.kill(pid, signal.SIGTERM)
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline and _pid_matches(pid, expected_birth):
+        _reap_child(pid)
+        time.sleep(0.05)
+    if _pid_matches(pid, expected_birth):
+        with suppress(OSError):
             os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
-        except OSError:
-            pass
+        _reap_child(pid)
 
 
 def _extract_loopback_ports(access_plan: Json) -> tuple[int, ...]:
@@ -142,7 +231,11 @@ def _extract_loopback_ports(access_plan: Json) -> tuple[int, ...]:
                 urls.append(uri)
         for raw_url in urls:
             u = urlsplit(raw_url)
-            if u.hostname in ("127.0.0.1", "localhost") and u.port is not None:
+            if (
+                u.hostname in ("127.0.0.1", "localhost", "::1")
+                and u.port is not None
+                and 1 <= u.port <= 65535
+            ):
                 ports.add(u.port)
     return tuple(sorted(ports))
 
@@ -150,15 +243,37 @@ def _extract_loopback_ports(access_plan: Json) -> tuple[int, ...]:
 def _parse_ssh_endpoint(data: Json) -> tuple[str, int] | None:
     host = data.get("proxy_host") or data.get("ssh_host")
     port = data.get("ssh_port")
-    if isinstance(host, str) and host and isinstance(port, int) and port > 0:
-        return host, port
+    parsed_port: int | None = None
+    if type(port) is int and 1 <= port <= 65535:
+        parsed_port = port
+    elif isinstance(port, str) and port.isdigit() and 1 <= int(port) <= 65535:
+        parsed_port = int(port)
+    if isinstance(host, str) and HOST_RE.fullmatch(host) and parsed_port is not None:
+        return host, parsed_port
     ssh_cmd = data.get("ssh_command")
     if isinstance(ssh_cmd, str):
         m_port = re.search(r"-p\s+(\d+)", ssh_cmd)
         m_host = re.search(r"root@([A-Za-z0-9._-]+)", ssh_cmd)
         if m_port and m_host:
-            return m_host.group(1), int(m_port.group(1))
+            h, p = m_host.group(1), int(m_port.group(1))
+            if HOST_RE.fullmatch(h) and 1 <= p <= 65535:
+                return h, p
     return None
+
+
+def _row_uuid(row: Json) -> str:
+    return str(row.get("instance_uuid") or row.get("uuid") or "")
+
+
+def _row_name(row: Json) -> str:
+    return str(row.get("name") or row.get("instance_name") or "")
+
+
+def _is_managed_row(row: Json, did: str | None = None) -> bool:
+    name = _row_name(row)
+    if not re.fullmatch(r"orch-[\w-]+", name):
+        return False
+    return did is None or name == "orch-" + did
 
 
 def _normalize_shapes(
@@ -190,7 +305,6 @@ class AutoDLAdapter(DetachedLease):
     """Manage AutoDL Container Instance Pro leases over OpenAPI + SSH."""
 
     lazy_storage_bind: bool = True
-    pending_verify_timeout_s: float = 180.0
 
     def __init__(
         self,
@@ -236,11 +350,14 @@ class AutoDLAdapter(DetachedLease):
             raise ValueError("invalid AutoDL image_uuid, cuda_v_from, or expand_system_disk_by_gb")
         if ready_timeout_s <= 0 or save_image_timeout_s <= 0:
             raise ValueError("invalid AutoDL timeouts")
+        parsed_api = urlsplit(api_base)
+        if parsed_api.scheme != "https" and parsed_api.hostname not in ("127.0.0.1", "localhost", "::1"):
+            raise ValueError("AutoDL api_base must use https://")
         self.root = root
         self.runner = runner
         self.token_file = token_file
         self.token_env = token_env
-        self.image_uuid = image_uuid
+        self.image_uuid = image_uuid.strip()
         self.cuda_v_from = int(cuda_v_from)
         self.expand_system_disk_by_gb = int(expand_system_disk_by_gb)
         self.data_center_list = tuple(data_center_list)
@@ -269,23 +386,27 @@ class AutoDLAdapter(DetachedLease):
         self.ready_timeout_s = ready_timeout_s
         self.save_image_timeout_s = save_image_timeout_s
         self.create_timeout_s = ready_timeout_s + startup_timeout_s
+        self.pending_verify_timeout_s = max(ready_timeout_s + 30.0, 330.0)
         self.usage_cache_ttl_s = max(0.0, float(usage_cache_ttl_s))
         self._api_client = api_client
         self._tunnel_launcher = tunnel_launcher
         self._balance_cache: tuple[float | None, float] | None = None
+        self._tunnel_procs: dict[str, subprocess.Popen[bytes]] = {}
 
     def _token(self) -> str:
         if self.token_file:
             p = Path(self.token_file).expanduser()
             if not p.is_file():
                 raise ProviderAuthError(f"AutoDL token file not found: {p}")
-            tok = p.read_text(encoding="utf-8").strip()
-            if tok:
-                return tok
-            raise ProviderAuthError("AutoDL token file is empty")
-        tok = os.environ.get(self.token_env, "").strip()
-        if not tok:
-            raise ProviderAuthError(f"AutoDL token missing (set token_file or env {self.token_env})")
+            tok = p.read_text(encoding="utf-8-sig").strip()
+            if not tok:
+                raise ProviderAuthError("AutoDL token file is empty")
+        else:
+            tok = os.environ.get(self.token_env, "").strip()
+            if not tok:
+                raise ProviderAuthError(f"AutoDL token missing (set token_file or env {self.token_env})")
+        if not all(0x21 <= ord(ch) <= 0x7E for ch in tok):
+            raise ProviderAuthError("AutoDL token contains invalid whitespace or control characters")
         return tok
 
     def _api(
@@ -297,6 +418,7 @@ class AutoDLAdapter(DetachedLease):
         timeout: float | None = None,
     ) -> Json:
         eff_timeout = timeout if timeout is not None else min(self.control_timeout_s, 30.0)
+        token: str | None = None
         if self._api_client is not None:
             payload = self._api_client(method, path, body, eff_timeout)
         else:
@@ -322,27 +444,36 @@ class AutoDLAdapter(DetachedLease):
             except OSError as exc:
                 if getattr(exc, "errno", None) in (401, 403):
                     raise ProviderAuthError("AutoDL API authentication rejected") from exc
-                raise
+                raise OSError(_scrub(str(exc), token)[:240]) from exc
+            except (http.client.HTTPException, ValueError) as exc:
+                raise OSError(
+                    _scrub(f"AutoDL API transport error: {type(exc).__name__}: {exc}", token)[:240]
+                ) from exc
         if not isinstance(payload, dict):
             raise OSError("unexpected AutoDL API response")
         code = str(payload.get("code") or "")
         if code != "Success":
             msg = str(payload.get("msg") or "")
-            self._raise_api_error(code, msg)
+            self._raise_api_error(code, msg, token=token)
         return payload
 
     @staticmethod
-    def _raise_api_error(code: str, msg: str) -> None:
-        combined = f"{code}: {msg}" if msg else code
+    def _is_not_found_error(exc: BaseException) -> bool:
+        low = str(exc).lower()
+        return any(k in low for k in ("instancenotfound", "not found", "实例不存在", "已释放", "不存在"))
+
+    @staticmethod
+    def _raise_api_error(code: str, msg: str, *, token: str | None = None) -> None:
+        combined = _scrub(f"{code}: {msg}" if msg else code, token)[:240]
         low = combined.lower()
         if code in ("AuthorizeFailed", "Unauthorized", "InvalidToken") or any(
             k in low for k in ("unauthorized", "invalid token", "实名认证", "token无效", "认证失败")
         ):
-            raise ProviderAuthError(redact(combined)[:240])
+            raise ProviderAuthError(combined)
         if code == "InsufficientBalance" or any(
             k in low for k in ("insufficient balance", "余额不足", "欠费")
         ):
-            raise BalanceBelowFloor(redact(combined)[:240])
+            raise BalanceBelowFloor(combined)
         if any(
             k in low
             for k in (
@@ -358,17 +489,17 @@ class AutoDLAdapter(DetachedLease):
                 "capacity",
             )
         ):
-            raise CapacityBusy(redact(combined)[:240], subcode="POOL_EMPTY")
+            raise CapacityBusy(combined, subcode="POOL_EMPTY")
         if code == "InvalidParameter":
-            raise OrchError(redact(combined)[:240])
-        raise OSError(redact(combined)[:240])
+            raise OrchError(combined)
+        raise OSError(combined)
 
     def balance(self) -> float | None:
         data = self._api("POST", "/api/v1/dev/wallet/balance", {}).get("data")
         if not isinstance(data, dict):
             return None
         assets = data.get("assets")
-        if isinstance(assets, (int, float)):
+        if isinstance(assets, (int, float)) and not isinstance(assets, bool):
             return round(float(assets) / 1000.0, 4)
         return None
 
@@ -414,17 +545,19 @@ class AutoDLAdapter(DetachedLease):
     def list_instances(self) -> list[Json]:
         items: list[Json] = []
         page = 1
+        page_size = 50
         while page <= 50:
             res = self._api(
                 "POST",
                 "/api/v1/dev/instance/pro/list",
-                {"page_index": page, "page_size": 50},
+                {"page_index": page, "page_size": page_size},
             )
             data = res.get("data") or {}
             rows = data.get("list") or []
             if isinstance(rows, list):
                 items.extend(r for r in rows if isinstance(r, dict))
-            max_page = int(data.get("max_page") or 1)
+            total = int(data.get("result_total") or 0)
+            max_page = int(data.get("max_page") or (math.ceil(total / page_size) if total > 0 else 1))
             if page >= max_page or not rows:
                 break
             page += 1
@@ -433,17 +566,19 @@ class AutoDLAdapter(DetachedLease):
     def list_private_images(self) -> list[Json]:
         items: list[Json] = []
         page = 1
+        page_size = 50
         while page <= 50:
             res = self._api(
                 "POST",
                 "/api/v1/dev/image/private/list",
-                {"page_index": page, "page_size": 50},
+                {"page_index": page, "page_size": page_size},
             )
             data = res.get("data") or {}
             rows = data.get("list") or []
             if isinstance(rows, list):
                 items.extend(r for r in rows if isinstance(r, dict))
-            max_page = int(data.get("max_page") or 1)
+            total = int(data.get("result_total") or 0)
+            max_page = int(data.get("max_page") or (math.ceil(total / page_size) if total > 0 else 1))
             if page >= max_page or not rows:
                 break
             page += 1
@@ -458,24 +593,34 @@ class AutoDLAdapter(DetachedLease):
         data = res.get("data")
         return data if isinstance(data, dict) else {}
 
-    def _find_instance_for_did(self, did: str) -> Json | None:
-        target_name = "orch-" + did
+    def _find_instances_for_did(self, did: str) -> list[Json]:
+        """Return all managed non-gone instances belonging to `orch-<did>`."""
         d = lease(self.root, did)
         known_uuids = {
             p.read_text(encoding="utf-8").strip() for p in d.glob("*/instance_uuid") if p.is_file()
         } - {""}
+        matches: list[Json] = []
         for row in self.list_instances():
-            uid = str(row.get("instance_uuid") or "")
-            name = str(row.get("name") or row.get("instance_name") or "")
-            if (uid and uid in known_uuids) or name == target_name:
-                return row
-        return None
+            if not _is_managed_row(row, did):
+                continue
+            st = str(row.get("status") or "").lower()
+            if st in GONE_STATUSES:
+                continue
+            uid = _row_uuid(row)
+            if (uid and uid in known_uuids) or _row_name(row) == "orch-" + did:
+                matches.append(row)
+        return matches
 
-    def _ssh_base_args(self, host: str, port: int) -> list[str]:
+    def _ssh_base_args(self, d: Path, host: str, port: int) -> list[str]:
+        if not HOST_RE.fullmatch(host) or not 1 <= port <= 65535:
+            raise ValueError("invalid AutoDL SSH endpoint")
+        kh = (d / "known_hosts").resolve().as_posix()
         args = [
             *self.remote.ssh(*self.ssh_args),
             "-o",
             "StrictHostKeyChecking=accept-new",
+            "-o",
+            f"UserKnownHostsFile={kh}",
             "-p",
             str(port),
         ]
@@ -491,75 +636,131 @@ class AutoDLAdapter(DetachedLease):
         info = json.loads(endpoints[-1].read_text(encoding="utf-8"))
         host = str(info["host"])
         port = int(info["port"])
-        return self._ssh_base_args(host, port), "root@" + host
+        return self._ssh_base_args(d, host, port), "root@" + host
 
-    def _ensure_tunnel(self, d: Path, host: str, port: int, tunnel_ports: tuple[int, ...]) -> None:
-        if not tunnel_ports:
-            return
-        meta_path = d / "tunnel_ports.json"
-        pid_path = d / "tunnel.pid"
-        write_marker(
-            meta_path,
-            json.dumps({"host": host, "port": port, "ports": list(tunnel_ports)}),
-        )
-        if pid_path.is_file():
+    def _read_tunnel_meta(self, d: Path) -> Json | None:
+        p = d / "tunnel.json"
+        if not p.is_file():
+            return None
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    def _stop_tunnel_locked(self, d: Path) -> None:
+        proc = self._tunnel_procs.pop(d.name, None)
+        if proc is not None and proc.poll() is None:
+            with suppress(OSError):
+                proc.terminate()
             try:
-                old_pid = int(pid_path.read_text(encoding="utf-8").strip())
-                if _pid_alive(old_pid):
-                    return
-            except ValueError:
-                pass
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                with suppress(OSError):
+                    proc.kill()
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    proc.wait(timeout=1.0)
+        meta = self._read_tunnel_meta(d)
+        if meta is not None:
+            pid = meta.get("pid")
+            birth = meta.get("birth")
+            if type(pid) is int:
+                _terminate_pid(pid, int(birth) if type(birth) is int else None)
+        (d / "tunnel.json").unlink(missing_ok=True)
+
+    def _ensure_tunnel_locked(
+        self, d: Path, host: str, port: int, tunnel_ports: tuple[int, ...]
+    ) -> None:
+        if not tunnel_ports or (d / "release").exists() or (d / "released").exists():
+            return
+        existing = self._read_tunnel_meta(d)
+        desired_ports = tuple(sorted(set(tunnel_ports)))
+        if existing is not None:
+            old_pid = existing.get("pid")
+            old_birth = existing.get("birth")
+            old_host = str(existing.get("host") or "")
+            old_port = int(existing.get("port") or 0)
+            old_ports = tuple(sorted(int(p) for p in existing.get("ports", ())))
+            if (
+                type(old_pid) is int
+                and old_host == host
+                and old_port == port
+                and set(desired_ports) <= set(old_ports)
+                and _pid_matches(old_pid, int(old_birth) if type(old_birth) is int else None)
+            ):
+                return
+            if old_host == host and old_port == port:
+                desired_ports = tuple(sorted(set(old_ports) | set(desired_ports)))
+            self._stop_tunnel_locked(d)
+
         cmd = [
-            *self._ssh_base_args(host, port),
+            *self._ssh_base_args(d, host, port),
             "-N",
             "-o",
             "ExitOnForwardFailure=yes",
             *self.remote.keepalive(),
         ]
-        for lp in tunnel_ports:
+        for lp in desired_ports:
             cmd.extend(["-R", f"127.0.0.1:{lp}:127.0.0.1:{lp}"])
-        cmd.append("root@" + host)
+        cmd.extend(["--", "root@" + host])
+
+        sub_env = {k: v for k, v in os.environ.items() if k != self.token_env}
         if self._tunnel_launcher is not None:
             proc = self._tunnel_launcher(cmd)
         else:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            )
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                start_new_session=True,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                env=sub_env,
+                start_new_session=(os.name != "nt"),
+                creationflags=flags if os.name == "nt" else 0,
             )
         time.sleep(0.3)
         if proc.poll() is not None:
             raise OSError(f"AutoDL SSH reverse tunnel exited immediately (rc={proc.returncode})")
-        write_marker(pid_path, str(proc.pid))
+        self._tunnel_procs[d.name] = proc
+        birth = _process_birth(proc.pid)
+        write_marker(
+            d / "tunnel.json",
+            json.dumps(
+                {
+                    "pid": proc.pid,
+                    "birth": birth,
+                    "host": host,
+                    "port": port,
+                    "ports": list(desired_ports),
+                }
+            ),
+        )
 
-    def _stop_tunnel(self, d: Path) -> None:
-        pid_path = d / "tunnel.pid"
-        if pid_path.is_file():
-            try:
-                pid = int(pid_path.read_text(encoding="utf-8").strip())
-                _terminate_pid(pid)
-            except ValueError:
-                pass
-            pid_path.unlink(missing_ok=True)
-        (d / "tunnel_ports.json").unlink(missing_ok=True)
+    def _ensure_tunnel(self, d: Path, host: str, port: int, tunnel_ports: tuple[int, ...]) -> None:
+        with slot_lock(d):
+            self._ensure_tunnel_locked(d, host, port, tunnel_ports)
 
     def _maybe_heal_tunnel(self, d: Path) -> None:
-        meta_path = d / "tunnel_ports.json"
-        if not meta_path.is_file():
+        if not (d / "tunnel.json").is_file():
             return
-        with suppress(Exception):
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        with suppress(Exception), slot_lock(d):
+            if (d / "release").exists() or (d / "released").exists():
+                return
+            meta = self._read_tunnel_meta(d)
+            if meta is None:
+                return
             ports = tuple(int(p) for p in meta.get("ports", ()))
-            host = str(meta["host"])
-            port = int(meta["port"])
-            if ports:
-                self._ensure_tunnel(d, host, port, ports)
+            host = str(meta.get("host") or "")
+            port = int(meta.get("port") or 0)
+            if ports and host and port:
+                self._ensure_tunnel_locked(d, host, port, ports)
 
-    def _wait_ready(self, instance_uuid: str, deadline: float) -> tuple[str, int, Json]:
+    def _wait_ready(self, d: Path, instance_uuid: str, deadline: float) -> tuple[str, int, Json]:
         while True:
+            if (d / "release").exists():
+                raise PendingVerify(instance_uuid, detail="release requested while waiting for boot")
             snap = self._instance_snapshot(instance_uuid)
             status = str(snap.get("status") or "").lower()
             if status == "running":
@@ -570,7 +771,8 @@ class AutoDLAdapter(DetachedLease):
                 raise CapacityUnavailable(f"AutoDL instance entered terminal status: {status}")
             if time.time() >= deadline:
                 raise PendingVerify(
-                    instance_uuid, detail=f"AutoDL instance not ready before deadline (status={status})"
+                    instance_uuid,
+                    detail=f"AutoDL instance not ready before deadline (status={status})",
                 )
             time.sleep(min(3.0, max(0.2, deadline - time.time())))
 
@@ -610,13 +812,28 @@ class AutoDLAdapter(DetachedLease):
                     raise CapacityUnavailable("AutoDL endpoint missing for reuse")
                 ep_data = json.loads(prev_ep.read_text(encoding="utf-8"))
                 instance_uuid = str(ep_data["instance_uuid"])
-                host = str(ep_data["host"])
-                port = int(ep_data["port"])
+                prev_image = str(ep_data.get("image_uuid") or "")
+                want_image = (spec.task.image_uuid or self.image_uuid).strip()
+                if prev_image and want_image and prev_image != want_image:
+                    raise CapacityUnavailable(
+                        f"AutoDL warm instance image mismatch ({prev_image} != {want_image})"
+                    )
                 snap = self._instance_snapshot(instance_uuid)
                 if str(snap.get("status") or "").lower() != "running":
                     raise CapacityUnavailable("AutoDL instance not running")
+                fresh_ep = _parse_ssh_endpoint(snap)
+                if fresh_ep is not None:
+                    host, port = fresh_ep
+                else:
+                    host, port = str(ep_data["host"]), int(ep_data["port"])
+                updated_ep = {
+                    "host": host,
+                    "port": port,
+                    "instance_uuid": instance_uuid,
+                    "image_uuid": prev_image or want_image,
+                }
                 write_marker(slot / "instance_uuid", instance_uuid)
-                write_marker(slot / "endpoint", json.dumps(ep_data))
+                write_marker(slot / "endpoint", json.dumps(updated_ep))
                 if (
                     not (previous / "aborted").exists()
                     and self.state(previous, deadline=min(create_by, stop_by)) != "finished"
@@ -631,12 +848,15 @@ class AutoDLAdapter(DetachedLease):
                 (slot / "pending").unlink(missing_ok=True)
                 raise
         elif new:
+            if (d / "release").exists() or time.time() >= min(create_by, stop_by):
+                (slot / "pending").unlink(missing_ok=True)
+                raise CapacityUnavailable("lease released or deadline expired before create")
             model = spec.offer.hardware
             if model not in self.shapes:
                 (slot / "pending").unlink(missing_ok=True)
                 raise CapacityUnavailable(f"unknown AutoDL hardware: {model}")
             gpu_spec_uuid, gpu_count, _, _, _ = self.shapes[model]
-            image_uuid = spec.task.image_uuid or self.image_uuid
+            image_uuid = (spec.task.image_uuid or self.image_uuid).strip()
             body: Json = {
                 "gpu_spec_uuid": gpu_spec_uuid,
                 "req_gpu_amount": gpu_count,
@@ -647,17 +867,18 @@ class AutoDLAdapter(DetachedLease):
             }
             if self.data_center_list:
                 body["data_center_list"] = list(self.data_center_list)
+            create_timeout = min(self.control_timeout_s, max(1.0, min(create_by, stop_by) - time.time()))
             try:
-                res = self._api("POST", "/api/v1/dev/instance/pro/create", body)
+                res = self._api("POST", "/api/v1/dev/instance/pro/create", body, timeout=create_timeout)
                 data = res.get("data")
                 if isinstance(data, str) and data:
                     instance_uuid = data
-                elif isinstance(data, dict) and data.get("instance_uuid"):
-                    instance_uuid = str(data["instance_uuid"])
+                elif isinstance(data, dict) and (data.get("instance_uuid") or data.get("uuid")):
+                    instance_uuid = str(data.get("instance_uuid") or data.get("uuid"))
                 else:
                     raise OSError("AutoDL create did not return instance_uuid")
                 write_marker(slot / "instance_uuid", instance_uuid)
-            except (CapacityBusy, BalanceBelowFloor, ProviderAuthError):
+            except (CapacityBusy, BalanceBelowFloor, ProviderAuthError, OrchError):
                 (slot / "rejected").touch()
                 (slot / "pending").unlink(missing_ok=True)
                 raise
@@ -668,10 +889,17 @@ class AutoDLAdapter(DetachedLease):
                 ) from exc
             ready_deadline = min(create_by, stop_by, time.time() + self.ready_timeout_s)
             try:
-                host, port, _ = self._wait_ready(instance_uuid, ready_deadline)
+                host, port, _ = self._wait_ready(d, instance_uuid, ready_deadline)
                 write_marker(
                     slot / "endpoint",
-                    json.dumps({"host": host, "port": port, "instance_uuid": instance_uuid}),
+                    json.dumps(
+                        {
+                            "host": host,
+                            "port": port,
+                            "instance_uuid": instance_uuid,
+                            "image_uuid": image_uuid,
+                        }
+                    ),
                 )
             except PendingVerify:
                 (slot / "uncertain").touch()
@@ -700,16 +928,24 @@ class AutoDLAdapter(DetachedLease):
                     ) from exc
             tunnel_ports = _extract_loopback_ports(spec.access_plan)
             if tunnel_ports:
-                try:
-                    self._ensure_tunnel(d, host, port, tunnel_ports)
-                except OSError as exc:
+                tunnel_err: Exception | None = None
+                for t_attempt in range(2):
+                    try:
+                        self._ensure_tunnel(d, host, port, tunnel_ports)
+                        tunnel_err = None
+                        break
+                    except OSError as exc:
+                        tunnel_err = exc
+                        if t_attempt == 0 and time.time() + 5 < min(create_by, stop_by):
+                            time.sleep(2.0)
+                if tunnel_err is not None:
                     (slot / "uncertain").touch()
                     if gen == 1:
                         self.release(did, instance_uuid)
                     raise PendingVerify(
                         instance_uuid or did,
-                        detail=redact(f"SSH reverse tunnel failed: {exc}")[:512],
-                    ) from exc
+                        detail=redact(f"SSH reverse tunnel failed: {tunnel_err}")[:512],
+                    ) from tunnel_err
             failure: Exception | None = None
             if not (slot.parent / "release").exists() and time.time() < stop_by:
                 # Allow 1 short retry for SSHD warm-up right after instance reports running.
@@ -758,59 +994,78 @@ class AutoDLAdapter(DetachedLease):
         deep: bool = False,
     ) -> HealthResult:
         try:
-            row = self._find_instance_for_did(device_lease_id)
-            if not row or str(row.get("status") or "").lower() != "running":
+            rows = self._find_instances_for_did(device_lease_id)
+            if not any(str(r.get("status") or "").lower() == "running" for r in rows):
                 return HealthResult(False, "UNREACHABLE", checked_at=time.time())
-            return super().health_check(
-                device_lease_id,
-                hardware=hardware,
-                min_free_disk_gb=min_free_disk_gb,
-                deep=deep,
-                deadline=deadline,
+            gpu_count = self.shapes[hardware][1] if hardware in self.shapes else None
+            probe_hw = "gpu" if hardware and hardware.lower() != "cpu" else hardware
+            probe_gpus = tuple(range(gpu_count)) if gpu_count and probe_hw == "gpu" else None
+            src = health.source(
+                f"{self.remote.remote_root}/{device_lease_id}", probe_hw, probe_gpus, deep
             )
+            out = self.execute(
+                device_lease_id,
+                src,
+                retry=True,
+                deadline=min(time.time() + 20, deadline or float("inf")),
+            )
+            return health.result(out, min_free_disk_gb)
         except Exception:  # noqa: BLE001 - unknown health
             return HealthResult(False, "UNREACHABLE", checked_at=time.time())
 
     def inspect(self, device_lease_id: str | None = None) -> list[InspectResult]:
         known = slots(self.root, device_lease_id)
         remote_rows = self.list_instances()
+        terminal_statuses = GONE_STATUSES | (
+            STOPPED_STATUSES if self.release_mode == "stop" else frozenset()
+        )
         by_did: dict[str, Json] = {}
         by_uuid: dict[str, Json] = {}
         for row in remote_rows:
-            uid = str(row.get("instance_uuid") or "")
-            name = str(row.get("name") or row.get("instance_name") or "")
-            if uid:
+            if not _is_managed_row(row):
+                continue
+            uid = _row_uuid(row)
+            name = _row_name(row)
+            st = str(row.get("status") or "").lower()
+            if uid and (uid not in by_uuid or st not in GONE_STATUSES):
                 by_uuid[uid] = row
-            if re.fullmatch(r"orch-[\w-]+", name):
-                by_did[name[5:]] = row
+            did_key = name[5:]
+            if did_key not in by_did or st not in GONE_STATUSES:
+                by_did[did_key] = row
         balance = self.snapshot()
         rows: list[InspectResult] = []
         known_dids = {s.parent.name for s in known}
-        if device_lease_id is None:
-            for did, r in by_did.items():
-                if did not in known_dids:
-                    st = str(r.get("status") or "").lower()
-                    if st not in GONE_STATUSES:
-                        rows.append(
-                            InspectResult(
-                                did,
-                                str(r.get("instance_uuid") or ("orch-" + did)),
-                                "running" if st == "running" else "queued",
-                                balance=balance,
-                            )
-                        )
+        extra_dids = (
+            [did for did in by_did if did not in known_dids]
+            if device_lease_id is None
+            else (
+                [device_lease_id]
+                if device_lease_id in by_did and device_lease_id not in known_dids
+                else []
+            )
+        )
+        for did in extra_dids:
+            r = by_did[did]
+            st = str(r.get("status") or "").lower()
+            if st not in terminal_statuses:
+                rows.append(
+                    InspectResult(
+                        did,
+                        _row_uuid(r) or ("orch-" + did),
+                        "running" if st == "running" else "queued",
+                        balance=balance,
+                    )
+                )
         for slot in known:
             did = slot.parent.name
             uid_file = slot / "instance_uuid"
             uid = uid_file.read_text(encoding="utf-8").strip() if uid_file.is_file() else ""
             remote = by_uuid.get(uid) if uid else None
+            if remote is not None and not _is_managed_row(remote, did):
+                remote = None
             if remote is None:
                 remote = by_did.get(did)
-            backend_ref = (
-                str(remote.get("instance_uuid"))
-                if remote and remote.get("instance_uuid")
-                else uid or ("orch-" + did)
-            )
+            backend_ref = _row_uuid(remote) if remote and _row_uuid(remote) else uid or ("orch-" + did)
             remote_status = str(remote.get("status") or "").lower() if remote else ""
             if (
                 remote is None
@@ -833,6 +1088,13 @@ class AutoDLAdapter(DetachedLease):
             elif remote_status == "running":
                 self._maybe_heal_tunnel(slot.parent)
                 if (
+                    not (slot / "active").exists()
+                    and (slot / "uncertain").exists()
+                    and int(slot.name) == 1
+                    and not (slot / "endpoint").is_file()
+                ):
+                    status = "lost"
+                elif (
                     not (slot / "active").exists()
                     and not (slot / "uncertain").exists()
                     and pending(slot)
@@ -862,52 +1124,127 @@ class AutoDLAdapter(DetachedLease):
             )
         return rows
 
+    def _find_saved_image_status(
+        self, image_uuid: str, image_name: str, before_uuids: set[str]
+    ) -> tuple[str | None, str | None]:
+        """Return (matched_uuid, normalized_status) from private image list."""
+        for img in self.list_private_images():
+            uid = str(img.get("image_uuid") or "")
+            name = str(img.get("image_name") or img.get("name") or "")
+            if image_uuid and uid == image_uuid:
+                return uid, str(img.get("status") or "").lower()
+            if not image_uuid and uid and uid not in before_uuids and name == image_name:
+                return uid, str(img.get("status") or "").lower()
+        return None, None
+
     def save_image(self, device_lease_id: str, image_name: str) -> str:
         """Safely power off the instance, save its system disk as a private image, and wait until finished."""
-        if not image_name.strip():
+        clean_name = image_name.strip()
+        if not clean_name:
             raise OrchError("image_name must be non-empty")
-        row = self._find_instance_for_did(device_lease_id)
-        if not row or not row.get("instance_uuid"):
-            raise OrchError(f"AutoDL instance not found for {device_lease_id}")
-        instance_uuid = str(row["instance_uuid"])
-        status = str(row.get("status") or "").lower()
-        # Step 1: Ensure powered off before saving image.
-        if status not in STOPPED_STATUSES:
-            self._api("POST", "/api/v1/dev/instance/pro/power_off", {"instance_uuid": instance_uuid})
-            stop_deadline = time.time() + 120.0
+        d = lease(self.root, device_lease_id)
+        save_marker = d / "saving_image.json"
+        with slot_lock(d):
+            self._stop_tunnel_locked(d)
+            rows = self._find_instances_for_did(device_lease_id)
+            if not rows or not _row_uuid(rows[0]):
+                raise OrchError(f"AutoDL instance not found for {device_lease_id}")
+            instance_uuid = _row_uuid(rows[0])
+            status = str(rows[0].get("status") or "").lower()
+            save_deadline = time.time() + self.save_image_timeout_s
+            write_marker(
+                save_marker,
+                json.dumps(
+                    {
+                        "instance_uuid": instance_uuid,
+                        "image_uuid": "",
+                        "image_name": clean_name,
+                        "deadline": save_deadline,
+                    }
+                ),
+            )
+        try:
+            # Step 1: Ensure powered off before saving image.
+            if status not in STOPPED_STATUSES:
+                if status not in STOPPING_STATUSES:
+                    self._api(
+                        "POST",
+                        "/api/v1/dev/instance/pro/power_off",
+                        {"instance_uuid": instance_uuid},
+                    )
+                stop_deadline = time.time() + 120.0
+                while True:
+                    try:
+                        snap = self._instance_snapshot(instance_uuid)
+                        status = str(snap.get("status") or "").lower()
+                    except OSError:
+                        status = ""
+                    if status in STOPPED_STATUSES:
+                        break
+                    if status in GONE_STATUSES:
+                        raise OrchError(
+                            f"AutoDL instance already gone before save_image: {instance_uuid}"
+                        )
+                    if time.time() >= stop_deadline:
+                        raise TimeoutError(
+                            f"AutoDL instance did not power off before save_image: {status}"
+                        )
+                    time.sleep(2.0)
+
+            # Step 2: Snapshot existing private images and request image save.
+            before_uuids = {
+                str(i.get("image_uuid") or "") for i in self.list_private_images() if i.get("image_uuid")
+            }
+            res = self._api(
+                "POST",
+                "/api/v1/dev/instance/pro/image/save",
+                {"instance_uuid": instance_uuid, "image_name": clean_name},
+            )
+            data = res.get("data")
+            image_uuid = ""
+            if isinstance(data, dict) and data.get("image_uuid"):
+                image_uuid = str(data["image_uuid"])
+            elif isinstance(data, str) and data:
+                image_uuid = data
+            with slot_lock(d):
+                write_marker(
+                    save_marker,
+                    json.dumps(
+                        {
+                            "instance_uuid": instance_uuid,
+                            "image_uuid": image_uuid,
+                            "image_name": clean_name,
+                            "deadline": save_deadline,
+                        }
+                    ),
+                )
+
+            # Step 3: Poll instance status & private images list until finished.
             while True:
-                snap = self._instance_snapshot(instance_uuid)
-                status = str(snap.get("status") or "").lower()
-                if status in STOPPED_STATUSES:
-                    break
-                if status in GONE_STATUSES:
-                    raise OrchError(f"AutoDL instance already gone before save_image: {instance_uuid}")
-                if time.time() >= stop_deadline:
-                    raise TimeoutError(f"AutoDL instance did not power off before save_image: {status}")
-                time.sleep(2.0)
-        # Step 2: Request image save.
-        res = self._api(
-            "POST",
-            "/api/v1/dev/instance/pro/image/save",
-            {"instance_uuid": instance_uuid, "image_name": image_name.strip()},
-        )
-        data = res.get("data")
-        image_uuid = str(data.get("image_uuid") or "") if isinstance(data, dict) else ""
-        if not image_uuid:
-            raise OSError("AutoDL image/save did not return image_uuid")
-        # Step 3: Poll private images list until finished.
-        save_deadline = time.time() + self.save_image_timeout_s
-        while True:
-            for img in self.list_private_images():
-                if str(img.get("image_uuid") or "") == image_uuid:
-                    img_status = str(img.get("status") or "").lower()
-                    if img_status == "finished":
-                        return image_uuid
-                    if img_status in ("failed", "error"):
-                        raise OrchError(f"AutoDL save_image failed for {image_uuid}: {img_status}")
-            if time.time() >= save_deadline:
-                raise TimeoutError(f"AutoDL save_image timed out waiting for {image_uuid}")
-            time.sleep(3.0)
+                inst_status = ""
+                with suppress(OSError):
+                    inst_status = str(self._instance_snapshot(instance_uuid).get("status") or "").lower()
+                if inst_status not in SAVING_STATUSES:
+                    with suppress(OSError):
+                        matched_uid, img_status = self._find_saved_image_status(
+                            image_uuid, clean_name, before_uuids
+                        )
+                        if matched_uid:
+                            image_uuid = matched_uid
+                            if img_status in ("failed", "error"):
+                                raise OrchError(
+                                    f"AutoDL save_image failed for {image_uuid}: {img_status}"
+                                )
+                            if img_status in IMAGE_DONE:
+                                return image_uuid
+                if time.time() >= save_deadline:
+                    raise TimeoutError(
+                        f"AutoDL save_image timed out waiting for {image_uuid or clean_name}"
+                    )
+                time.sleep(3.0)
+        finally:
+            with slot_lock(d):
+                save_marker.unlink(missing_ok=True)
 
     def release(self, device_lease_id: str, backend_ref: str | None = None) -> ReleaseResult:
         did = device_lease_id
@@ -918,11 +1255,91 @@ class AutoDLAdapter(DetachedLease):
             except (OSError, subprocess.SubprocessError, OrchError) as exc:
                 return ReleaseResult(False, warning=redact(f"AutoDL release error: {exc}")[:240])
 
+    def _release_one_instance(self, did: str, instance_uuid: str, status: str) -> str | None:
+        """Power off (and optionally destroy) one managed instance. Return warning string on failure."""
+        if status in GONE_STATUSES:
+            return None
+        if status in SAVING_STATUSES:
+            return f"AutoDL instance {instance_uuid} still saving image"
+
+        # Stage 1: Power off if not already stopped or releasing.
+        if status not in STOPPED_STATUSES and status != "releasing":
+            if status not in STOPPING_STATUSES:
+                try:
+                    self._api(
+                        "POST",
+                        "/api/v1/dev/instance/pro/power_off",
+                        {"instance_uuid": instance_uuid},
+                    )
+                except OSError as exc:
+                    if self._is_not_found_error(exc):
+                        return None
+                    raise
+            stop_deadline = time.time() + 60.0
+            while True:
+                try:
+                    snap = self._instance_snapshot(instance_uuid)
+                    status = str(snap.get("status") or "").lower()
+                except OSError as exc:
+                    if self._is_not_found_error(exc):
+                        return None
+                    raise
+                if status in STOPPED_STATUSES or status in GONE_STATUSES:
+                    break
+                if time.time() >= stop_deadline:
+                    return f"AutoDL power_off not confirmed (status={status})"
+                time.sleep(2.0)
+
+        if self.release_mode == "stop" or status in GONE_STATUSES:
+            return None
+
+        # Stage 2: Release (destroy) instance and poll until disappeared/gone.
+        if status != "releasing":
+            try:
+                self._api(
+                    "POST",
+                    "/api/v1/dev/instance/pro/release",
+                    {"instance_uuid": instance_uuid},
+                )
+            except OSError as exc:
+                if self._is_not_found_error(exc):
+                    return None
+                raise
+        rel_deadline = time.time() + 30.0
+        while True:
+            try:
+                snap = self._instance_snapshot(instance_uuid)
+                status = str(snap.get("status") or "").lower()
+            except OSError as exc:
+                if self._is_not_found_error(exc):
+                    return None
+                raise
+            if not status or status in GONE_STATUSES:
+                return None
+            if time.time() >= rel_deadline:
+                return f"AutoDL release not confirmed (status={status})"
+            time.sleep(2.0)
+
     def _release(self, d: Path, backend_ref: str | None = None) -> ReleaseResult:
         did = d.name
         (d / "release").touch()
-        self._stop_tunnel(d)
+        self._stop_tunnel_locked(d)
         known = slots(self.root, did)
+
+        save_marker = d / "saving_image.json"
+        if save_marker.is_file():
+            try:
+                sm = json.loads(save_marker.read_text(encoding="utf-8"))
+                if time.time() < float(sm.get("deadline") or 0):
+                    return ReleaseResult(
+                        False,
+                        balance=self._cached_snapshot(),
+                        warning="AutoDL image save in progress",
+                    )
+            except (OSError, ValueError):
+                pass
+            save_marker.unlink(missing_ok=True)
+
         if (
             (d / "1" / "rejected").exists()
             and not any((s / "instance_uuid").is_file() for s in known)
@@ -932,21 +1349,34 @@ class AutoDLAdapter(DetachedLease):
             (d / "released").touch()
             return ReleaseResult(True, balance=self._cached_snapshot(), never_created=True)
 
-        row = self._find_instance_for_did(did)
-        instance_uuid = ""
-        if row and row.get("instance_uuid"):
-            instance_uuid = str(row["instance_uuid"])
-        elif backend_ref and backend_ref.startswith("pro-"):
-            instance_uuid = backend_ref
-        else:
-            for s in known:
-                uf = s / "instance_uuid"
-                if uf.is_file():
-                    instance_uuid = uf.read_text(encoding="utf-8").strip()
-                    if instance_uuid:
-                        break
+        managed_rows = self._find_instances_for_did(did)
+        targets_to_release: list[tuple[str, str]] = [
+            (_row_uuid(r), str(r.get("status") or "").lower()) for r in managed_rows if _row_uuid(r)
+        ]
 
-        if not instance_uuid or row is None:
+        # Snapshot fallback for locally recorded instance_uuid if list_instances() lagged.
+        if not targets_to_release:
+            local_uuids = {
+                (s / "instance_uuid").read_text(encoding="utf-8").strip()
+                for s in known
+                if (s / "instance_uuid").is_file()
+            } - {""}
+            for uid in sorted(local_uuids):
+                try:
+                    snap = self._instance_snapshot(uid)
+                except OSError as exc:
+                    if self._is_not_found_error(exc):
+                        continue
+                    raise
+                if not snap:
+                    continue
+                if _row_name(snap) and not _is_managed_row(snap, did):
+                    continue
+                st = str(snap.get("status") or "").lower()
+                if st and st not in GONE_STATUSES:
+                    targets_to_release.append((uid, st))
+
+        if not targets_to_release:
             if any(pending(s) for s in known) and not (d / "1" / "rejected").exists():
                 return ReleaseResult(
                     False, balance=self.snapshot(), warning="AutoDL creation still pending"
@@ -955,43 +1385,11 @@ class AutoDLAdapter(DetachedLease):
             rejected = (d / "1" / "rejected").exists()
             return ReleaseResult(True, balance=self.snapshot(), never_created=rejected)
 
-        status = str(row.get("status") or "").lower()
-        if status in GONE_STATUSES:
-            (d / "released").touch()
-            return ReleaseResult(True, balance=self.snapshot())
+        for uid, st in targets_to_release:
+            warn = self._release_one_instance(did, uid, st)
+            if warn is not None:
+                return ReleaseResult(False, balance=self.snapshot(), warning=warn)
 
-        # Stage 1: Power off if not already stopped.
-        if status not in STOPPED_STATUSES:
-            self._api("POST", "/api/v1/dev/instance/pro/power_off", {"instance_uuid": instance_uuid})
-            stop_deadline = time.time() + 60.0
-            while True:
-                snap = self._instance_snapshot(instance_uuid)
-                status = str(snap.get("status") or "").lower()
-                if status in STOPPED_STATUSES or status in GONE_STATUSES:
-                    break
-                if time.time() >= stop_deadline:
-                    return ReleaseResult(
-                        False,
-                        balance=self.snapshot(),
-                        warning=f"AutoDL power_off not confirmed (status={status})",
-                    )
-                time.sleep(2.0)
-
-        if self.release_mode == "stop" or status in GONE_STATUSES:
-            for s in known:
-                (s / "pending").unlink(missing_ok=True)
-            (d / "released").touch()
-            return ReleaseResult(True, balance=self.snapshot())
-
-        # Stage 2: Release (destroy) instance and verify disappearance.
-        self._api("POST", "/api/v1/dev/instance/pro/release", {"instance_uuid": instance_uuid})
-        after = self._find_instance_for_did(did)
-        if after is not None and str(after.get("status") or "").lower() not in GONE_STATUSES:
-            return ReleaseResult(
-                False,
-                balance=self.snapshot(),
-                warning=f"AutoDL release not confirmed (status={after.get('status')})",
-            )
         for s in known:
             (s / "pending").unlink(missing_ok=True)
         (d / "released").touch()

@@ -113,6 +113,15 @@ class _FakeProc:
     def poll(self) -> int | None:
         return self.returncode
 
+    def terminate(self) -> None:
+        self.returncode = 0
+
+    def kill(self) -> None:
+        self.returncode = -9
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0 if self.returncode is None else self.returncode
+
 
 def test_helpers_loopback_ports_and_ssh_parsing() -> None:
     plan = {
@@ -207,7 +216,8 @@ def test_autodl_create_tunnel_multigpu_image_override_and_two_stage_release(
     tunnel_cmds: list[list[str]] = []
     terminated: list[int] = []
     monkeypatch.setattr(
-        "ml_orch_v2.adapters.compute_autodl._terminate_pid", lambda pid: terminated.append(pid)
+        "ml_orch_v2.adapters.compute_autodl._terminate_pid",
+        lambda pid, birth=None: terminated.append(pid),
     )
 
     def fake_runner(argv, *, input=None, timeout=None):
@@ -264,6 +274,137 @@ def test_autodl_create_tunnel_multigpu_image_override_and_two_stage_release(
     assert paths.index("/api/v1/dev/instance/pro/power_off") < paths.index(
         "/api/v1/dev/instance/pro/release"
     )
+
+
+def test_autodl_redteam_hardening_suite(
+    tmp_path: Path, http_root: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ml_orch_v2.master import LocalMaster
+    from ml_orch_v2.types import Budget, Grant
+
+    # 1. UTF-8 BOM token_file accepted; multiline token rejected without echoing secret.
+    bom_tok = tmp_path / "bom_tok.txt"
+    bom_tok.write_bytes(b"\xef\xbb\xbfmy-valid-token-123\r\n")
+    ad_bom = AutoDLAdapter(root=tmp_path / "s_bom", token_file=str(bom_tok))
+    assert ad_bom._token() == "my-valid-token-123"
+
+    bad_tok = tmp_path / "bad_tok.txt"
+    bad_tok.write_text("secret-part-1\nsecret-part-2", encoding="utf-8")
+    ad_bad = AutoDLAdapter(root=tmp_path / "s_bad", token_file=str(bad_tok))
+    with pytest.raises(ProviderAuthError) as exc_info:
+        ad_bad._token()
+    assert "secret-part-1" not in str(exc_info.value)
+
+    # 2. Async save_image returning data=None + saving_image.json blocks concurrent release().
+    api = _FakeAutoDLAPI()
+    orig_call = api.__call__
+
+    def async_save_api(
+        method: str, path: str, body: dict[str, Any] | None, timeout: float
+    ) -> dict[str, Any]:
+        if path == "/api/v1/dev/instance/pro/image/save":
+            uid = str((body or {}).get("instance_uuid") or "")
+            api.instances[uid]["status"] = "shutdown"
+            api.images.append(
+                {"image_uuid": "image-async01", "image_name": (body or {}).get("image_name")}
+            )
+            return {"code": "Success", "data": None, "msg": ""}
+        return orig_call(method, path, body, timeout)
+
+    ad_save = AutoDLAdapter(
+        root=tmp_path / "s_save",
+        runner=lambda argv, *, input=None, timeout=None: subprocess.CompletedProcess(
+            argv, 0, "STARTED\n", ""
+        ),
+        api_client=async_save_api,
+    )
+    offer = ad_save.offers(HardwareNeeds())[0]
+    ad_save.ensure(
+        "dsave",
+        EnsureSpec(
+            offer, TaskSpec(command=("echo", "ok"), duration_s=300), "dsave:1:t1", {"stores": []}
+        ),
+        time.time() + 60,
+        time.time() + 300,
+    )
+    # Simulate active save marker blocking concurrent release.
+    marker = tmp_path / "s_save" / "dsave" / "saving_image.json"
+    marker.write_text(f'{{"deadline": {time.time() + 60}}}', encoding="utf-8")
+    blocked_rel = ad_save.release("dsave")
+    assert blocked_rel.clean is False
+    assert "image save in progress" in (blocked_rel.warning or "")
+    marker.unlink()
+
+    saved_uid = ad_save.save_image("dsave", "async-env-v1")
+    assert saved_uid == "image-async01"
+    assert ad_save.release("dsave").clean is True
+
+    # 3. release_mode="stop" + LocalMaster.reconcile() does NOT trigger LATE_CREATE!
+    api_stop = _FakeAutoDLAPI()
+    ad_stop = AutoDLAdapter(
+        root=tmp_path / "s_stop",
+        runner=lambda argv, *, input=None, timeout=None: subprocess.CompletedProcess(
+            argv, 0, "STARTED\n", ""
+        ),
+        api_client=api_stop,
+        tunnel_launcher=lambda cmd: _FakeProc(pid=51515),  # type: ignore[arg-type,return-value]
+        release_mode="stop",
+    )
+    m = LocalMaster(tmp_path / "state_stop", compute={"autodl": ad_stop})
+    try:
+        m.create_grant(
+            Grant(
+                "g_stop",
+                ("autodl",),
+                managed_output_prefix=http_root + "/jobs",
+                budgets={"CNY": Budget(50.0)},
+            )
+        )
+        run = m.submit("g_stop", TaskSpec(("echo", "hi"), duration_s=120))
+        assert m.stop(run["run"])
+        assert m.status(run["run"])["device_released"] is True
+        m.reconcile()
+        # No LATE_CREATE events and lease stays released!
+        ev_types = [e["event_type"] for e in m.db.events(0, run["run"], 50)]
+        assert "late_create" not in ev_types
+        assert m.status(run["run"])["reason"] != "LATE_CREATE"
+    finally:
+        m.close()
+
+    # 4. BalanceBelowFloor during ensure() cleanly releases lease & ends run_acquisitions!
+    api_bal = _FakeAutoDLAPI()
+    api_bal.create_error = {"code": "InsufficientBalance", "data": None, "msg": "账户余额不足"}
+    ad_bal = AutoDLAdapter(root=tmp_path / "s_bal", api_client=api_bal)
+    m2 = LocalMaster(tmp_path / "state_bal", compute={"autodl": ad_bal})
+    try:
+        m2.create_grant(
+            Grant(
+                "g_bal",
+                ("autodl",),
+                managed_output_prefix=http_root + "/jobs",
+                budgets={"CNY": Budget(50.0)},
+            )
+        )
+        with pytest.raises(BalanceBelowFloor):
+            m2.submit("g_bal", TaskSpec(("echo", "hi"), duration_s=120))
+        assert not m2.leases()
+    finally:
+        m2.close()
+
+    # 5. Non-orch-* isolation even if slot/1/instance_uuid is tampered to a manual UUID!
+    api_iso = _FakeAutoDLAPI()
+    api_iso.instances["pro-manual999"] = {
+        "instance_uuid": "pro-manual999",
+        "name": "manual-prod-notebook",
+        "status": "running",
+    }
+    ad_iso = AutoDLAdapter(root=tmp_path / "s_iso", api_client=api_iso)
+    slot_dir = tmp_path / "s_iso" / "dtamper" / "1"
+    slot_dir.mkdir(parents=True)
+    (slot_dir / "instance_uuid").write_text("pro-manual999", encoding="utf-8")
+    assert ad_iso.release("dtamper").clean is True
+    assert "pro-manual999" in api_iso.instances
+    assert api_iso.instances["pro-manual999"]["status"] == "running"
 
 
 def test_autodl_save_image_sequence_and_non_orch_isolation(tmp_path: Path) -> None:

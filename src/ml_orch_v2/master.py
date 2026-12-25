@@ -822,6 +822,16 @@ class LocalMaster:
                         continue
                     if explicit and row["device_lease_id"] != explicit:
                         continue
+                    if not explicit and spec.image_uuid:
+                        prev_task = self.db.rows(
+                            "SELECT spec_json FROM task_leases WHERE device_lease_id=? AND generation=?",
+                            row["device_lease_id"],
+                            row["generation"],
+                        )
+                        if prev_task:
+                            prev_img = json.loads(prev_task[0]["spec_json"]).get("image_uuid")
+                            if prev_img and prev_img != spec.image_uuid:
+                                continue
                     if (
                         not explicit
                         and row["device_lease_id"] != reclaim
@@ -1710,8 +1720,14 @@ class LocalMaster:
             except WarmHandoffUnstarted:
                 self._unstarted(did, gen)
                 return
-            except ProviderAuthError:
-                self.release(did, "PROVIDER_AUTH_ERROR", gen, busy=False)
+            except (ProviderAuthError, BalanceBelowFloor, OrchError) as exc:
+                self.release(did, exc.code, gen, busy=False)
+                with self.db.transaction() as c:
+                    c.execute(
+                        """UPDATE run_acquisitions SET state='ended',active_task_lease_id=NULL,
+                        next_attempt_at=NULL,last_reason=? WHERE run_id=? AND active_task_lease_id=?""",
+                        (exc.code, run, tid),
+                    )
                 raise
             except CapacityUnavailable as exc:
                 warm_fallback = (
@@ -2662,6 +2678,9 @@ class LocalMaster:
     def finish(self, d: Json, state: str, now: float, *, heartbeat_cutoff: float | None = None) -> None:
         did, gen = d["device_lease_id"], d["generation"]
         health = None
+        save_img_name: str | None = None
+        last_task_row: Json | None = None
+        shielded = False
         # A crash between the two transactions leaves the receipt in finalizing.
         while True:
             with self.db.transaction() as c:
@@ -2690,6 +2709,7 @@ class LocalMaster:
                 grant = c.execute(GRANT, (d["grant_id"],)).fetchone()
                 spec_data = json.loads(t["spec_json"])
                 save_img_name = spec_data.get("save_image_name")
+                last_task_row = dict(t)
                 until = min(
                     d["stop_by"],
                     grant["expires_at"] or math.inf,
@@ -2731,30 +2751,47 @@ class LocalMaster:
                         acquisition.wake_waiting(c, d["grant_id"], current)
                         return
                     release_reason = retire_reason or reason or "COMPLETE"
+                    if (
+                        save_img_name
+                        and result == "succeeded"
+                        and callable(getattr(self.compute.get(d["provider_id"]), "save_image", None))
+                    ):
+                        with self._maintenance_lock:
+                            self._releasing[did] = self._releasing.get(did, 0) + 1
+                            shielded = True
                     self._release_intent(c, c.execute(DEV, (did,)).fetchone(), release_reason)
                     break
             health = self._health(d, deep=result == "failed")
-        if (
-            save_img_name
-            and result == "succeeded"
-            and (saver := getattr(self.compute.get(d["provider_id"]), "save_image", None))
-            and callable(saver)
-        ):
-            try:
-                saved_uuid = saver(did, str(save_img_name))
-                self.db.event(
-                    "image_saved",
-                    d,
-                    image_uuid=str(saved_uuid),
-                    image_name=str(save_img_name),
-                )
-            except Exception as exc:  # noqa: BLE001 - always proceed to release GPU
-                self.db.event(
-                    "image_save_failed",
-                    d,
-                    image_name=str(save_img_name),
-                    error=redact(f"{type(exc).__name__}: {exc}")[:240],
-                )
+        try:
+            if (
+                save_img_name
+                and result == "succeeded"
+                and (saver := getattr(self.compute.get(d["provider_id"]), "save_image", None))
+                and callable(saver)
+            ):
+                event_row = last_task_row or d
+                try:
+                    saved_uuid = saver(did, str(save_img_name))
+                    self.db.event(
+                        "image_saved",
+                        event_row,
+                        image_uuid=str(saved_uuid),
+                        image_name=str(save_img_name),
+                    )
+                except Exception as exc:  # noqa: BLE001 - always proceed to release GPU
+                    self.db.event(
+                        "image_save_failed",
+                        event_row,
+                        image_name=str(save_img_name),
+                        error=redact(f"{type(exc).__name__}: {exc}")[:240],
+                    )
+        finally:
+            if shielded:
+                with self._maintenance_lock:
+                    if self._releasing.get(did, 0) <= 1:
+                        self._releasing.pop(did, None)
+                    else:
+                        self._releasing[did] -= 1
         self.release(did, release_reason, gen)
 
     def _control(self, did: str, gen: int) -> None:
