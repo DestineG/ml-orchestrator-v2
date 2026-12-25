@@ -39,10 +39,14 @@ class HTTPStorageAdapter(Service):
         api_timeout_s: float | None = None,
         transfer_timeout_s: float | None = None,
         auth_mode: str | None = None,
+        proxy: str = "auto",
     ):
         super().__init__(storage_id, base_url, reachable_from, readonly_roots)
         if urlsplit(self.root).scheme not in ("http", "https"):
             raise ValueError("expected HTTP storage endpoint")
+        if proxy not in ("auto", "direct"):
+            raise ValueError("proxy must be 'auto' or 'direct'")
+        self.proxy = proxy
         self.token_env, self.bearer_token = token_env, bearer_token
         self.urls = presigned_urls or {}
         self.timeout = 15.0 if timeout is None else timeout
@@ -125,6 +129,7 @@ class HTTPStorageAdapter(Service):
             "api_timeout_s": self.api_timeout_s,
             "transfer_timeout_s": self.transfer_timeout_s,
             "token_expires_at": expires_at if scoped else None,
+            "proxy": self.proxy,
         }
 
     def endpoint(self, method: str, uri: str) -> tuple[str, str]:
@@ -139,9 +144,10 @@ class HTTPStorageAdapter(Service):
     @retry_api
     def download_to(self, uri: str, dest: Path) -> str:
         url, token = self.endpoint("GET", uri)
+        chunk_timeout = min(self.transfer_timeout_s, 60.0)
         try:
-            with request("GET", url, token, self.transfer_timeout_s) as response:
-                return stream_to(response, dest)
+            with request("GET", url, token, chunk_timeout, proxy_mode=self.proxy) as response:
+                return stream_to(response, dest, stall_timeout_s=chunk_timeout)
         except http.client.HTTPException as exc:
             raise OSError("HTTP download failed") from exc
 
@@ -154,7 +160,9 @@ class HTTPStorageAdapter(Service):
             raise NoCompatibleAccess("presigned directory listings are unsupported")
         url += query
         try:
-            with request(method, url, token, self.api_timeout_s, data) as response:
+            with request(
+                method, url, token, self.api_timeout_s, data, proxy_mode=self.proxy
+            ) as response:
                 return {k.lower(): v for k, v in response.getheaders()}, small(response.read(SMALL))
         except http.client.HTTPException as exc:
             raise OSError("HTTP storage unavailable") from exc

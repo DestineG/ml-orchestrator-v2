@@ -7,6 +7,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from . import acquisition
 from .diagnostics import LEVELS
 from .master import GRANT, TASK, LocalMaster, policy
 from .types import Budget, Grant, Json, OrchError, TaskSpec, envelope
@@ -131,6 +132,15 @@ def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
 
 
 def failure(exc: Exception) -> Json:
+    if not isinstance(exc, OrchError) and acquisition.transient(exc):
+        return envelope(
+            error={
+                "code": "TRANSIENT_IO",
+                "message": str(exc),
+                "retryable": True,
+                "hint": "Transient network or proxy error; retry with the same --key.",
+            }
+        )
     return envelope(
         error={
             "code": getattr(exc, "code", OrchError.code),

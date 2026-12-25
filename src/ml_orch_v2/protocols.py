@@ -54,10 +54,28 @@ def small(data: bytes) -> bytes:
     return data
 
 
-def stream_to(source: BinaryIO, dest: Path) -> str:
+def stream_to(
+    source: BinaryIO,
+    dest: Path,
+    *,
+    stall_timeout_s: float | None = None,
+    total_timeout_s: float | None = None,
+) -> str:
     digest = hashlib.sha256()
+    started = time.monotonic()
+    last_progress = started
     with dest.open("wb") as output:
-        while block := source.read(256 * 1024):
+        while True:
+            now = time.monotonic()
+            if total_timeout_s is not None and now - started > total_timeout_s:
+                raise TimeoutError("transfer exceeded total_timeout_s")
+            block = source.read(256 * 1024)
+            now = time.monotonic()
+            if not block:
+                break
+            if stall_timeout_s is not None and now - last_progress > stall_timeout_s:
+                raise TimeoutError("transfer stalled without progress")
+            last_progress = now
             digest.update(block)
             output.write(block)
     return digest.hexdigest()

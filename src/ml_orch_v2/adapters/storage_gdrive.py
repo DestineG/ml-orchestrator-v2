@@ -132,7 +132,11 @@ class GDriveAdapter(Service):
         api_base: str = DRIVE,
         api_timeout_s: float = 15,
         transfer_timeout_s: float = 120,
+        proxy: str = "auto",
     ):
+        if proxy not in ("auto", "direct"):
+            raise ValueError("proxy must be 'auto' or 'direct'")
+        self.proxy = proxy
         super().__init__(
             storage_id,
             root or ("gdrive://" + remote + "/" if remote else ""),
@@ -270,13 +274,18 @@ class GDriveAdapter(Service):
     @retry_api
     def download_to(self, uri: str, dest: Path) -> str:
         meta = self.stat(uri)
-        with request(
-            "GET",
-            drive_url(self.api, "/drive/v3/files/" + meta.file_id, alt="media"),
-            self.token(urlsplit(uri).netloc),
-            self.transfer_timeout_s,
-        ) as response:
-            return stream_to(response, dest)
+        chunk_timeout = min(self.transfer_timeout_s, 60.0)
+        url = drive_url(self.api, "/drive/v3/files/" + meta.file_id, alt="media")
+        remote = urlsplit(uri).netloc
+        for attempt in range(2):
+            try:
+                with request("GET", url, self.token(remote), chunk_timeout, proxy_mode=self.proxy) as r:
+                    return stream_to(r, dest, stall_timeout_s=chunk_timeout)
+            except (TimeoutError, ConnectionError):
+                if attempt == 1:
+                    raise
+                time.sleep(1.0)
+        raise AssertionError("unreachable")
 
     @retry_api
     def read_small(self, uri: str) -> bytes:

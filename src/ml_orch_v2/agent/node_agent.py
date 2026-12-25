@@ -2,6 +2,7 @@
 
 import hashlib
 import http.client
+import ipaddress
 import json
 import math
 import os
@@ -24,7 +25,7 @@ from subprocess import DEVNULL, PIPE, STDOUT, Popen
 from tempfile import mkstemp
 from typing import Any, BinaryIO, TypedDict
 from urllib.parse import quote, urlencode, urljoin, urlsplit
-from urllib.request import getproxies
+from urllib.request import getproxies, proxy_bypass
 
 type Json = dict[str, Any]
 Streams = TypedDict("Streams", {"stdin": int, "stdout": int, "stderr": int})
@@ -255,6 +256,57 @@ DRIVE = "https://www.googleapis.com"
 HTTP_KIND = {308: "resume", 401: "auth", 403: "auth", 404: "missing", 416: "range", 429: "throttle"}
 
 
+def _is_private_host(host: str) -> bool:
+    if host in ("127.0.0.1", "localhost", "::1"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host.strip("[]"))
+        return ip.is_private or ip.is_loopback or ip.is_link_local
+    except ValueError:
+        return False
+
+
+def _no_proxy_match(host: str) -> bool:
+    raw = os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or ""
+    if not raw:
+        return False
+    h = host.lower().strip("[]")
+    try:
+        host_ip = ipaddress.ip_address(h)
+    except ValueError:
+        host_ip = None
+    for entry in (p.strip() for p in raw.split(",") if p.strip()):
+        if entry == "*":
+            return True
+        if "/" in entry and host_ip is not None:
+            with suppress(ValueError):
+                if host_ip in ipaddress.ip_network(entry, strict=False):
+                    return True
+            continue
+        target = entry.split(":")[0].lower().lstrip("*.")
+        if target and (h == target or h.endswith("." + target)):
+            return True
+    return False
+
+
+def _resolve_proxy(scheme: str, hostname: str | None, proxy_mode: str = "auto") -> str | None:
+    if proxy_mode == "direct" or not hostname:
+        return None
+    if hostname in ("127.0.0.1", "localhost", "::1"):
+        return None
+    if _no_proxy_match(hostname):
+        return None
+    env_val = os.environ.get(f"{scheme}_proxy") or os.environ.get(f"{scheme.upper()}_PROXY")
+    if env_val is not None:
+        return env_val.strip() or None
+    if _is_private_host(hostname):
+        return None
+    with suppress(Exception):
+        if proxy_bypass(hostname):
+            return None
+    return getproxies().get(scheme)
+
+
 @contextmanager
 def request(
     method: str,
@@ -263,12 +315,14 @@ def request(
     timeout: float,
     body: bytes | BinaryIO | None = None,
     headers: dict[str, str] | None = None,
+    *,
+    proxy_mode: str = "auto",
 ) -> Iterator[http.client.HTTPResponse]:
     check_checkpoint()
     u = urlsplit(url)
     if u.scheme not in ("http", "https"):
         raise ValueError("invalid storage URL")
-    proxy = None if u.hostname in ("127.0.0.1", "localhost", "::1") else getproxies().get(u.scheme)
+    proxy = _resolve_proxy(u.scheme, u.hostname, proxy_mode)
     client = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
     auth = {"Authorization": "Bearer " + token} if token else {}
     target = (u.path or "/") + ("?" + u.query if u.query else "")
@@ -367,13 +421,20 @@ def drive_url(api: str, path: str, **params: str) -> str:
 
 
 def drive_find(
-    api: str, token: str, parent: str, name: str, timeout: float, *, folder: bool = False
+    api: str,
+    token: str,
+    parent: str,
+    name: str,
+    timeout: float,
+    *,
+    folder: bool = False,
+    proxy_mode: str = "auto",
 ) -> str:
     escaped = name.replace("\\", "\\\\").replace("'", "\\'")
     op = "=" if folder else "!="
     q = f"'{parent}' in parents and name='{escaped}' and trashed=false and mimeType{op}'application/vnd.google-apps.folder'"
     url = drive_url(api, "/drive/v3/files", q=q, fields="files(id)", includeItemsFromAllDrives="true")
-    with request("GET", url, token, timeout) as response:
+    with request("GET", url, token, timeout, proxy_mode=proxy_mode) as response:
         rows = json.load(response)["files"]
     if len(rows) > 1:
         raise ValueError("ambiguous Drive name")
@@ -388,7 +449,14 @@ def drive_put(plan: Json, name: str, src: BinaryIO, size: int, timeout: float) -
         check_checkpoint()
         token = plan["access_token"]
         try:
-            file = ids.get(name) or drive_find(api, token, plan["write_folder_id"], name, api_timeout)
+            file = ids.get(name) or drive_find(
+                api,
+                token,
+                plan["write_folder_id"],
+                name,
+                api_timeout,
+                proxy_mode=plan.get("proxy", "auto"),
+            )
             ids[name] = drive_session(plan, name, src, size, timeout, file, token)
             return str(ids[name])
         except FileNotFoundError:
@@ -412,8 +480,15 @@ def drive_session(
     headers = {"Content-Type": "application/json", "X-Upload-Content-Length": str(size)}
     method = "PATCH" if file else "POST"
     body = json.dumps(meta).encode()
+    proxy_mode = plan.get("proxy", "auto")
     with request(
-        method, url, token, min(plan.get("api_timeout_s", timeout), timeout), body, headers
+        method,
+        url,
+        token,
+        min(plan.get("api_timeout_s", timeout), timeout),
+        body,
+        headers,
+        proxy_mode=proxy_mode,
     ) as r:
         session = urljoin(url, r.getheader("Location") or "")
         if urlsplit(session)[:2] != urlsplit(url)[:2] or session == url:
@@ -428,7 +503,7 @@ def drive_session(
         span = f"{offset}-{offset + len(block) - 1}" if block else "*"
         try:
             headers = {"Content-Range": f"bytes {span}/{size}"}
-            with request("PUT", session, token, timeout, block, headers) as r:
+            with request("PUT", session, token, timeout, block, headers, proxy_mode=proxy_mode) as r:
                 if (a := getattr(_local, "agent", None)) and name.startswith("ckpt-"):
                     a.ckpt["max_stall_ms"] = max(a.ckpt["max_stall_ms"], elapsed(last))
                 if r.status != 308:
@@ -509,7 +584,14 @@ def download(plan: Json, item: Json, path: Path, timeout: float) -> tuple[str, s
                 headers = {"Range": f"bytes={n}-"} if n else {}
                 if item.get("etag"):
                     headers["If-Match"] = item["etag"]
-                with request("GET", url, token, remaining(timeout), headers=headers) as r:
+                with request(
+                    "GET",
+                    url,
+                    token,
+                    remaining(timeout),
+                    headers=headers,
+                    proxy_mode=plan.get("proxy", "auto"),
+                ) as r:
                     span = r.getheader("Content-Range") or ""
                     if r.status == 206 and not span.startswith(f"bytes {n}-"):
                         raise ValueError("bad range")
@@ -558,19 +640,30 @@ def download(plan: Json, item: Json, path: Path, timeout: float) -> tuple[str, s
 CHUNK = 16 << 20
 
 
-def http_put(url: str, token: str, src: BinaryIO, size: int, sha: str, timeout: float) -> None:
+def http_put(
+    url: str,
+    token: str,
+    src: BinaryIO,
+    size: int,
+    sha: str,
+    timeout: float,
+    *,
+    proxy_mode: str = "auto",
+) -> None:
     # Negotiate before sending any partial PUT to a generic object service.
     chunks = False
     if size > CHUNK:
         with (
             suppress(OSError, http.client.HTTPException),
-            request("OPTIONS", url, token, remaining(timeout)) as r,
+            request("OPTIONS", url, token, remaining(timeout), proxy_mode=proxy_mode) as r,
         ):
             chunks = r.getheader("X-Orch-Upload") == "range-v1"
     if not chunks:
         if size > CHUNK:
             timeout = remaining(timeout)
-        with request("PUT", url, token, timeout, src, {"Content-Length": str(size)}) as r:
+        with request(
+            "PUT", url, token, timeout, src, {"Content-Length": str(size)}, proxy_mode=proxy_mode
+        ) as r:
             if r.status == 308:
                 raise ValueError("incomplete PUT")
         return
@@ -586,7 +679,9 @@ def http_put(url: str, token: str, src: BinaryIO, size: int, sha: str, timeout: 
         span = "*" if probe else f"{offset}-{offset + len(block) - 1}"
         headers = {"Content-Range": f"bytes {span}/{size}", "X-Checksum-Sha256": sha}
         try:
-            with request("PUT", url, token, remaining(timeout), block, headers) as r:
+            with request(
+                "PUT", url, token, remaining(timeout), block, headers, proxy_mode=proxy_mode
+            ) as r:
                 if r.status != 308:
                     if r.getheader("X-Checksum-Sha256") != sha:
                         raise ValueError("unverified upload")
@@ -631,7 +726,7 @@ def upload(plan: Json, name: str, data: Path | bytes, timeout: float) -> Json:
                 plan, plan["namespace"].rstrip("/") + "/" + quote(name, safe=""), "PUT"
             )
             sha = hashlib.sha256(data).hexdigest() if isinstance(data, bytes) else meta["sha256"]
-            http_put(url, token, src, size, sha, timeout)
+            http_put(url, token, src, size, sha, timeout, proxy_mode=plan.get("proxy", "auto"))
         else:
             meta["file_id"] = drive_put(plan, name, src, size, timeout)
     if isinstance(data, Path) and (a := getattr(_local, "agent", None)):
