@@ -756,13 +756,14 @@ class ColabAdapter(DetachedLease):
             before = self.sessions()
         except (OSError, subprocess.SubprocessError):
             before = None
+        before_unknowns: set[str] = set()
         if before is not None:
             if did in before:
                 confirmed = True
                 observed.touch()
                 endpoints.update(p.read_text() for p in d.glob("*/endpoint"))
-            elif baseline is not None and ({s[1:] for s in before if s.startswith("?")} - baseline):
-                observed.touch()
+            elif baseline is not None:
+                before_unknowns = {s[1:] for s in before if s.startswith("?")} - baseline
         # A crash after preflight can leave a baseline without an uncertain marker.
         expired = (
             not starting
@@ -792,12 +793,25 @@ class ColabAdapter(DetachedLease):
             failed = True
         if not failed:
             observed.touch()
-        if observed.exists():
-            rejected.unlink(missing_ok=True)
         sessions = self.sessions()
         if did in sessions:
             observed.touch()
         anonymous = {s[1:] for s in sessions if s.startswith("?")}
+        sibling_endpoints = {
+            (sibling / "endpoint").read_text()
+            for sibling in slots(self.root, None)
+            if sibling.parent != d
+            and (sibling / "active").exists()
+            and (sibling / "endpoint").exists()
+            and not (sibling.parent / "release").exists()
+            and (self.is_active is None or self.is_active(sibling.parent.name))
+        }
+        # If an unattributed anonymous endpoint disappeared across our stop call,
+        # treat stop as having observed/terminated a real VM even if its ACK was lost.
+        if (before_unknowns - sibling_endpoints) - anonymous:
+            observed.touch()
+        if observed.exists():
+            rejected.unlink(missing_ok=True)
         if did in sessions or endpoints & anonymous:
             return ReleaseResult(False, balance=self.snapshot(), warning="Colab stop not confirmed")
         if failed or not endpoints or any((s / "uncertain").exists() for s in known):
@@ -805,16 +819,7 @@ class ColabAdapter(DetachedLease):
                 # A prior stop ACK precludes a refund, but does not make a
                 # pre-existing anonymous endpoint part of this assignment.
                 anonymous.difference_update(baseline)
-            for sibling in slots(self.root, None):
-                endpoint = sibling / "endpoint"
-                if (
-                    sibling.parent != d
-                    and (sibling / "active").exists()
-                    and endpoint.exists()
-                    and not (sibling.parent / "release").exists()
-                    and (self.is_active is None or self.is_active(sibling.parent.name))
-                ):
-                    anonymous.discard(endpoint.read_text())
+            anonymous.difference_update(sibling_endpoints)
             if anonymous:
                 return ReleaseResult(
                     False,

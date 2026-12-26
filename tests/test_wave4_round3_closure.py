@@ -10,6 +10,7 @@ from pathlib import Path
 from ml_orch_v2.adapters.compute_autodl import AutoDLAdapter
 from ml_orch_v2.adapters.compute_colab import ColabAdapter
 from ml_orch_v2.adapters.compute_ssh import SSHAdapter
+from ml_orch_v2.adapters.storage_http import HTTPStorageAdapter
 from ml_orch_v2.master import LocalMaster
 from ml_orch_v2.types import Budget, EnsureSpec, Grant, HardwareNeeds, Offer, TaskSpec
 
@@ -52,7 +53,9 @@ def test_p0_1a_release_persists_uuid_on_unknown_status_and_inspect_persists_gone
 
     phase["step"] = 1
     res2 = ad.release("d1")
-    assert res2.clean
+    # Refuses to substitute namesake B when durable UUID is pro-a!
+    assert not res2.clean
+    assert "conflicting" in (res2.warning or "")
     assert not any(p.endswith(("/power_off", "/release")) for _, p, _ in calls)
 
     # Part 2: inspect sees already-gone A and persists A so later namesake B cannot be adopted.
@@ -182,23 +185,30 @@ def test_p1_6_shared_wallet_filtered_sibling_bounds_cold_offer(tmp_path: Path) -
 
     # Target A (T4) cached 20 CU; Target B (L4) fresh 4 CU on same billing account.
     a = ColabAdapter(
+        provider_id="ca",
         root=tmp_path / "s_a",
         runner=make_runner("20.0"),
         shapes={"T4": (12.0, 50.0, 1.0)},
         billing_account_id="acct-1",
     )
     b = ColabAdapter(
+        provider_id="cb",
         root=tmp_path / "s_b",
         runner=make_runner("4.0"),
         shapes={"L4": (24.0, 50.0, 2.0)},
         billing_account_id="acct-1",
     )
-    m = LocalMaster(tmp_path / "state", compute={"ca": a, "cb": b})
+    m = LocalMaster(
+        tmp_path / "state",
+        compute={"ca": a, "cb": b},
+        storage={"net": HTTPStorageAdapter("http://127.0.0.1:18765")},
+    )
     try:
         m.create_grant(
             Grant(
                 "g",
                 ("ca", "cb"),
+                managed_output_prefix="store://net/jobs",
                 budgets={"CU": Budget(50.0, min_balance=5.0)},
             )
         )
@@ -228,7 +238,15 @@ def test_p1_7_ssh_inspect_skips_mid_probe_cancelled_slot_without_aborting_siblin
         calls.append("d_healthy")
         return subprocess.CompletedProcess(argv, 0, "running\n", "")
 
-    ad = SSHAdapter(host="lab", root=tmp_path / "slots", runner=runner)
+    ad = SSHAdapter(
+        "lab",
+        (0,),
+        "L4",
+        24.0,
+        50.0,
+        root=tmp_path / "slots",
+        runner=runner,
+    )
     abandoned = tmp_path / "slots" / "d_abandoned" / "1"
     abandoned.mkdir(parents=True)
     (abandoned / "pending").write_text("0")
