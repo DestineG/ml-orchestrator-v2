@@ -154,14 +154,26 @@ def test_drive_direct_oauth_and_private_folder_lock(
         "token": {"expiry": "2000-01-01T00:00:00Z", "refresh_token": "test"},
     }
     monkeypatch.setattr(transport, "call", lambda *_: json.dumps({"team": entry}).encode())
-    send = Mock(return_value=BytesIO(b'{"access_token":"test","expires_in":3600}'))
+    send = Mock(
+        side_effect=lambda *args, **kwargs: BytesIO(b'{"access_token":"test","expires_in":3600}')
+    )
     monkeypatch.setattr(storage_gdrive, "request", send)
     monkeypatch.setattr(storage_gdrive, "drive_find", lambda *a, **kw: "folder")
-    drive = GDriveAdapter(transport, state_root=tmp_path, proxy="direct")
+    monkeypatch.setattr(storage_gdrive, "gettempdir", lambda: str(tmp_path))
+    drive = GDriveAdapter(transport, state_root=tmp_path / "first", proxy="direct")
     assert drive.folder(DRIVE) == "folder"
+    peer = GDriveAdapter(transport, state_root=tmp_path / "second", proxy="direct")
+    assert peer.folder(DRIVE) == "folder"
     assert send.call_args.kwargs["proxy_mode"] == "direct"
     assert transport.proxy == "auto"
-    assert len(list((tmp_path / "drive-locks").glob("*/.lock"))) == 1
+    lock = storage_gdrive._folder_lock_dir("team")
+    assert list(tmp_path.glob("*/.lock")) == [lock / ".lock"]
+    assert storage_gdrive._folder_lock_dir("other") != lock
+    if os.name == "nt":
+        monkeypatch.setattr(storage_gdrive.getpass, "getuser", lambda: "another-controller-user")
+    else:
+        monkeypatch.setattr(storage_gdrive.os, "getuid", lambda: -1)
+    assert storage_gdrive._folder_lock_dir("team") != lock
 
 
 @pytest.mark.parametrize("rc", [3, 4])

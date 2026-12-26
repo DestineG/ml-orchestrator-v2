@@ -144,28 +144,33 @@ class SSHAdapter(DetachedLease):
         return EnsureResult(did, self.offer)
 
     def inspect(self, device_lease_id: str | None = None) -> list[InspectResult]:
-        return [
-            InspectResult(
-                s.parent.name,
-                s.parent.name,
-                state,
-                generation=int(s.name),
-                agent_alive=(state == "running"),
+        results = []
+        for slot in slots(self.root, device_lease_id):
+            did, gen = slot.parent.name, int(slot.name)
+            if (slot / "rejected").exists():
+                continue
+            active = (slot / "active").exists()
+            if not active and not (slot / "uncertain").exists() and pending(slot):
+                if gen == 1:
+                    continue
+                state = "unknown"
+            else:
+                # A bootstrap ACK can be lost even though the agent started.
+                state = self.state(slot)
+                if not active and state in ("running", "finished"):
+                    with slot_lock(slot.parent):
+                        if not (slot.parent / "release").exists():
+                            mark(slot, did)
+            results.append(
+                InspectResult(did, did, state, generation=gen, agent_alive=(state == "running"))
             )
-            for s in slots(self.root, device_lease_id)
-            if (s / "active").exists() or int(s.name) > 1
-            for state in [
-                "unknown"
-                if not (s / "active").exists() and not (s / "uncertain").exists() and pending(s)
-                else self.state(s)
-            ]
-        ]
+        return results
 
     def release(self, device_lease_id: str, backend_ref: str | None = None) -> ReleaseResult:
         d = lease(self.root, device_lease_id)
         d.mkdir(exist_ok=True, parents=True)
         owner = self.root / "owner"
-        with slot_lock(self.root):
+        with slot_lock(self.root), slot_lock(d):
             (d / "release").touch()
             epoch = owner.read_text() if owner.exists() else ""
             if epoch.split(":")[0] != device_lease_id:

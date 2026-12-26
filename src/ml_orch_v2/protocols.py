@@ -13,7 +13,7 @@ from urllib.parse import quote, unquote, urlsplit
 from urllib.request import url2pathname
 
 from . import acquisition
-from .agent.node_agent import resolve_path
+from .agent.node_agent import HTTP_DEADLINE, limit_response, resolve_path
 from .types import (
     ComputeCapabilities,
     EnsureResult,
@@ -92,6 +92,8 @@ def stream_to(
     # connection. read1 returns available bytes after at most one data read.
     read = getattr(source, "read1", source.read)
     length = getattr(source, "length", None)
+    if isinstance(source, http.client.HTTPResponse) and (deadline is not None or stall_by is not None):
+        limit_response(source, deadline or float("inf"), stall_timeout_s or float("inf"))
     with dest.open("wb") as output:
         while True:
             now = time.monotonic()
@@ -101,7 +103,7 @@ def stream_to(
             raw = getattr(getattr(source, "fp", None), "raw", None)
             sock = getattr(raw, "_sock", None)
             if sock is not None and (stall_by is not None or deadline is not None):
-                sock.settimeout(min(t for t in (stall_by, deadline) if t is not None) - now)
+                sock.settimeout(max(0.05, min(t for t in (stall_by, deadline) if t is not None) - now))
             block = read(256 * 1024)
             now = time.monotonic()
             check(now)
@@ -133,7 +135,11 @@ def download_stream(
         with connect(min(60.0, remaining())) as source:
             return stream_to(source, dest, stall_timeout_s=60.0, total_timeout_s=remaining())
 
-    return retry_api(attempt, deadline=deadline)()
+    token = HTTP_DEADLINE.set(deadline)
+    try:
+        return retry_api(attempt, deadline=deadline)()
+    finally:
+        HTTP_DEADLINE.reset(token)
 
 
 class ComputeAdapter(Protocol):

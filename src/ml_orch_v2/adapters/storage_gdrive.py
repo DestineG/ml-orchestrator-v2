@@ -1,9 +1,11 @@
 """Drive control plane. rclone stays on the operator machine."""
 
+import getpass
 import hashlib
 import http.client
 import json
 import math
+import os
 import re
 import subprocess
 import threading
@@ -14,6 +16,7 @@ from copy import copy
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
+from tempfile import gettempdir
 from urllib.parse import unquote, urlencode, urlsplit
 
 from ..agent.node_agent import DRIVE, drive_find, drive_put, drive_url, request
@@ -30,6 +33,14 @@ from ..protocols import (
 )
 from ..types import ComputeCapabilities, Json, ObjectMeta, ReadOnlyViolationError
 from .remote import slot_lock
+
+
+def _folder_lock_dir(remote: str) -> Path:
+    # Two state roots may share the same rclone account and folder ancestors.
+    getuid = getattr(os, "getuid", None)
+    user = str(getuid()) if getuid else getpass.getuser()
+    key = hashlib.sha256(f"{user}\0{remote}".encode()).hexdigest()
+    return Path(gettempdir()) / f"ml-orch-v2-drive-{key}"
 
 
 class RemoteObjectNotFoundError(FileNotFoundError):
@@ -251,11 +262,7 @@ class GDriveAdapter(Service):
     def folder(self, ns: str) -> str:
         remote, _, path = self.path(ns, True).partition(":")
         token = self.token(remote)
-        # All paths on this remote may share an as-yet uncreated ancestor.
-        # Keep the lock in the controller's private state, shared across its
-        # processes. Do not interpret remote names as platform filenames.
-        lock_id = hashlib.sha256(remote.encode()).hexdigest()
-        with slot_lock(self.state_root / "drive-locks" / lock_id):
+        with slot_lock(_folder_lock_dir(remote)):
             parent: str = getattr(self.transport, "root_ids", {}).get(remote, self.transport.root_id)
             for name in filter(None, path.split("/")):
                 existing = drive_find(

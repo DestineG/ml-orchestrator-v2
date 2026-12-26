@@ -404,21 +404,22 @@ def test_drive_folder_lock_across_processes_and_shared_drive(tmp_path):
             self.reply(item)
 
     script = """import sys
+from pathlib import Path
 from ml_orch_v2.adapters.storage_gdrive import GDriveAdapter,RcloneTransport
 from ml_orch_v2.agent.node_agent import request
 class Local(RcloneTransport):
     root_id='shared-id'
     def token(self,remote,min_ttl_s=1800):
         return 'local',9999999999
-drive=GDriveAdapter(Local(),api_base=sys.argv[1])
+drive=GDriveAdapter(Local(),api_base=sys.argv[1],state_root=Path(sys.argv[2]))
 with request('GET',sys.argv[1]+'/ready','',10) as r: r.read()
 print(drive.folder('gdrive://team/runs'))
 """
     with endpoint(Folders) as url, ThreadPoolExecutor(2) as pool:
 
-        def launch(_):
+        def launch(index):
             return subprocess.run(
-                [sys.executable, "-c", script, url],
+                [sys.executable, "-c", script, url, str(tmp_path / f"state-{index}")],
                 capture_output=True,
                 text=True,
                 check=True,
@@ -500,7 +501,8 @@ def test_drive_download_to_streams_shared_file(tmp_path):
 
 
 @pytest.mark.parametrize("partial", [2, 10])
-def test_download_resets_bad_range_and_uses_fifth_attempt(tmp_path, partial, monkeypatch):
+@pytest.mark.parametrize("timeout", [2, 30])
+def test_download_resets_bad_range_and_uses_fifth_attempt(tmp_path, partial, timeout, monkeypatch):
     def fake_sleep(delay):
         pauses.append(delay)
 
@@ -522,9 +524,13 @@ def test_download_resets_bad_range_and_uses_fifth_attempt(tmp_path, partial, mon
     path.write_bytes(b"x" * partial)
     with endpoint(Resume) as base:
         item = {"uri": base + "/data", "size_bytes": 3, "sha256": hashlib.sha256(b"abc").hexdigest()}
-        download({"driver": "http"}, item, path, 2)
+        download({"driver": "http"}, item, path, timeout)
     assert calls == ["bytes=2-" if partial == 2 else None, None, None, None, None]
-    assert pauses == [1, 2, 4, 8]
+    if timeout == 30:
+        assert pauses == [1, 2, 4, 8]
+    else:
+        # Sleep is mocked, so each pause has almost the full two seconds left.
+        assert len(pauses) == 4 and all(0 < delay <= timeout / 2 for delay in pauses)
     assert path.read_bytes() == b"abc"
 
 

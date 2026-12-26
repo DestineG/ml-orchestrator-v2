@@ -10,6 +10,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -17,9 +18,10 @@ import threading
 import time
 from collections import Counter, deque
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import ExitStack, closing, contextmanager, suppress
-from io import BytesIO
+from contextvars import ContextVar
+from io import BufferedReader, BytesIO, RawIOBase
 from itertools import count
 from multiprocessing.connection import Listener
 from pathlib import Path
@@ -419,6 +421,84 @@ def _resolve_proxy(scheme: str, hostname: str | None, proxy_mode: str = "auto") 
     return getproxies().get(scheme)
 
 
+# The controller caps idle socket time separately from the whole download.
+# Propagate its absolute deadline through the HTTP and Drive context managers.
+HTTP_DEADLINE: ContextVar[float | None] = ContextVar("http_deadline", default=None)
+
+
+def _time_left(deadline: float) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("transfer exceeded total_timeout_s")
+    return left
+
+
+class _DeadlineReader(RawIOBase):
+    """Bound every socket refill, including inside readline and chunk framing."""
+
+    def __init__(self, stream: BufferedReader, sock: socket.socket, deadline: float, stall: float):
+        self.stream = stream
+        self.sock = sock
+        self.deadline = deadline
+        self.stall = stall
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        self.sock.settimeout(max(0.05, min(self.stall, _time_left(self.deadline))))
+        size = self.stream.readinto1(buffer)
+        _time_left(self.deadline)
+        return size
+
+    def close(self) -> None:
+        self.stream.close()
+        super().close()
+
+
+def limit_response(response: http.client.HTTPResponse, deadline: float, stall: float) -> None:
+    fp = response.fp
+    if fp is None:
+        return
+    raw = fp.raw
+    if isinstance(raw, _DeadlineReader):
+        raw.deadline = min(raw.deadline, deadline)
+        raw.stall = min(raw.stall, stall)
+    else:
+        sock = getattr(raw, "_sock", None)
+        if sock is not None:
+            response.fp = BufferedReader(_DeadlineReader(fp, sock, deadline, stall))
+
+
+def _connect(conn: http.client.HTTPConnection, deadline: float) -> None:
+    # Socket timeouts alone do not bound DNS or a sequence of address attempts.
+    # Only connect in the worker. A late connection must never send the request.
+    try:
+        ipaddress.ip_address(conn.host)
+    except ValueError:
+        pass
+    else:
+        if not isinstance(conn, http.client.HTTPSConnection):
+            conn.connect()
+            return
+    connected: Future[None] = Future()
+
+    def open_socket() -> None:
+        try:
+            conn.connect()
+            _time_left(deadline)
+        except Exception as exc:  # noqa: BLE001 - forward connect errors to the caller
+            conn.close()
+            connected.set_exception(exc)
+        else:
+            connected.set_result(None)
+
+    threading.Thread(target=open_socket, daemon=True).start()
+    if not wait([connected], timeout=_time_left(deadline)).done:
+        raise TimeoutError("connection exceeded total_timeout_s")
+    connected.result()
+
+
 @contextmanager
 def request(
     method: str,
@@ -430,26 +510,49 @@ def request(
     *,
     proxy_mode: str = "auto",
 ) -> Iterator[http.client.HTTPResponse]:
+    outer = HTTP_DEADLINE.get()
+    deadline = time.monotonic() + timeout if outer is None else outer
     check_checkpoint()
     u = urlsplit(url)
     if u.scheme not in ("http", "https"):
         raise ValueError("invalid storage URL")
     proxy = _resolve_proxy(u.scheme, u.hostname, proxy_mode)
     client = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+    connect_timeout = max(0.05, min(timeout, _time_left(deadline)))
+
+    class TimedResponse(http.client.HTTPResponse):
+        def __init__(self, sock: socket.socket, *args: Any, **kwargs: Any):
+            super().__init__(sock, *args, **kwargs)
+            limit_response(self, deadline, timeout)
+
     auth = {"Authorization": "Bearer " + token} if token else {}
     target = (u.path or "/") + ("?" + u.query if u.query else "")
     if proxy:
         pu = urlsplit(proxy if "://" in proxy else "http://" + proxy)
-        conn = client(pu.netloc, timeout=max(0.01, timeout))
+        conn = client(pu.netloc, timeout=connect_timeout)
         if u.scheme == "https":
             conn.set_tunnel(u.hostname or "", u.port or 443)
         else:
             target = url
     else:
-        conn = client(u.netloc, timeout=max(0.01, timeout))
+        conn = client(u.netloc, timeout=connect_timeout)
     with closing(conn):
-        conn.request(method, target, body, {**auth, **(headers or {})})
+        conn.response_class = TimedResponse
+        _connect(conn, deadline)
+        sock = conn.sock
+        assert sock is not None
+
+        def blocks(stream: BinaryIO) -> Iterator[bytes]:
+            while block := stream.read(BLOCK):
+                sock.settimeout(max(0.05, min(timeout, _time_left(deadline))))
+                yield block
+
+        data = body if body is None or isinstance(body, bytes) else blocks(body)
+        sock.settimeout(max(0.05, min(timeout, _time_left(deadline))))
+        conn.request(method, target, data, {**auth, **(headers or {})})
+        sock.settimeout(max(0.05, min(timeout, _time_left(deadline))))
         with conn.getresponse() as r:
+            _time_left(deadline)
             if a := getattr(_local, "agent", None):
                 status = r.status
                 kind = "success" if status < 300 else "server" if status >= 500 else "other"
@@ -675,10 +778,11 @@ def renewed(plan: Json, token: str, timeout: float) -> bool:
 
 def download(plan: Json, item: Json, path: Path, timeout: float) -> tuple[str, str]:
     timeout = min(timeout, plan.get("transfer_timeout_s", timeout))
+    deadline = time.monotonic() + timeout
     for delay in backoff():
         token = ""
         hashes = Digests()
-        remaining(timeout)
+        remaining(_time_left(deadline))
         try:
             if plan["driver"] == "posix":
                 with Path(item["uri"]).open("rb") as src:
@@ -700,7 +804,7 @@ def download(plan: Json, item: Json, path: Path, timeout: float) -> tuple[str, s
                     "GET",
                     url,
                     token,
-                    remaining(timeout),
+                    remaining(_time_left(deadline)),
                     headers=headers,
                     proxy_mode=plan.get("proxy", "auto"),
                 ) as r:
@@ -710,8 +814,12 @@ def download(plan: Json, item: Json, path: Path, timeout: float) -> tuple[str, s
                     if r.status == 206 and n:
                         hash_file(path, hashes)
                     with path.open("ab" if r.status == 206 else "wb") as dest:
-                        while block := r.read1(BLOCK):
-                            remaining(timeout)
+                        while True:
+                            remaining(_time_left(deadline))
+                            block = r.read1(BLOCK)
+                            remaining(_time_left(deadline))
+                            if not block:
+                                break
                             dest.write(block)
                             hashes.update(block)
                         dest.flush()
@@ -740,12 +848,14 @@ def download(plan: Json, item: Json, path: Path, timeout: float) -> tuple[str, s
                 or getattr(exc, "errno", 0) in (400, 403)
             ):
                 raise
+            left = _time_left(deadline)
             note_retry("download", item["size_bytes"] if isinstance(exc, ValueError) else 0)
             if getattr(exc, "errno", None) == 401:
-                if not renewed(plan, token, timeout):
+                if not renewed(plan, token, left):
                     raise
             else:
-                pause(delay)
+                # Leave room for the range or digest retry within this budget.
+                pause(min(delay, left / 2))
     raise TimeoutError("download failed")
 
 
@@ -1204,6 +1314,7 @@ class Agent:
         self.stop, self.done = threading.Event(), threading.Event()
         self.release = slot.parent / "release"
         self.kill: Callable[[], None] | None = None
+        self.kill_at = 0.0
         self.tail = b""
         self.latest: Json = {}
         self.baseline = telemetry().get("oom_kill", 0)
@@ -1276,22 +1387,23 @@ class Agent:
         release = self.release
         channel = self.slot / "control.json"
         while True:
-            with suppress(OSError, ValueError):
+            requested = False
+            with suppress(OSError, ValueError, TypeError):
                 if channel.exists():
                     msg = json.loads(channel.read_bytes())
-                    if msg.get("fence", self.fence) == self.fence:
+                    if isinstance(msg, dict) and msg.get("fence", self.fence) == self.fence:
+                        requested = bool(msg.get("stop"))
                         self.stop_by = max(self.stop_by, float(msg.get("stop_by", 0)))
-                        if msg.get("stop"):
-                            self.stop.set()
-            end = self.stop.wait(0.05) or release.exists() or time.time() >= self.stop_by
+            end = requested or self.stop.wait(0.05) or release.exists() or time.time() >= self.stop_by
             if end or (time.time() >= self.stop_by - window and not sentinel.exists()):
                 with suppress(OSError):
                     sentinel.touch()
             if end:
                 break
+        # Publish the grace deadline before the run loop can observe the stop.
+        self.kill_at = min(self.stop_by, time.time() + window)
         self.stop.set()
-        kill_at = min(self.stop_by, time.time() + window)
-        while not release.exists() and time.time() < kill_at:
+        while not release.exists() and time.time() < self.kill_at:
             time.sleep(0.05)
         if kill := self.kill:
             kill()
@@ -1300,6 +1412,11 @@ class Agent:
         time.sleep(self.grace)
         (self.slot / "lost").touch()
         os._exit(1)
+
+    def _kill_if_due(self) -> None:
+        kill = self.kill
+        if kill and self.stop.is_set() and (time.time() >= self.kill_at or self.release.exists()):
+            kill()
 
     def publish(self, name: str, **fields: Any) -> None:
         terminal = name == "terminal"
@@ -1426,6 +1543,8 @@ class Agent:
             running = time.monotonic()
             proc, self.kill = launch(self.spec["command"], self.root, self.env)
             trainer_started = True
+            # The guard may have exhausted the grace period while launch blocked.
+            self._kill_if_due()
             operation = "run"
             self.phase = "running"
 
@@ -1439,6 +1558,7 @@ class Agent:
             reader.start()
             try:
                 while proc.poll() is None:
+                    self._kill_if_due()
                     scan()
                     time.sleep(0.05)
                 code = proc.wait()

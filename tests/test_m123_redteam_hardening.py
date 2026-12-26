@@ -28,7 +28,10 @@ from ml_orch_v2.types import (
 from ml_orch_v2.workflow import WorkflowEngine
 
 
-def test_p0_1_gen2_warm_bind_failed_rolls_back_and_retries_cleanly(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("create_timeout_s", [30, 480])
+def test_p0_1_gen2_warm_bind_failed_rolls_back_and_retries_cleanly(
+    tmp_path: Path, monkeypatch, create_timeout_s
+) -> None:
     """P0-1: gen>=2 access() SSLEOFError rolls back generation/stop_by/cost and re-queues cleanly."""
     m, c = setup(tmp_path)
     first = m.submit("g", replace(SPEC, duration_s=600, keep_warm_s=300))
@@ -51,11 +54,19 @@ def test_p0_1_gen2_warm_bind_failed_rolls_back_and_retries_cleanly(tmp_path: Pat
     # Needs 600s > remaining 200s -> triggers #12 warm extension + #20 gen>=2 BIND_FAILED rollback.
     second = m.submit(
         "g",
-        replace(SPEC, duration_s=600, keep_warm_s=0, reuse_policy="prefer", acquire_timeout_s=3600),
+        replace(
+            SPEC,
+            duration_s=600,
+            create_timeout_s=create_timeout_s,
+            keep_warm_s=0,
+            reuse_policy="prefer",
+            acquire_timeout_s=3600,
+        ),
     )
     assert second["acquisition_state"] == "waiting_capacity"
     rolled = m.db.one(DEV, did)
     assert rolled["generation"] == 1
+    assert rolled["create_by"] == before["create_by"]
     assert rolled["stop_by"] == before["stop_by"]
     assert rolled["worst_case_cost"] == before["worst_case_cost"]
     assert rolled["keep_warm_until"] == before["keep_warm_until"]

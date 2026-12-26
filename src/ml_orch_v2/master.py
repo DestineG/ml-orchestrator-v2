@@ -27,7 +27,7 @@ from . import acquisition, planning, recovery, staging
 from .adapters.compute_autodl import AutoDLAdapter
 from .adapters.compute_colab import ColabAdapter
 from .adapters.compute_local import LocalProcessCompute
-from .adapters.registry import StorageRegistry, settings, storages, targets
+from .adapters.registry import StorageRegistry, protect_pinned_instances, settings, storages, targets
 from .adapters.remote import transport_guard
 from .agent.node_agent import lock_agent, redact, training_env
 from .db import Database
@@ -239,6 +239,8 @@ class LocalMaster:
             if compute is not None
             else targets(self.root / "slots", config, state_root=self.root)
         )
+        if compute is not None:
+            protect_pinned_instances(self.compute)
         for provider_id, adapter in self.compute.items():
             if isinstance(adapter, ColabAdapter):
                 adapter.is_active = lambda did, provider=provider_id: bool(
@@ -509,6 +511,7 @@ class LocalMaster:
         reclaim: str | None = None,
     ) -> list[Candidate]:
         result: list[Candidate] = []
+        balances: dict[tuple[str, str], float | None] = {}
         if (explicit or spec.reuse_policy != "never") and policy(grant).allow_reuse:
             now = self.clock()
             grant_policy = policy(grant)
@@ -558,6 +561,22 @@ class LocalMaster:
                             or item.backend_ref != row["backend_ref"]
                         ):
                             continue
+                        # An expiring Colab snapshot can age out between the
+                        # offer and inventory. Do not revive it on fallback.
+                        if item.balance is not None or (
+                            isinstance(adapter, ColabAdapter) and adapter.usage_cache_ttl_s > 0
+                        ):
+                            key = offer.billing_unit, offer.billing_account_id or offer.provider_id
+                            # Sibling targets may have different cache ages.
+                            # No higher reading can erase a low one in this pass.
+                            prior = balances.get(key, item.balance)
+                            balances[key] = (
+                                min(prior, item.balance)
+                                if prior is not None
+                                and item.balance is not None
+                                and math.isfinite(item.balance)
+                                else None
+                            )
                         if item.state == "finished" or (
                             item.state == "unstarted" and gen >= 2 and row["handoff_until"]
                         ):
@@ -583,6 +602,12 @@ class LocalMaster:
             raise StaleLease()
         if not explicit and spec.reuse_policy != "require":
             result.extend((offer, None, None) for offer in offers)
+        # Inventory follows offer collection. Use its newer account snapshot
+        # for warm extensions and any cold fallback on the same account.
+        for i, (candidate, device, generation) in enumerate(result):
+            key = candidate.billing_unit, candidate.billing_account_id or candidate.provider_id
+            if key in balances:
+                result[i] = (replace(candidate, account_balance=balances[key]), device, generation)
         return result
 
     @scoped
@@ -988,12 +1013,18 @@ class LocalMaster:
                 )
                 if fresh is None:
                     raise CapacityUnavailable("offer withdrawn")
-                offer = replace(
-                    offer, account_balance=fresh.account_balance, rate_per_hour=fresh.rate_per_hour
-                )
+                balance = fresh.account_balance
+                if (
+                    device is not None
+                    and balance is not None
+                    and math.isfinite(balance)
+                    and offer.account_balance is not None
+                ):
+                    balance = min(offer.account_balance, balance)
+                offer = replace(offer, account_balance=balance, rate_per_hour=fresh.rate_per_hour)
             started = monotonic()
             tid = "t" + secrets.token_hex(10)
-            warm_rollback: tuple[float, float, float | None] | None = None
+            warm_rollback: tuple[float, float, float, float | None] | None = None
             with self.db.transaction() as c:
                 now = self.clock()
                 acquisition.expire(c, now)
@@ -1076,7 +1107,12 @@ class LocalMaster:
                             raise
                         rejected = exc
                         continue
-                    warm_rollback = (old["stop_by"], old["worst_case_cost"], old["keep_warm_until"])
+                    warm_rollback = (
+                        old["create_by"],
+                        old["stop_by"],
+                        old["worst_case_cost"],
+                        old["keep_warm_until"],
+                    )
                     gen, stop = old["generation"] + 1, old["stop_by"] + delta
                     deadline = min(deadline, stop)
                     c.execute(
@@ -1203,7 +1239,7 @@ class LocalMaster:
                     q["round_no"] > 1 or q["acquire_by"] > q["started_at"]
                 ) and acquisition.transient(exc)
                 if gen >= 2 and warm_rollback is not None:
-                    old_stop_by, old_worst, old_handoff_until = warm_rollback
+                    old_create_by, old_stop_by, old_worst, old_handoff_until = warm_rollback
                     now_fail = self.clock()
                     release_idle = old_handoff_until is None or old_handoff_until <= now_fail
                     restored_warm = (
@@ -1214,11 +1250,12 @@ class LocalMaster:
                     with self.db.transaction() as c:
                         rolled = c.execute(
                             """UPDATE device_leases SET generation=?,phase='active',
-                            stop_by=?,worst_case_cost=?,keep_warm_until=?,handoff_until=NULL
+                            create_by=?,stop_by=?,worst_case_cost=?,keep_warm_until=?,handoff_until=NULL
                             WHERE device_lease_id=? AND generation=?
                             AND phase='acquiring' AND NOT release_requested""",
                             (
                                 gen - 1,
+                                old_create_by,
                                 old_stop_by,
                                 old_worst,
                                 restored_warm,
@@ -1447,6 +1484,11 @@ class LocalMaster:
         with self.db.transaction() as c:
             d = c.execute(DEV, (did,)).fetchone()
             if d["generation"] != gen:
+                return False
+            if d["backend_ref"] not in (None, backend) and isinstance(
+                self.compute.get(d["provider_id"]), AutoDLAdapter
+            ):
+                # A delayed ACK cannot replace a UUID established by recovery.
                 return False
             cancelled = c.execute(
                 """SELECT 1 FROM task_leases t JOIN run_acquisitions q USING(run_id)
@@ -2123,6 +2165,10 @@ class LocalMaster:
                     raise OrchError("Image save returned no image UUID")
                 event, payload = "image_saved", {"image_name": name, "image_uuid": str(uid)}
             except Exception as exc:  # noqa: BLE001 - record a definitive adapter failure before teardown
+                if isinstance(provider, AutoDLAdapter) and provider.image_save_pending(did):
+                    # Lost POST acknowledgement. Leave both barriers in place
+                    # so the next controller only polls the original request.
+                    return False
                 event, payload = (
                     "image_save_failed",
                     {"image_name": name, "error": redact(f"{type(exc).__name__}: {exc}")[:240]},
@@ -2616,6 +2662,18 @@ class LocalMaster:
             with self._maintenance(initial_deadline=initial_deadline):
                 self._reconcile(now, dispatch_due)
 
+    def _create_deadline(self, d: sqlite3.Row | Json) -> float:
+        deadline = float(d["create_by"] + d["visibility_grace_s"])
+        timeout = getattr(self.compute.get(d["provider_id"]), "pending_verify_timeout_s", None)
+        if (
+            d["generation"] == 1
+            and d["creation_state"] == "UNKNOWN"
+            and timeout is not None
+            and d["pending_verify_since"] is not None
+        ):
+            deadline = min(deadline, d["pending_verify_since"] + timeout)
+        return deadline
+
     def _expire_unknown(self, did: str, gen: int, now: float, *, terminated: bool = False) -> None:
         # Never infer absence from an inconclusive inventory. Fence the
         # original generation before cleanup, with no speculative successor.
@@ -2673,18 +2731,7 @@ class LocalMaster:
                         (t["last_heartbeat_at"], t["task_lease_id"]),
                     )
                     return
-                verify_timeout = getattr(
-                    self.compute.get(d["provider_id"]), "pending_verify_timeout_s", None
-                )
-                deadline = d["create_by"] + d["visibility_grace_s"]
-                if (
-                    gen == 1
-                    and d["creation_state"] == "UNKNOWN"
-                    and verify_timeout is not None
-                    and d["pending_verify_since"] is not None
-                ):
-                    deadline = min(deadline, d["pending_verify_since"] + verify_timeout)
-                if now < deadline:
+                if now < self._create_deadline(d):
                     return
                 reason = "CREATE_EXPIRED"
             elif t["phase"] == "running":
@@ -3143,7 +3190,7 @@ class LocalMaster:
             AND (?1 IS NULL OR run_id IN (SELECT value FROM json_each(?1)))""",
             None if runs is None else json.dumps(runs),
         ):
-            due = q["next_attempt_at"]
+            due = max(q["next_attempt_at"], q["retry_not_before"])
             if q["acquire_by"] > q["started_at"]:
                 due = min(due, q["acquire_by"])
             spec_q = json.loads(q["spec_json"])
@@ -3158,10 +3205,10 @@ class LocalMaster:
             if runs is not None or due > now:
                 interval = min(interval, max(0.0, due - now))
         verify_rows = self.db.rows(
-            """SELECT d.device_lease_id,d.generation,CASE
+            """SELECT d.device_lease_id,d.generation,d.provider_id,d.phase,d.creation_state,
+                d.create_by,d.visibility_grace_s,d.pending_verify_since,CASE
                 WHEN t.verify_until IS NOT NULL THEN t.verify_until
-                WHEN d.phase='acquiring' THEN d.create_by+d.visibility_grace_s
-                WHEN t.phase='running' THEN coalesce(t.last_heartbeat_at,t.started_at,t.created_at)
+                WHEN d.phase!='acquiring' AND t.phase='running' THEN coalesce(t.last_heartbeat_at,t.started_at,t.created_at)
                     + coalesce(json_extract(t.spec_json,'$.heartbeat_timeout_s'),?)
                 END AS due
             FROM task_leases t JOIN device_leases d USING(device_lease_id,generation)
@@ -3170,6 +3217,8 @@ class LocalMaster:
         )
         for vrow in verify_rows:
             due_v = vrow["due"]
+            if due_v is None and vrow["phase"] == "acquiring":
+                due_v = self._create_deadline(vrow)
             if due_v is None:
                 continue
             if (vrow["device_lease_id"], vrow["generation"]) in self._outage_devices and due_v <= now:

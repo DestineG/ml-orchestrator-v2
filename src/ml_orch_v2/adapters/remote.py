@@ -445,11 +445,12 @@ else: sys.exit(1)
 
 
 def control_source(path: str, payload: Json) -> str:
-    return f"""import os,json,time
+    return f"""import os,json,sys,time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from multiprocessing.connection import Client
 Json=dict
+{inspect.getsource(lock_agent)}
 {inspect.getsource(control)}
 control(Path({path!r}).expanduser().resolve(),{payload!r})
 """
@@ -512,15 +513,16 @@ class DetachedLease:
     def remote_python(self, did: str) -> str:
         return self.remote.python
 
-    def _ssh_timeout(
+    @contextmanager
+    def _ssh_attempt(
         self,
         did: str,
         delay: int,
         deadline: float | None,
         cancelled: Callable[[], bool] | None,
-    ) -> float:
-        """Run provider preflight after backoff, immediately before each SSH attempt."""
-        return self.transport_timeout(did, delay, deadline, cancelled)
+    ) -> Iterator[float]:
+        """A provider can keep its preflight valid through one SSH invocation."""
+        yield self.transport_timeout(did, delay, deadline, cancelled)
 
     def execute(
         self,
@@ -554,21 +556,21 @@ class DetachedLease:
                     if rem_retry <= 0:
                         break
                     delay = min(delay, int(rem_retry))
-                timeout = self._ssh_timeout(did, delay, deadline, cancelled)
-                try:
-                    reply = invoke("ssh", self.runner, command, input=source, timeout=timeout)
-                except (TimeoutError, subprocess.TimeoutExpired):
-                    if time.time() >= retry_limit:
-                        raise
-                    continue
+                with self._ssh_attempt(did, delay, deadline, cancelled) as timeout:
+                    try:
+                        reply = invoke("ssh", self.runner, command, input=source, timeout=timeout)
+                    except (TimeoutError, subprocess.TimeoutExpired):
+                        if time.time() >= retry_limit:
+                            raise
+                        continue
                 if not reply.returncode:
                     return reply.stdout.strip()
                 if reply.returncode != 255 or time.time() >= retry_limit:
                     break
             raise OSError("remote control unavailable")
         for delay in (0, 2, 4):
-            timeout = self._ssh_timeout(did, delay, deadline, cancelled)
-            reply = invoke("ssh", self.runner, command, input=source, timeout=timeout)
+            with self._ssh_attempt(did, delay, deadline, cancelled) as timeout:
+                reply = invoke("ssh", self.runner, command, input=source, timeout=timeout)
             if not reply.returncode:
                 return reply.stdout.strip()
             if not retry or reply.returncode != 255:

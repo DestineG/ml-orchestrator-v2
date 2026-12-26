@@ -409,6 +409,7 @@ def test_colab_anonymous_and_late_named_recovery_real_cli(tmp_path, http_root):
         sibling = tmp_path / ("orch-" + b["device_lease"])
         try:
             balance.write_text("98.25")
+            assert backend.snapshot() == 98.25
             m.reconcile()
             assert m.db.one(DEV, did)["balance_after"] == 98.25
             m.extend(b["run"], 10)
@@ -426,10 +427,10 @@ def test_colab_anonymous_and_late_named_recovery_real_cli(tmp_path, http_root):
             assert sibling.exists() and not orphan.exists() and not m.status(b["run"])["device_released"]
             assert m.db.one(DEV, did)["release_reason"] == "LATE_CREATE"
             (tmp_path / "uncertain").touch()
-            (tmp_path / "anonymous").touch()
             pending = m.submit("g", spec)
             d = pending["device_lease"]
-            # Simulate visibility grace already over. Anonymous evidence must still veto release.
+            # Only a new anonymous endpoint is evidence of a possible allocation.
+            (tmp_path / "anonymous").touch()
             (backend.root / d / "1/pending").write_text("0")
             assert not m.release(d)
             assert any("mystery-endpoint" in row["payload_json"] for row in m.db.events())

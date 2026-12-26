@@ -137,8 +137,9 @@ def freeze_late(
         """UPDATE device_leases SET backend_ref=?,creation_state='OBSERVED',actual_cost=NULL,
         release_requested=1,device_released=0,cleanup_pending=0,phase='releasing',released_at=NULL,
         release_reason=CASE WHEN release_reason='DEADLINE' THEN release_reason ELSE 'LATE_CREATE' END
-        WHERE device_lease_id=? AND (device_released OR cleanup_pending) AND release_rev<=? RETURNING device_lease_id,generation""",
-        (backend, did, observed_rev),
+        WHERE device_lease_id=? AND (device_released OR cleanup_pending) AND release_rev<=?
+        AND (backend_ref IS NULL OR backend_ref=?) RETURNING device_lease_id,generation""",
+        (backend, did, observed_rev, backend),
     )
     affected = {(device, gen) for device, gen in reopened}
     if not affected:

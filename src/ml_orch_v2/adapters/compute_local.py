@@ -59,13 +59,42 @@ def control(slot: Path, payload: Json) -> None:
         address = (slot / "endpoint").read_text() if os.name == "nt" else str(slot / "refresh")
         with Client(address) as conn:
             conn.send_bytes(json.dumps(payload).encode())
-    else:
+        return
+
+    # Lock a stable inode, not the document replaced by each delivery. Different
+    # masters can send snapshots of the same generation in either order.
+    channel = slot / "control.json"
+    with (slot / ".control.lock").open("a+b") as lock:
+        lock.seek(0)
+        lock_deadline = time.monotonic() + 2
+        while True:
+            try:
+                lock_agent(lock.fileno())
+                break
+            except (BlockingIOError, PermissionError):
+                if time.monotonic() >= lock_deadline:
+                    raise
+                time.sleep(0.01)
+        try:
+            previous = json.loads(channel.read_bytes())
+        except (FileNotFoundError, ValueError):
+            previous = {}
+        message = payload.copy()
+        if isinstance(previous, dict):
+            fence = previous.get("fence")
+            if fence is not None and message.setdefault("fence", fence) != fence:
+                raise OSError("control fence mismatch")
+            old_stop_by = previous.get("stop_by")
+            if isinstance(old_stop_by, (int, float)):
+                message["stop_by"] = max(old_stop_by, message.get("stop_by", old_stop_by))
+            if previous.get("stop"):
+                message["stop"] = True
         with NamedTemporaryFile(dir=slot, mode="w", delete=False) as f:
-            json.dump(payload, f)
+            json.dump(message, f)
         try:
             for attempt in range(20):
                 try:
-                    os.replace(f.name, slot / "control.json")
+                    os.replace(f.name, channel)
                     return
                 except PermissionError:
                     if attempt == 19:

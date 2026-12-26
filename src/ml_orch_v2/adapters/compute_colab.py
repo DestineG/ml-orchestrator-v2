@@ -6,7 +6,8 @@ import re
 import shlex
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -177,7 +178,7 @@ class ColabAdapter(DetachedLease):
     def offers(self, needs: HardwareNeeds) -> list[Offer]:
         if not self.shapes:
             return []
-        balance = self._cached_snapshot()
+        balance = self._fresh_balance(refresh=True)
         return [
             Offer(
                 self.provider_id,
@@ -194,24 +195,21 @@ class ColabAdapter(DetachedLease):
             for model, (ram, disk, rate) in self.shapes.items()
         ]
 
-    def snapshot(self) -> float | None:
+    def snapshot(self, *, allow_stale: bool = True) -> float | None:
         now_m = time.monotonic()
         try:
             bal = self.usage()
         except (ValueError, OSError, subprocess.SubprocessError):
-            return self._cached_balance()
+            return self._cached_balance() if allow_stale else None
         self._balance_cache = (bal, now_m)
         return bal
 
-    def _cached_snapshot(self) -> float | None:
-        now_m = time.monotonic()
-        if (
-            self.usage_cache_ttl_s > 0
-            and self._balance_cache is not None
-            and now_m - self._balance_cache[1] < self.usage_cache_ttl_s
-        ):
-            return self._balance_cache[0]
-        return self.snapshot()
+    def _fresh_balance(self, *, refresh: bool) -> float | None:
+        # A reporting snapshot can tolerate stale data. Admission cannot.
+        cached = self._balance_cache
+        if cached is not None and time.monotonic() - cached[1] < self.usage_cache_ttl_s:
+            return cached[0]
+        return self.snapshot(allow_stale=False) if refresh else None
 
     def _cached_balance(self) -> float | None:
         if self._balance_cache is None:
@@ -299,19 +297,22 @@ class ColabAdapter(DetachedLease):
                     raise
         raise OSError("sessions unavailable")
 
-    def _ssh_timeout(
+    @contextmanager
+    def _ssh_attempt(
         self,
         did: str,
         delay: int,
         deadline: float | None,
         cancelled: Callable[[], bool] | None,
-    ) -> float:
-        # Proxy-mode implicitly creates a CPU VM if a session was pruned.
-        # Never authorize an attempt (even a retry) using cached inventory.
-        timeout = self.transport_timeout(did, delay, deadline, cancelled)
-        if did not in self.sessions(timeout=timeout):
-            raise OSError(f"Colab session orch-{did} absent; refusing SSH proxy-mode")
-        return self.transport_timeout(did, 0, deadline, cancelled)
+    ) -> Iterator[float]:
+        # Back off outside the lock. Proxy-mode can implicitly create a CPU VM
+        # if a local release stops the session between preflight and SSH.
+        wait = self.transport_timeout(did, delay, deadline, cancelled)
+        with slot_lock(lease(self.root, did), timeout=wait):
+            timeout = self.transport_timeout(did, 0, deadline, cancelled)
+            if did not in self.sessions(timeout=timeout):
+                raise OSError(f"Colab session orch-{did} absent; refusing SSH proxy-mode")
+            yield self.transport_timeout(did, 0, deadline, cancelled)
 
     def ensure(
         self,
@@ -429,7 +430,7 @@ class ColabAdapter(DetachedLease):
                         ):
                             baseline_anon = {s[1:] for s in self._last_sessions[0] if s.startswith("?")}
                 # The preflight itself can overlap a stop, cancellation or deadline.
-                if baseline_anon:
+                if baseline_anon is not None:
                     write_marker(slot / "baseline", "\n".join(sorted(baseline_anon)))
                 timeout = self._create_timeout(slot, deadline)
                 call_start = time.monotonic()
@@ -540,7 +541,7 @@ class ColabAdapter(DetachedLease):
             for line in out_clean.splitlines()
         )
         ambiguous = re.search(
-            r"\b(?:created\s+session|session\s+created|assigned|endpoint|polling|connected|started)\b",
+            r"\b(?:created|assigned|endpoint|polling|connected|started)\b",
             message,
             re.IGNORECASE,
         )
@@ -652,7 +653,7 @@ class ColabAdapter(DetachedLease):
         for slot in known:
             if slot.parent.name in sessions:
                 (slot / "absent").unlink(missing_ok=True)
-        balance = self.snapshot()
+        balance = self._fresh_balance(refresh=False)
         rows = []
         for did in sessions - {s.parent.name for s in known}:
             if not did.startswith("?") and device_lease_id in (None, did):
@@ -660,10 +661,7 @@ class ColabAdapter(DetachedLease):
         for slot in known:
             did = slot.parent.name
             status = "running"
-            try:
-                starting = time.time() < float((slot / "starting").read_text())
-            except FileNotFoundError:
-                starting = False
+            starting = pending(slot, "starting")
             if did in sessions and (slot.parent / "release").exists():
                 # A late provider handle must remain visible for master cleanup.
                 status = "lost"
@@ -724,10 +722,20 @@ class ColabAdapter(DetachedLease):
             except (OSError, subprocess.SubprocessError):
                 return ReleaseResult(False, warning="Colab release could not be verified")
 
+    @staticmethod
+    def _baseline(slot: Path) -> set[str]:
+        try:
+            return set((slot / "baseline").read_text().splitlines())
+        except FileNotFoundError:
+            return set()
+
     def _release(self, d: Path, backend_ref: str | None) -> ReleaseResult:
         did = d.name
         (d / "release").touch()
         known = slots(self.root, did)
+        # A live assignment can outlast the shorter ambiguity window. A stale
+        # starting marker from a crashed creator expires at its own deadline.
+        starting = any(pending(s, "starting") for s in known)
         endpoints = {p.read_text() for p in d.glob("*/endpoint")}
         first = d / "1"
         rejected, observed = first / "rejected", d / "observed"
@@ -742,9 +750,13 @@ class ColabAdapter(DetachedLease):
             if did in before:
                 observed.touch()
                 endpoints.update(p.read_text() for p in d.glob("*/endpoint"))
-            elif rejected.exists() and not uncertain and not any(pending(s) for s in known):
-                baseline = first / "baseline"
-                prior = set(baseline.read_text().splitlines()) if baseline.exists() else set()
+            elif (
+                rejected.exists()
+                and not uncertain
+                and not starting
+                and not any(pending(s) for s in known)
+            ):
+                prior = self._baseline(first)
                 if {s[1:] for s in before if s.startswith("?")} <= prior and not observed.exists():
                     (d / "released").touch()
                     return ReleaseResult(True, balance=self._cached_balance(), never_created=True)
@@ -765,6 +777,10 @@ class ColabAdapter(DetachedLease):
         if did in sessions or endpoints & anonymous:
             return ReleaseResult(False, balance=self.snapshot(), warning="Colab stop not confirmed")
         if failed or not endpoints or any((s / "uncertain").exists() for s in known):
+            if expired and not starting and not observed.exists():
+                # Both inventories lack the named lease. Only endpoints already
+                # present before this assignment can be excluded as unrelated.
+                anonymous.difference_update(self._baseline(first))
             for sibling in slots(self.root, None):
                 endpoint = sibling / "endpoint"
                 if (
@@ -784,8 +800,8 @@ class ColabAdapter(DetachedLease):
         if observed.exists():
             for slot in known:
                 (slot / "pending").unlink(missing_ok=True)
-        if any(pending(s) for s in known):
-            return ReleaseResult(False, balance=self.snapshot())
+        if starting or any(pending(s) for s in known):
+            return ReleaseResult(False, balance=self._cached_balance())
         (d / "released").touch()
         never_created = (rejected.exists() or expired) and not observed.exists()
         return ReleaseResult(True, balance=self.snapshot(), never_created=never_created)

@@ -30,7 +30,7 @@ CODES = (  # noqa: SIM905
     "UNHEALTHY HANDOFF_RETRY IO TIMEOUT EXIT INVALID RETRY FAILED MISSING CAPACITY_UNAVAILABLE "
     "PENDING_VERIFY BUDGET_EXCEEDED BALANCE_BELOW_FLOOR CONCURRENCY_LIMIT READ_ONLY_VIOLATION "
     "PROVIDER_RATE_LIMITED HARDWARE_INELIGIBLE PROVIDER_AUTH_ERROR WARM_DEVICE_UNAVAILABLE "
-    "NO_COMPATIBLE_ACCESS TRANSIENT_IO"
+    "NO_COMPATIBLE_ACCESS TRANSIENT_IO BOOTSTRAP_FAILED"
 ).split()
 NUMBERS = "v ts generation seq diag_seq attempt retry duration_ms bytes acked_bytes files rc http_status backoff_ms release_confirm_ms dropped_events".split()  # noqa: SIM905
 ENUMS = {"op": OPS, "error_code": CODES, "level": LEVELS, "side": ("node", "master")}

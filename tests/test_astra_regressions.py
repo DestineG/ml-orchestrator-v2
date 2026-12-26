@@ -112,6 +112,8 @@ def test_claim_vs_release_process_barriers(tmp_path, kind, monkeypatch):
         # A delayed RPC can outlive even the visibility grace and an absence proof.
         marker = tmp_path / "slots/d1/1/pending"
         marker.write_text("0")
+        if kind == "colab":
+            (marker.parent / "starting").write_text("0")
         if kind == "slurm":
             assert not backend.release("d1").clean
             os.utime(marker.parent / "absent", (time.time() - 5,) * 2)

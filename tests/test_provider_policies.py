@@ -181,7 +181,7 @@ def test_named_colab_inventory_and_sibling_identity(tmp_path, http_root):
             a.calls.clear()
             for n in (1, 2):
                 m.reconcile()
-                assert sum(c[:2] == ["colab", "usage"] for c, _, _ in a.calls) == n
+                assert not any(c[:2] == ["colab", "usage"] for c, _, _ in a.calls)
                 # One inventory plus a fresh existence guard per SSH attempt.
                 probes = sum(c[:2] == ["colab", "sessions"] for c, _, _ in a.calls)
                 assert probes == n + len(a.calls_for("ssh"))
