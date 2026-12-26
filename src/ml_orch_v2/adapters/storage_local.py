@@ -60,7 +60,19 @@ class LocalFSStorage(Service):
 
     def list_tree(self, root_uri: str) -> list[ObjectMeta]:
         root = local_path(self.check(root_uri))
-        return [self._metadata(p) for p in sorted(root.rglob("*")) if p.is_file() and p.resolve() == p]
+
+        def fail(error: OSError) -> None:
+            raise error
+
+        # rglob silently skips inaccessible directories, yielding a partial seal.
+        paths = []
+        for directory, dirs, files in root.walk(on_error=fail):
+            dirs[:] = [name for name in dirs if not (directory / name).is_junction()]
+            for name in files:
+                path = directory / name
+                if path.resolve() == path and path.is_file():
+                    paths.append(path)
+        return [self._metadata(p) for p in sorted(paths)]
 
     def checkpoint_names(self, namespace: str) -> list[str]:
         root = local_path(self.check(namespace, True))

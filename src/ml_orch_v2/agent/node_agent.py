@@ -18,7 +18,7 @@ import time
 from collections import Counter, deque
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from io import BytesIO
 from itertools import count
 from multiprocessing.connection import Listener
@@ -126,6 +126,10 @@ class Checkpoints:
         return self.cancelled.is_set()
 
     def offer(self, seq: int, file: Path) -> None:
+        # The ledger stores signed 64-bit sequences. An invalid high watermark
+        # would otherwise supersede every later checkpoint.
+        if type(seq) is not int or not 0 < seq < 2**63:
+            return
         with self.cv:
             if seq > self.high and self.deadline is None and not self.stopped():
                 self.superseded += int(self.pending is not None)
@@ -210,23 +214,42 @@ def launch(command: list[str], root: Path, env: Json) -> tuple[Popen[bytes], Cal
         import ctypes
 
         flags = subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        proc = Popen(command, cwd=cwd, env=env, creationflags=flags, **io)
         kernel = ctypes.WinDLL("kernel32")
         kernel.CreateJobObjectW.restype = ctypes.c_void_p
         job = ctypes.c_void_p(kernel.CreateJobObjectW(None, None))
-        # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE also covers supervisor crashes.
-        info = ctypes.create_string_buffer(144 if sys.maxsize > 2**32 else 112)
-        ctypes.c_uint32.from_buffer(info, 16).value = 0x2000
-        handle = ctypes.c_void_p(int(vars(proc)["_handle"]))
-        configured = kernel.SetInformationJobObject(job, 9, info, len(info))
-        if not configured or not kernel.AssignProcessToJobObject(job, handle):
-            proc.kill()
-            raise OSError("job assignment failed")
-
-        (root.parent / "child_pgid").write_text(str(proc.pid))
+        if not job:
+            raise OSError("job creation failed")
+        job_lock = threading.Lock()
 
         def kill() -> None:
-            kernel.TerminateJobObject(job, 1)
+            # Both the deadline guard and the main loop can call this.
+            with job_lock:
+                if job:
+                    try:
+                        kernel.TerminateJobObject(job, 1)
+                    finally:
+                        kernel.CloseHandle(job)
+                        job.value = None
+
+        try:
+            # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE also covers supervisor crashes.
+            info = ctypes.create_string_buffer(144 if sys.maxsize > 2**32 else 112)
+            ctypes.c_uint32.from_buffer(info, 16).value = 0x2000
+            if not kernel.SetInformationJobObject(job, 9, info, len(info)):
+                raise OSError("job configuration failed")
+            proc = Popen(command, cwd=cwd, env=env, creationflags=flags, **io)
+            try:
+                handle = ctypes.c_void_p(int(vars(proc)["_handle"]))
+                if not kernel.AssignProcessToJobObject(job, handle):
+                    raise OSError("job assignment failed")
+                (root.parent / "child_pgid").write_text(str(proc.pid))
+            except BaseException:
+                with proc:
+                    proc.kill()
+                raise
+        except BaseException:
+            kill()
+            raise
     else:
         # A dedicated group leader gets EOF even when the supervisor dies by SIGKILL.
         if sys.version_info >= (3, 11):  # noqa: UP036 - remote agent runs on Py3.8+ containers
@@ -259,6 +282,7 @@ def launch(command: list[str], root: Path, env: Json) -> tuple[Popen[bytes], Cal
 
         try:
             proc_kw: dict[str, Any] = {}
+            setup = ""
             if sys.version_info >= (3, 11):  # noqa: UP036 - remote agent runs on Py3.8+ containers
                 if sys.platform == "linux":
                     # Set the death signal before exec, never preexec_fn in a threaded supervisor.
@@ -267,7 +291,7 @@ def launch(command: list[str], root: Path, env: Json) -> tuple[Popen[bytes], Cal
                         "ctypes.CDLL(None).prctl(1,9,0,0,0)==0 and os.getppid()==p "
                         "and os.execvpe(sys.argv[2],sys.argv[2:],os.environ); sys.exit(1)"
                     )
-                    command = [sys.executable, "-IS", "-c", setup, str(os.getpid()), *command]
+                    command = [str(os.getpid()), *command]
                 proc_kw["process_group"] = leader.pid
             elif sys.platform == "linux":
                 setup = (
@@ -276,31 +300,45 @@ def launch(command: list[str], root: Path, env: Json) -> tuple[Popen[bytes], Cal
                     "ctypes.CDLL(None).prctl(1,9,0,0,0)==0 and os.getppid()==p "
                     "and os.execvpe(sys.argv[3],sys.argv[3:],os.environ); sys.exit(1)"
                 )
-                command = [
-                    sys.executable,
-                    "-IS",
-                    "-c",
-                    setup,
-                    str(os.getpid()),
-                    str(leader.pid),
-                    *command,
-                ]
+                command = [str(os.getpid()), str(leader.pid), *command]
             else:
                 setup = (
                     "import os,sys; os.setpgid(0,int(sys.argv[1])); "
                     "os.execvpe(sys.argv[2],sys.argv[2:],os.environ)"
                 )
-                command = [sys.executable, "-IS", "-c", setup, str(leader.pid), *command]
-            proc = Popen(
-                command,
-                cwd=cwd,
-                env=env,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                **proc_kw,
-                **io,
-            )
-            (root.parent / "child_pgid").write_text(str(leader.pid))
-        except (OSError, ValueError):
+                command = [str(leader.pid), *command]
+            with ExitStack() as pipes:
+                if setup:
+                    # Popen confirms only the Python wrapper. A successful exec closes
+                    # this descriptor, while setup/exec failure writes a single byte.
+                    r, w = os.pipe()
+                    reader = pipes.enter_context(os.fdopen(r, "rb"))
+                    writer = pipes.enter_context(os.fdopen(w, "wb"))
+                    proc_kw["pass_fds"] = (w,)
+                    wrapper = (
+                        "import os,sys\nfd=int(sys.argv.pop(1))\nos.set_inheritable(fd,False)\n"
+                        f"try:\n    {setup}\nfinally:\n    os.write(fd,b'1')"
+                    )
+                    command = [sys.executable, "-IS", "-c", wrapper, str(w), *command]
+                proc = Popen(
+                    command,
+                    cwd=cwd,
+                    env=env,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    **proc_kw,
+                    **io,
+                )
+                try:
+                    (root.parent / "child_pgid").write_text(str(leader.pid))
+                    if setup:
+                        writer.close()
+                        if reader.read(1):
+                            raise OSError("trainer exec failed")
+                except BaseException:
+                    with proc:
+                        proc.kill()
+                    raise
+        except BaseException:
             kill()
             raise
 
@@ -372,9 +410,12 @@ def _resolve_proxy(scheme: str, hostname: str | None, proxy_mode: str = "auto") 
         return env_val.strip() or None
     if _is_private_host(hostname):
         return None
-    with suppress(Exception):
+    try:
         if proxy_bypass(hostname):
             return None
+    except (OSError, ValueError, re.error):
+        if agent := getattr(_local, "agent", None):
+            agent.note_diagnostic_gap()
     return getproxies().get(scheme)
 
 
@@ -1181,10 +1222,15 @@ class Agent:
             cache_fast_hits=0,
             cache_rehash_bytes=0,
             cache_invalidations=0,
+            diagnostic_gaps=0,
         )
         self.ckpt = dict.fromkeys(("committed", "superseded", "max_upload_ms", "max_stall_ms"), 0)
         self.http: Counter[str] = Counter()
         self.box: deque[Json] = deque(maxlen=16)
+
+    def note_diagnostic_gap(self) -> None:
+        with transfer_lock(self):
+            self.transfer["diagnostic_gaps"] += 1
 
     def summary(self, terminal: bool, failed: bool) -> Json:
         total = self.transfer["download_bytes"] + self.transfer["upload_bytes"]
@@ -1247,8 +1293,8 @@ class Agent:
         kill_at = min(self.stop_by, time.time() + window)
         while not release.exists() and time.time() < kill_at:
             time.sleep(0.05)
-        if self.kill:
-            self.kill()
+        if kill := self.kill:
+            kill()
         while not release.exists() and time.time() < self.stop_by:
             time.sleep(0.05)
         time.sleep(self.grace)
@@ -1270,11 +1316,16 @@ class Agent:
             text = text[512:]
         failed = bool(fields.get("exit_code") or fields.get("log_gap") or self.box)
         if self.level in ("info", "debug") or (self.level != "off" and terminal and failed):
-            with suppress(Exception):
-                sample = json.dumps(self.summary(terminal, failed)).encode()
+            try:
+                sample = json.dumps(self.summary(terminal, failed), allow_nan=False).encode()
                 budget = 4096 if terminal else min(1024, 8181 - len(data))
                 if len(sample) <= budget:
                     data = data[:-1] + b', "diag": ' + sample + b"}"
+                else:
+                    self.note_diagnostic_gap()
+            except (TypeError, ValueError, OverflowError, RuntimeError):
+                # Concurrent updates can invalidate a diagnostic snapshot.
+                self.note_diagnostic_gap()
         upload(self.target, name + ".json", data, self.grace)
 
     def monitor(self) -> None:
@@ -1345,7 +1396,10 @@ class Agent:
             threading.Thread(target=job, daemon=True).start()
         if any(p.get("access_token") for p in self.stores):
             threading.Thread(target=self.refresh, daemon=True).start()
-        code, gap = -1, False
+        code: int | None = None
+        gap = trainer_started = False
+        operation = "download"
+        failure_phase: str | None = None
         queue = Checkpoints(self.checkpoint, self.release)
 
         def scan() -> None:
@@ -1365,12 +1419,15 @@ class Agent:
             self.cache.prune()
             self.phases["download"] = max(0, elapsed(self.start) - self.phases["verify"])
             input_modes(self.root, 0o555)
+            operation = "launch"
             released = (self.slot.parent / "release").exists()
             if released or self.stop.is_set() or time.time() >= self.stop_by:
                 raise ValueError("stopped")
-            self.phase = "running"
             running = time.monotonic()
             proc, self.kill = launch(self.spec["command"], self.root, self.env)
+            trainer_started = True
+            operation = "run"
+            self.phase = "running"
 
             def drain() -> None:
                 assert proc.stdout
@@ -1380,25 +1437,34 @@ class Agent:
 
             reader = threading.Thread(target=drain, daemon=True)
             reader.start()
-            while proc.poll() is None:
-                scan()
-                time.sleep(0.05)
-            code = proc.wait()
-            self.phases["run"] = elapsed(running)
-            self.kill()
-            self.kill = None
-            reader.join(3)
+            try:
+                while proc.poll() is None:
+                    scan()
+                    time.sleep(0.05)
+                code = proc.wait()
+                self.phases["run"] = elapsed(running)
+            finally:
+                self.kill()
+                self.kill = None
+                if code is None:
+                    # Reap an interrupted trainer without inventing an exit code.
+                    proc.wait(timeout=3)
+                reader.join(3)
             gap = reader.is_alive()
             scan()
         except ERRORS as exc:
             self.tail += type(exc).__name__.encode()
             gap = True
+            if code is None:
+                failure_phase = operation
+            error = "TIMEOUT" if isinstance(exc, TimeoutError) else "FAILED"
+            self.box.append({"op": operation, "error_code": error})
         finally:
             if self.kill:
                 self.kill()
         self.phase = "finalizing"
         if code:
-            self.box.append({"op": "run" if not gap else "download", "error_code": "EXIT", "rc": code})
+            self.box.append({"op": "run", "error_code": "EXIT", "rc": code})
         started = time.monotonic()
         outputs = self.outputs() if code == 0 else []
         self.phases["outputs"] = elapsed(started)
@@ -1412,7 +1478,14 @@ class Agent:
         end = time.monotonic() + self.grace
         while True:
             try:
-                self.publish("terminal", exit_code=code, log_gap=gap, outputs=outputs)
+                self.publish(
+                    "terminal",
+                    exit_code=code,
+                    trainer_started=trainer_started,
+                    failure_phase=failure_phase,
+                    log_gap=gap,
+                    outputs=outputs,
+                )
                 self.done.set()
                 return
             except ERRORS:

@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import ctypes
 import http.client
 import json
 import logging
-import math
 import os
 import re
-import signal
 import subprocess
 import threading
 import time
@@ -21,6 +18,7 @@ from typing import Any, Literal
 from urllib.parse import quote, urlsplit
 
 from ..agent.node_agent import redact, request
+from ..diagnostics import span
 from ..types import (
     BalanceBelowFloor,
     BootstrapFailed,
@@ -41,7 +39,7 @@ from ..types import (
     TaskSpec,
     default_speed_rank,
 )
-from . import health
+from . import _process, health
 from .compute_ssh import cleanup_lease
 from .remote import (
     DetachedLease,
@@ -99,7 +97,6 @@ PRESENT_STATUSES = (
     | SAVING_STATUSES
     | {"running", "releasing", "removing", "error", "failed", "create_failed"}
 )
-IMAGE_IN_PROGRESS = frozenset({"saving", "creating", "building", "pending"})
 IMAGE_DONE = frozenset({"finished", "active", "available", "normal", "success"})
 HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,253}[A-Za-z0-9])?$")
 
@@ -110,134 +107,10 @@ def _scrub(text: str, token: str | None = None) -> str:
     return redact(text)
 
 
-def _win_kernel32() -> Any:
-    windll_cls = getattr(ctypes, "WinDLL", None)
-    if os.name != "nt" or windll_cls is None:
-        return None
-    k32 = windll_cls("kernel32", use_last_error=True)
-    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
-    k32.OpenProcess.restype = ctypes.c_void_p
-    k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
-    k32.GetExitCodeProcess.restype = ctypes.c_int
-    k32.GetProcessTimes.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_uint64),
-        ctypes.POINTER(ctypes.c_uint64),
-        ctypes.POINTER(ctypes.c_uint64),
-        ctypes.POINTER(ctypes.c_uint64),
-    ]
-    k32.GetProcessTimes.restype = ctypes.c_int
-    k32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-    k32.TerminateProcess.restype = ctypes.c_int
-    k32.CloseHandle.argtypes = [ctypes.c_void_p]
-    k32.CloseHandle.restype = ctypes.c_int
-    return k32
-
-
-def _reap_child(pid: int) -> None:
-    waitpid = getattr(os, "waitpid", None)
-    wnohang = getattr(os, "WNOHANG", None)
-    if callable(waitpid) and wnohang is not None:
-        with suppress(ChildProcessError, OSError):
-            waitpid(pid, wnohang)
-
-
-def _process_birth(pid: int) -> int | None:
-    """Return OS process creation timestamp for PID-reuse verification, or None if not alive."""
-    if pid <= 1:
-        return None
-    if os.name == "nt":
-        k32 = _win_kernel32()
-        if k32 is None:
-            return None
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
-        if not handle:
-            return None
-        try:
-            code = ctypes.c_uint32(0)
-            if not k32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 259:
-                return None
-            c_t, e_t, k_t, u_t = (
-                ctypes.c_uint64(0),
-                ctypes.c_uint64(0),
-                ctypes.c_uint64(0),
-                ctypes.c_uint64(0),
-            )
-            if not k32.GetProcessTimes(
-                handle, ctypes.byref(c_t), ctypes.byref(e_t), ctypes.byref(k_t), ctypes.byref(u_t)
-            ):
-                return None
-            return int(c_t.value)
-        finally:
-            k32.CloseHandle(handle)
-    _reap_child(pid)
-    stat_path = Path(f"/proc/{pid}/stat")
-    if stat_path.is_file():
-        try:
-            raw = stat_path.read_text(encoding="utf-8", errors="replace")
-            after = raw.rsplit(")", 1)[1].split()
-            if not after or after[0] == "Z":
-                return None
-            return int(after[19])
-        except (OSError, IndexError, ValueError):
-            return None
-    return None
-
-
-def _pid_matches(pid: int, expected_birth: int | None) -> bool:
-    return type(expected_birth) is int and expected_birth > 0 and _process_birth(pid) == expected_birth
-
-
-def _terminate_pid(pid: int, expected_birth: int | None = None) -> None:
-    if pid <= 1 or type(expected_birth) is not int or expected_birth <= 0:
-        return
-    if os.name == "nt":
-        k32 = _win_kernel32()
-        if k32 is None:
-            return
-        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-        PROCESS_TERMINATE = 0x0001
-        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, 0, pid)
-        if not handle:
-            return
-        try:
-            code = ctypes.c_uint32(0)
-            if not k32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 259:
-                return
-            c_t, e_t, k_t, u_t = (
-                ctypes.c_uint64(0),
-                ctypes.c_uint64(0),
-                ctypes.c_uint64(0),
-                ctypes.c_uint64(0),
-            )
-            if (
-                not k32.GetProcessTimes(
-                    handle,
-                    ctypes.byref(c_t),
-                    ctypes.byref(e_t),
-                    ctypes.byref(k_t),
-                    ctypes.byref(u_t),
-                )
-                or int(c_t.value) != expected_birth
-            ):
-                return
-            k32.TerminateProcess(handle, 1)
-        finally:
-            k32.CloseHandle(handle)
-        return
-    if not _pid_matches(pid, expected_birth):
-        return
-    with suppress(OSError):
-        os.kill(pid, signal.SIGTERM)
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline and _pid_matches(pid, expected_birth):
-        _reap_child(pid)
-        time.sleep(0.05)
-    if _pid_matches(pid, expected_birth):
-        with suppress(OSError):
-            os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
-        _reap_child(pid)
+# Keep the adapter's original process hooks available to legacy callers.
+_win_kernel32 = _process.win_kernel32
+_process_birth = _process.process_birth
+_terminate_pid = _process.terminate_pid
 
 
 def _extract_loopback_ports(access_plan: Json) -> tuple[int, ...]:
@@ -289,6 +162,17 @@ def _row_uuid(row: Json) -> str:
 
 def _row_name(row: Json) -> str:
     return str(row.get("name") or row.get("instance_name") or "")
+
+
+def _page_number(data: Json, field: str, default: int | None) -> int | None:
+    if field not in data:
+        return default
+    value = data[field]
+    if type(value) is int and value >= 0:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,10}", value):
+        return int(value)
+    raise OSError("invalid AutoDL inventory pagination")
 
 
 def _is_managed_row(row: Json, did: str | None = None) -> bool:
@@ -391,6 +275,179 @@ def _normalize_shapes(
             raise ValueError(f"invalid AutoDL shape for '{model}'")
         out[model] = (spec_uuid, gpu_count, float(ram_gb), float(disk_gb), float(rate))
     return out
+
+
+class ReverseTunnelManager:
+    """Own SSH processes and the durable desired/bound port sets for each lease."""
+
+    def __init__(
+        self,
+        remote: RemoteConfig,
+        ssh_base_args: Callable[[Path, str, int], list[str]],
+        token_env: str,
+        *,
+        launcher: Callable[[list[str]], subprocess.Popen[bytes]] | None = None,
+        process_birth: Callable[[int], int | None] | None = None,
+        terminate_pid: Callable[[int, int], None] | None = None,
+    ) -> None:
+        if launcher is not None and (process_birth is None or terminate_pid is None):
+            raise ValueError("custom tunnel_launcher requires process_birth and terminate_pid")
+        self.remote = remote
+        self._ssh_base_args = ssh_base_args
+        self.token_env = token_env
+        self._launcher = launcher
+        self._process_birth = process_birth or _process_birth
+        self._terminate_pid = terminate_pid or _terminate_pid
+        self._procs: dict[str, subprocess.Popen[bytes]] = {}
+
+    def _read_meta(self, d: Path, filename: str = "tunnel.json") -> Json | None:
+        try:
+            data = json.loads((d / filename).read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    @staticmethod
+    def _reap(proc: subprocess.Popen[bytes]) -> None:
+        if proc.poll() is None:
+            with suppress(OSError):
+                proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                with suppress(OSError):
+                    proc.kill()
+                proc.wait()
+
+    def _live_identity(self, meta: Json | None) -> tuple[int, int] | None:
+        if meta:
+            pid, birth = meta.get("pid"), meta.get("birth")
+            if (
+                type(pid) is int
+                and pid > 1
+                and type(birth) is int
+                and birth > 0
+                and self._process_birth(pid) == birth
+            ):
+                return pid, birth
+        return None
+
+    def stop_locked(self, d: Path) -> None:
+        proc = self._procs.pop(d.name, None)
+        if proc is not None:
+            self._reap(proc)
+        if identity := self._live_identity(self._read_meta(d)):
+            self._terminate_pid(*identity)
+        (d / "tunnel.json").unlink(missing_ok=True)
+
+    def _ensure_locked(self, d: Path, host: str, port: int, tunnel_ports: tuple[int, ...]) -> None:
+        if not tunnel_ports or (d / "release").exists() or (d / "released").exists():
+            return
+        existing = self._read_meta(d)
+        # Migrate legacy combined metadata and persist the union before
+        # retiring a dead or undersized tunnel. Failed retries keep this file.
+        previous = self._read_meta(d, "tunnel_desired.json") or existing or {}
+        ports = set(tunnel_ports)
+        if previous.get("host") == host and previous.get("port") == port:
+            ports.update(int(p) for p in previous.get("ports", ()))
+        if any(not 1 <= p <= 65535 for p in ports):
+            raise ValueError("invalid AutoDL tunnel port")
+        desired_ports = sorted(ports)
+        desired = {"host": host, "port": port, "ports": desired_ports}
+        if desired != previous or not (d / "tunnel_desired.json").is_file():
+            write_marker(d / "tunnel_desired.json", json.dumps(desired))
+        if (
+            existing is not None
+            and all(existing.get(k) == v for k, v in desired.items())
+            and self._live_identity(existing)
+        ):
+            return
+        if existing is not None or d.name in self._procs:
+            self.stop_locked(d)
+
+        proc = self._launch(d, host, port, desired_ports)
+        reader: threading.Thread | None = None
+        bound = False
+        try:
+            stdout = getattr(proc, "stdout", None)
+            if stdout is not None:
+                ready_line: list[bytes] = []
+
+                def read_ready() -> None:
+                    with suppress(OSError, ValueError):
+                        ready_line.append(stdout.readline(256))
+
+                reader = threading.Thread(target=read_ready, name="autodl-tunnel-ready", daemon=True)
+                reader.start()
+                reader.join(timeout=float(self.remote.connect_timeout_s))
+                if not ready_line or ready_line[0].strip() != b"TUNNEL_READY":
+                    raise OSError("AutoDL SSH reverse tunnel failed to bind")
+            if proc.poll() is not None:
+                raise OSError(f"AutoDL SSH reverse tunnel exited immediately (rc={proc.returncode})")
+            birth = self._process_birth(proc.pid)
+            if type(birth) is not int or birth <= 0:
+                raise OSError("AutoDL SSH reverse tunnel has no verifiable birth timestamp")
+            write_marker(d / "tunnel.json", json.dumps(dict(desired, pid=proc.pid, birth=birth)))
+            self._procs[d.name] = proc
+            bound = True
+        finally:
+            try:
+                if not bound:
+                    self._reap(proc)
+            finally:
+                if reader is not None and reader.ident is not None:
+                    reader.join()
+                for pipe in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
+                    if pipe is not None:
+                        with suppress(OSError):
+                            pipe.close()
+
+    def _launch(self, d: Path, host: str, port: int, ports: list[int]) -> subprocess.Popen[bytes]:
+        cmd = [
+            *self._ssh_base_args(d, host, port),
+            "-o",
+            "ExitOnForwardFailure=yes",
+            *self.remote.keepalive(),
+        ]
+        for lp in ports:
+            cmd.extend(["-R", f"127.0.0.1:{lp}:127.0.0.1:{lp}"])
+        cmd.extend(["--", "root@" + host, "printf 'TUNNEL_READY\\n'; exec sleep 2147483647"])
+
+        if self._launcher is not None:
+            return self._launcher(cmd)
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
+            subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+        )
+        return subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={k: v for k, v in os.environ.items() if k != self.token_env},
+            start_new_session=(os.name != "nt"),
+            creationflags=flags if os.name == "nt" else 0,
+        )
+
+    def ensure(self, d: Path, host: str, port: int, tunnel_ports: tuple[int, ...]) -> None:
+        with slot_lock(d):
+            self._ensure_locked(d, host, port, tunnel_ports)
+
+    def maybe_heal(self, d: Path) -> None:
+        if not any((d / path).is_file() for path in ("tunnel_desired.json", "tunnel.json")):
+            return
+        try:
+            with slot_lock(d):
+                if (d / "release").exists() or (d / "released").exists():
+                    return
+                meta = self._read_meta(d, "tunnel_desired.json") or self._read_meta(d)
+                if not meta:
+                    raise ValueError("missing tunnel configuration")
+                ports = tuple(int(p) for p in meta["ports"])
+                self._ensure_locked(d, str(meta["host"]), int(meta["port"]), ports)
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
+            logging.getLogger(__name__).warning(
+                "AutoDL tunnel reconnect failed (%s), will retry on next inspection", type(exc).__name__
+            )
 
 
 class AutoDLAdapter(DetachedLease):
@@ -507,13 +564,15 @@ class AutoDLAdapter(DetachedLease):
         self.pending_verify_timeout_s = max(ready_timeout_s + 30.0, 330.0)
         self.usage_cache_ttl_s = max(0.0, float(usage_cache_ttl_s))
         self._api_client = api_client
-        self._tunnel_launcher = tunnel_launcher
-        if tunnel_launcher is not None and (process_birth is None or terminate_pid is None):
-            raise ValueError("custom tunnel_launcher requires process_birth and terminate_pid")
-        self._process_birth = process_birth or _process_birth
-        self._terminate_pid = terminate_pid or _terminate_pid
+        self._tunnels = ReverseTunnelManager(
+            self.remote,
+            self._ssh_base_args,
+            token_env,
+            launcher=tunnel_launcher,
+            process_birth=process_birth,
+            terminate_pid=terminate_pid,
+        )
         self._balance_cache: tuple[float | None, float] | None = None
-        self._tunnel_procs: dict[str, subprocess.Popen[bytes]] = {}
 
     def _token(self) -> str:
         if self.token_file:
@@ -539,45 +598,52 @@ class AutoDLAdapter(DetachedLease):
         *,
         timeout: float | None = None,
     ) -> Json:
-        eff_timeout = timeout if timeout is not None else min(self.control_timeout_s, 30.0)
-        token: str | None = None
-        if self._api_client is not None:
-            payload = self._api_client(method, path, body, eff_timeout)
-        else:
-            token = self._token()
-            url = self.api_base + path
-            encoded = json.dumps(body).encode("utf-8") if body is not None else b""
-            headers = {
-                "Authorization": token,
-                "Content-Type": "application/json",
-            }
-            try:
-                with request(
-                    method,
-                    url,
-                    "",
-                    eff_timeout,
-                    encoded if encoded else None,
-                    headers,
-                    proxy_mode=self.proxy,
-                ) as resp:
-                    raw = resp.read()
-                payload = json.loads(raw.decode("utf-8")) if raw else {}
-            except OSError as exc:
-                if getattr(exc, "errno", None) in (401, 403):
-                    raise ProviderAuthError("AutoDL API authentication rejected") from exc
-                raise OSError(_scrub(str(exc), token)[:240]) from exc
-            except (http.client.HTTPException, ValueError) as exc:
-                raise OSError(
-                    _scrub(f"AutoDL API transport error: {type(exc).__name__}: {exc}", token)[:240]
-                ) from exc
-        if not isinstance(payload, dict):
-            raise OSError("unexpected AutoDL API response")
-        code = str(payload.get("code") or "")
-        if code != "Success":
-            msg = str(payload.get("msg") or "")
-            self._raise_api_error(code, msg, token=token)
-        return payload
+        with span("autodl") as fields:
+            eff_timeout = timeout if timeout is not None else min(self.control_timeout_s, 30.0)
+            token: str | None = None
+            if self._api_client is not None:
+                payload = self._api_client(method, path, body, eff_timeout)
+            else:
+                token = self._token()
+                url = self.api_base + path
+                encoded = json.dumps(body).encode("utf-8") if body is not None else b""
+                headers = {
+                    "Authorization": token,
+                    "Content-Type": "application/json",
+                }
+                try:
+                    with request(
+                        method,
+                        url,
+                        "",
+                        eff_timeout,
+                        encoded if encoded else None,
+                        headers,
+                        proxy_mode=self.proxy,
+                    ) as resp:
+                        fields["http_status"] = resp.status
+                        raw = resp.read()
+                    payload = json.loads(raw.decode("utf-8")) if raw else {}
+                except TimeoutError as exc:
+                    raise TimeoutError("AutoDL API request timed out") from exc
+                except OSError as exc:
+                    if exc.errno is not None and 400 <= exc.errno <= 599:
+                        fields["http_status"] = exc.errno
+                    if exc.errno in (401, 403):
+                        raise ProviderAuthError("AutoDL API authentication rejected") from exc
+                    raise OSError(_scrub(str(exc), token)[:240]) from exc
+                except (http.client.HTTPException, ValueError) as exc:
+                    raise OSError(
+                        _scrub(f"AutoDL API transport error: {type(exc).__name__}: {exc}", token)[:240]
+                    ) from exc
+            if not isinstance(payload, dict):
+                raise OSError("unexpected AutoDL API response")
+            code = str(payload.get("code") or "")
+            if code != "Success":
+                msg = str(payload.get("msg") or "")
+                self._raise_api_error(code, msg, token=token)
+            fields["rc"] = 0
+            return payload
 
     @staticmethod
     def _is_not_found_error(exc: BaseException) -> bool:
@@ -737,51 +803,58 @@ class AutoDLAdapter(DetachedLease):
         return [replace(o, account_balance=balance) for o in catalog]
 
     def list_instances(self) -> list[Json]:
-        return self._list_inventory("/api/v1/dev/instance/pro/list", _row_uuid)
+        return self._list_inventory("/api/v1/dev/instance/pro/list", "instance_uuid", "uuid")
 
     def list_private_images(self) -> list[Json]:
-        return self._list_inventory(
-            "/api/v1/dev/instance/pro/image/private/list", lambda row: str(row.get("image_uuid") or "")
-        )
+        return self._list_inventory("/api/v1/dev/instance/pro/image/private/list", "image_uuid")
 
-    def _list_inventory(self, path: str, identity: Callable[[Json], str]) -> list[Json]:
+    def _list_inventory(self, path: str, *id_fields: str) -> list[Json]:
+        """Only a complete, consistent inventory can establish absence."""
         items: list[Json] = []
         seen: set[str] = set()
-        page_size = 50
-        expected = 0
-        last_page = 1
-        for page in range(1, 51):
-            res = self._api(
-                "POST",
-                path,
-                {"page_index": page, "page_size": page_size},
-            )
+        page_size, limit = 50, 50
+        expected: int | None = None
+        last_page: int | None = None
+        for page in range(1, limit + 1):
+            res = self._api("POST", path, {"page_index": page, "page_size": page_size})
             data = res.get("data")
             if not isinstance(data, dict) or not isinstance(rows := data.get("list"), list):
                 raise OSError("invalid AutoDL inventory")
-            try:
-                total = int(data.get("result_total") or 0)
-                max_page = int(data.get("max_page") or 0)
-                index = int(data.get("page_index", page))
-            except (TypeError, ValueError, OverflowError) as exc:
-                raise OSError("invalid AutoDL inventory pagination") from exc
-            if index != page or min(total, max_page) < 0:
+            total = _page_number(data, "result_total", expected)
+            max_page = _page_number(data, "max_page", last_page)
+            if (
+                _page_number(data, "page_index", page) != page
+                or len(rows) > page_size
+                or (expected is not None and total != expected)
+                or (last_page is not None and max_page != last_page)
+                or (max_page == 0 and (page > 1 or rows))
+            ):
                 raise OSError("inconsistent AutoDL inventory pagination")
-            expected = max(expected, total)
-            last_page = max(last_page, max_page, math.ceil(total / page_size))
-            if last_page > 50 or (not rows and page < last_page):
+            expected, last_page = total, max_page
+            if (last_page or 0) > limit or (expected or 0) > limit * page_size:
                 break
             for row in rows:
-                if not isinstance(row, dict) or not (uid := identity(row)) or uid in seen:
+                if not isinstance(row, dict):
+                    raise OSError("invalid AutoDL inventory entry")
+                uid = next((row[k] for k in id_fields if row.get(k)), None)
+                if not isinstance(uid, str) or not uid or uid.strip() != uid or uid in seen:
                     raise OSError("invalid or duplicate AutoDL inventory entry")
                 seen.add(uid)
                 items.append(row)
-            if not max_page and not total and len(rows) >= page_size:
-                continue
-            if page >= last_page:
-                if len(items) < expected:
+            if last_page is not None:
+                if not rows and (page > 1 or page < last_page):
+                    break
+                more = page < last_page
+            elif expected is not None:
+                more = len(items) < expected
+            else:
+                more = len(rows) == page_size
+            if not more:
+                if expected is not None and len(items) != expected:
                     break
                 return items
+            if not rows or (expected is not None and len(items) >= expected):
+                break
         raise OSError("truncated AutoDL inventory")
 
     def _instance_status(self, instance_uuid: str) -> str:
@@ -947,158 +1020,14 @@ class AutoDLAdapter(DetachedLease):
         port = int(info["port"])
         return self._ssh_base_args(d, host, port), "root@" + host
 
-    def _read_tunnel_meta(self, d: Path, filename: str = "tunnel.json") -> Json | None:
-        try:
-            data = json.loads((d / filename).read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else None
-        except (OSError, ValueError):
-            return None
-
-    @staticmethod
-    def _reap_tunnel(proc: subprocess.Popen[bytes]) -> None:
-        if proc.poll() is None:
-            with suppress(OSError):
-                proc.terminate()
-            try:
-                proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                with suppress(OSError):
-                    proc.kill()
-                proc.wait()
-
     def _stop_tunnel_locked(self, d: Path) -> None:
-        proc = self._tunnel_procs.pop(d.name, None)
-        if proc is not None:
-            self._reap_tunnel(proc)
-        meta = self._read_tunnel_meta(d)
-        if meta is not None:
-            pid = meta.get("pid")
-            birth = meta.get("birth")
-            if (
-                type(pid) is int
-                and pid > 1
-                and type(birth) is int
-                and birth > 0
-                and self._process_birth(pid) == birth
-            ):
-                self._terminate_pid(pid, birth)
-        (d / "tunnel.json").unlink(missing_ok=True)
-
-    def _ensure_tunnel_locked(
-        self, d: Path, host: str, port: int, tunnel_ports: tuple[int, ...]
-    ) -> None:
-        if not tunnel_ports or (d / "release").exists() or (d / "released").exists():
-            return
-        existing = self._read_tunnel_meta(d)
-        # Migrate legacy combined metadata and persist the union before
-        # retiring a dead or undersized tunnel. Failed retries keep this file.
-        previous = self._read_tunnel_meta(d, "tunnel_desired.json") or existing or {}
-        ports = set(tunnel_ports)
-        if previous.get("host") == host and previous.get("port") == port:
-            ports.update(int(p) for p in previous.get("ports", ()))
-        if any(not 1 <= p <= 65535 for p in ports):
-            raise ValueError("invalid AutoDL tunnel port")
-        desired_ports = sorted(ports)
-        desired = {"host": host, "port": port, "ports": desired_ports}
-        if desired != previous or not (d / "tunnel_desired.json").is_file():
-            write_marker(d / "tunnel_desired.json", json.dumps(desired))
-        if existing is not None:
-            old_pid = existing.get("pid")
-            old_birth = existing.get("birth")
-            if (
-                all(existing.get(k) == v for k, v in desired.items())
-                and type(old_pid) is int
-                and old_pid > 1
-                and type(old_birth) is int
-                and old_birth > 0
-                and self._process_birth(old_pid) == old_birth
-            ):
-                return
-        if existing is not None or d.name in self._tunnel_procs:
-            self._stop_tunnel_locked(d)
-
-        cmd = [
-            *self._ssh_base_args(d, host, port),
-            "-o",
-            "ExitOnForwardFailure=yes",
-            *self.remote.keepalive(),
-        ]
-        for lp in desired_ports:
-            cmd.extend(["-R", f"127.0.0.1:{lp}:127.0.0.1:{lp}"])
-        cmd.extend(["--", "root@" + host, "printf 'TUNNEL_READY\\n'; exec sleep 2147483647"])
-
-        sub_env = {k: v for k, v in os.environ.items() if k != self.token_env}
-        if self._tunnel_launcher is not None:
-            proc = self._tunnel_launcher(cmd)
-        else:
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
-                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
-            )
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=sub_env,
-                start_new_session=(os.name != "nt"),
-                creationflags=flags if os.name == "nt" else 0,
-            )
-        reader: threading.Thread | None = None
-        bound = False
-        try:
-            stdout = getattr(proc, "stdout", None)
-            if stdout is not None:
-                ready_line: list[bytes] = []
-
-                def read_ready() -> None:
-                    with suppress(OSError, ValueError):
-                        ready_line.append(stdout.readline(256))
-
-                reader = threading.Thread(target=read_ready, name="autodl-tunnel-ready", daemon=True)
-                reader.start()
-                reader.join(timeout=float(self.remote.connect_timeout_s))
-                if not ready_line or ready_line[0].strip() != b"TUNNEL_READY":
-                    raise OSError("AutoDL SSH reverse tunnel failed to bind")
-            if proc.poll() is not None:
-                raise OSError(f"AutoDL SSH reverse tunnel exited immediately (rc={proc.returncode})")
-            birth = self._process_birth(proc.pid)
-            if type(birth) is not int or birth <= 0:
-                raise OSError("AutoDL SSH reverse tunnel has no verifiable birth timestamp")
-            write_marker(d / "tunnel.json", json.dumps(dict(desired, pid=proc.pid, birth=birth)))
-            self._tunnel_procs[d.name] = proc
-            bound = True
-        finally:
-            try:
-                if not bound:
-                    self._reap_tunnel(proc)
-            finally:
-                if reader is not None and reader.ident is not None:
-                    reader.join()
-                for pipe in (getattr(proc, "stdout", None), getattr(proc, "stderr", None)):
-                    if pipe is not None:
-                        with suppress(OSError):
-                            pipe.close()
+        self._tunnels.stop_locked(d)
 
     def _ensure_tunnel(self, d: Path, host: str, port: int, tunnel_ports: tuple[int, ...]) -> None:
-        with slot_lock(d):
-            self._ensure_tunnel_locked(d, host, port, tunnel_ports)
+        self._tunnels.ensure(d, host, port, tunnel_ports)
 
     def _maybe_heal_tunnel(self, d: Path) -> None:
-        if not any((d / path).is_file() for path in ("tunnel_desired.json", "tunnel.json")):
-            return
-        try:
-            with slot_lock(d):
-                if (d / "release").exists() or (d / "released").exists():
-                    return
-                meta = self._read_tunnel_meta(d, "tunnel_desired.json") or self._read_tunnel_meta(d)
-                if not meta:
-                    raise ValueError("missing tunnel configuration")
-                ports = tuple(int(p) for p in meta["ports"])
-                self._ensure_tunnel_locked(d, str(meta["host"]), int(meta["port"]), ports)
-        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
-            logging.getLogger(__name__).warning(
-                "AutoDL tunnel reconnect failed (%s), will retry on next inspection", type(exc).__name__
-            )
+        self._tunnels.maybe_heal(d)
 
     def _wait_ready(self, d: Path, instance_uuid: str, deadline: float) -> tuple[str, int, Json]:
         while True:
@@ -1408,29 +1337,19 @@ class AutoDLAdapter(DetachedLease):
                 raise BootstrapFailed(
                     redact(f"SSH reverse tunnel failed: {tunnel_err}")[:512],
                 ) from tunnel_err
-        failure: Exception | None = None
-        if not (slot.parent / "release").exists() and time.time() < stop_by:
-            # Allow 1 short retry for SSHD warm-up right after instance reports running.
-            for attempt in range(2):
-                try:
-                    self.start(slot, spec, stop_by, create_by=create_by)
-                    failure = None
-                    break
-                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-                    failure = exc
-                    if attempt == 0 and time.time() + 5 < min(create_by, stop_by):
-                        time.sleep(3.0)
-                    else:
-                        break
-        if failure is not None:
-            detail = redact(f"{type(failure).__name__}: {failure}")[:512]
-            (slot / "uncertain").touch()
+        if not (d / "release").exists() and time.time() < stop_by:
             try:
-                st = self.state(slot)
-            except (OSError, subprocess.SubprocessError):
-                raise PendingVerify(instance_uuid, detail=detail) from failure
-            if st not in ("running", "finished"):
-                raise BootstrapFailed(detail) from failure
+                # DetachedLease owns bounded SSH retries. Only reconcile a lost acknowledgement.
+                self.start(slot, spec, stop_by, create_by=create_by)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                detail = redact(f"{type(exc).__name__}: {exc}")[:512]
+                (slot / "uncertain").touch()
+                try:
+                    state = self.state(slot)
+                except (OSError, subprocess.SubprocessError):
+                    raise PendingVerify(instance_uuid, detail=detail) from exc
+                if state not in ("running", "finished"):
+                    raise BootstrapFailed(detail) from exc
         with slot_lock(slot.parent):
             if (slot.parent / "release").exists():
                 return
@@ -1452,9 +1371,12 @@ class AutoDLAdapter(DetachedLease):
             rows = self._find_instances_for_did(device_lease_id)
             if not any(str(r.get("status") or "").lower() == "running" for r in rows):
                 return HealthResult(False, "UNREACHABLE", checked_at=time.time())
-            gpu_count = self.shapes[hardware][1] if hardware in self.shapes else None
-            probe_hw = "gpu" if hardware and hardware.lower() != "cpu" else hardware
-            probe_gpus = tuple(range(gpu_count)) if gpu_count and probe_hw == "gpu" else None
+            shape = self.shapes.get(hardware)
+            probe_hw, probe_gpus = hardware, None
+            if hardware and hardware.lower() != "cpu":
+                probe_hw = _MODEL_BY_SPEC.get(shape[0].lower(), "gpu") if shape else "gpu"
+                if shape:
+                    probe_gpus = tuple(range(shape[1]))
             src = health.source(
                 f"{self.remote.remote_root}/{device_lease_id}", probe_hw, probe_gpus, deep
             )
@@ -1845,7 +1767,9 @@ class AutoDLAdapter(DetachedLease):
         self._stop_tunnel_locked(d)
         first = d / "1"
         rejected = first / "rejected"
-        recorded = self._recorded_uuid(d)
+        # A caller's reference can recover a lost ephemeral UUID. Pinned handoff
+        # still needs independent on-disk evidence of the former owner's lease.
+        recorded = self._recorded_uuid(d, None if self.pinned_instance_uuid else backend_ref)
         if backend_ref or recorded:
             rejected.unlink(missing_ok=True)
             if not self.pinned_instance_uuid:

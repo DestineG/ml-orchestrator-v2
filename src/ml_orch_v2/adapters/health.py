@@ -35,6 +35,27 @@ for i in range(count.value):
 """
 
 
+def _gpu_matches(model: str, name: str) -> bool:
+    model = model.casefold().strip()
+    if model in ("gpu", "cuda", "nvidia"):
+        return True
+    # Provider shape names include VRAM suffixes absent from nvidia-smi's name.
+    key = re.sub(r"[\s_-]+", "", model)
+    key = re.sub(r"^(?:nvidia)?(?:geforce)?(?:rtx)?", "", key)
+    if key in ("g4", "pro6000", "pro6000blackwell"):
+        pattern = r"(?:rtx[\s-]*)?pro[\s-]*6000"
+        if key == "g4":
+            pattern += "|g4"
+    elif match := re.fullmatch(r"([345]0[5-9]0)(d|ti|s|super)?(?:[0-9]{2}gb?)?", key):
+        number, variant = match.groups()
+        suffix = {"s": "(?:s|super)", "super": "(?:s|super)"}.get(variant, variant)
+        pattern = r"(?:rtx[\s-]*)?" + number
+        pattern += r"[\s-]*" + suffix if suffix else r"(?![\s-]*(?:d|ti|s|super)\b)"
+    else:
+        pattern = re.escape(model)
+    return re.search(r"\b(?:" + pattern + r")\b", name.casefold()) is not None
+
+
 def probe(
     path: str, hardware: str, gpus: tuple[int, ...] | None, deep: bool, deadline: float | None = None
 ) -> tuple[float, bool | None]:
@@ -75,11 +96,7 @@ def probe(
         index, _, name = row.partition(",")
         if not index.strip().isdigit() or not name.strip():
             return False
-        model = hardware.casefold().strip()
-        if model in ("gpu", "cuda", "nvidia"):
-            return True
-        aliases = ("g4", "rtx pro 6000") if model == "g4" else (model,)
-        return any(re.search(r"\b" + re.escape(alias) + r"\b", name.casefold()) for alias in aliases)
+        return _gpu_matches(hardware, name)
 
     if (
         not rows
@@ -101,6 +118,7 @@ def source(path: str, hardware: str, gpus: tuple[int, ...] | None, deep: bool) -
 import os,re,shutil,subprocess,sys,json,time
 TPU_PREFIXES={TPU_PREFIXES!r}
 CUDA={CUDA!r}
+{inspect.getsource(_gpu_matches)}
 {inspect.getsource(probe)}
 print(json.dumps(probe({path!r},{hardware!r},{gpus!r},{deep!r})))
 """

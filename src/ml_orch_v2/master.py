@@ -5,7 +5,6 @@ import json
 import math
 import os
 import random
-import re
 import secrets
 import sqlite3
 import subprocess
@@ -22,9 +21,9 @@ from http.client import HTTPException
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import monotonic
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
-from . import acquisition, recovery
+from . import acquisition, planning, recovery, staging
 from .adapters.compute_autodl import AutoDLAdapter
 from .adapters.compute_colab import ColabAdapter
 from .adapters.compute_local import LocalProcessCompute
@@ -42,6 +41,7 @@ from .observations import (
     recovery_pending,
     sync,
 )
+from .planning import WARM, Candidate, admit, policy
 from .protocols import (
     ComputeAdapter,
     GuardedStorage,
@@ -49,10 +49,8 @@ from .protocols import (
     canonical,
     component,
     join_uri,
-    tree_parts,
-    verify_metadata,
-    within,
 )
+from .staging import ArtifactRow, artifact_name
 from .types import (
     MAX_RECEIPT_GRACE_S,
     BalanceBelowFloor,
@@ -71,7 +69,6 @@ from .types import (
     InspectResult,
     Json,
     NoCompatibleAccess,
-    ObjectMeta,
     Offer,
     OrchError,
     PendingVerify,
@@ -82,20 +79,16 @@ from .types import (
     TaskSpec,
     WarmDeviceUnavailable,
     WarmHandoffUnstarted,
-    default_speed_rank,
 )
 
-type ArtifactRow = tuple[str, str, str, str, str, int, str, float]
+# Preserve the original helper imports for external callers.
+costs = planning.costs
+ranked = planning.ranked
+validate_code_root_command = staging.validate_code_root_command
 
 DEV = "SELECT * FROM device_leases WHERE device_lease_id=?"
 TASK = "SELECT * FROM task_leases WHERE run_id=? ORDER BY attempt_no DESC LIMIT 1"
 GRANT = "SELECT * FROM grants WHERE grant_id=?"
-WARM = """SELECT d.*, json_extract(t.spec_json,'$.image_uuid') AS previous_image_uuid
-    FROM device_leases d JOIN task_leases t USING(device_lease_id,generation)
-    WHERE d.grant_id=? AND d.reusable AND d.phase='active' AND NOT d.release_requested
-    AND d.keep_warm_until>? AND d.stop_by>=? AND t.phase='ended' AND t.token_revoked
-    AND t.task_result IN ('succeeded','stopped','failed')"""
-type Candidate = tuple[Offer, str | None, int | None]
 
 
 class ProbeExpired(TimeoutError):
@@ -126,52 +119,6 @@ def retirement(health: HealthResult) -> str:
     if health.reason in ("PROBE_UNCERTAIN", "UNREACHABLE"):
         return health.reason
     return "DEVICE_UNHEALTHY"
-
-
-def costs(
-    conn: sqlite3.Connection,
-    grant_id: str | None,
-    unit: str,
-    provider: str | None = None,
-    *,
-    now: float | None = None,
-) -> tuple[float, float]:
-    actual, upper = conn.execute(
-        """SELECT total(actual_cost) FILTER (WHERE device_released), total(CASE
-        WHEN device_released AND (actual_cost IS NOT NULL OR creation_state='NEVER_CREATED') THEN 0
-        ELSE max(CASE WHEN NOT device_released OR backend_ref IS NULL THEN worst_case_cost ELSE 0 END,
-                 rate_per_hour/3600 * (coalesce(CASE WHEN device_released THEN released_at END,?)-created_at)) END)
-        FROM device_leases WHERE billing_unit=? AND (? IS NULL OR grant_id=?)
-        AND (? IS NULL OR coalesce(nullif(json_extract(spec_requested_json,'$.billing_account_id'),''),provider_id)=?)""",
-        (time.time() if now is None else now, unit, grant_id, grant_id, provider, provider),
-    ).fetchone()
-    return actual, upper
-
-
-def admit(
-    conn: sqlite3.Connection,
-    grant: sqlite3.Row | Json,
-    offer: Offer,
-    seconds: float,
-    *,
-    now: float | None = None,
-) -> float:
-    unit = offer.billing_unit
-    budget = json.loads(grant["budgets_json"]).get(unit)
-    if budget is None and unit != "NONE":
-        raise BudgetExceeded(unit)
-    actual, upper = costs(conn, grant["grant_id"], unit, now=now)
-    new = seconds / 3600 * offer.rate_per_hour
-    limit = (budget or {}).get("max_total")
-    floor = (budget or {}).get("min_balance")
-    if limit is not None and actual + upper + new > limit:
-        raise BudgetExceeded(unit)
-    if unit != "NONE" and floor is not None:
-        _, reserved = costs(conn, None, unit, offer.billing_account_id or offer.provider_id, now=now)
-        balance = offer.account_balance
-        if balance is None or not math.isfinite(balance) or balance - reserved - new < floor:
-            raise BalanceBelowFloor(unit)
-    return new
 
 
 def settle_expired_create(c: sqlite3.Connection, now: float, did: str) -> None:
@@ -241,60 +188,6 @@ def retry_root(
     return root
 
 
-def validate_code_root_command(
-    command: tuple[str, ...] | list[str],
-    code_root: str | None,
-    staged_code_relpaths: set[str] | None = None,
-) -> None:
-    """Precheck `../code/...` relative paths in `command` against `code_root` staging layout."""
-    if not code_root:
-        return
-    code_name = component(artifact_name(code_root) or urlsplit(code_root).netloc)
-    code_dirs: set[str] = {code_name}
-    if staged_code_relpaths is not None:
-        for rp in staged_code_relpaths:
-            parts = rp.split("/")
-            for i in range(1, len(parts)):
-                code_dirs.add("/".join(parts[:i]))
-    pattern = re.compile(r"""(?<![\w/.-])\.\./code/([^\s"'`;&|():<>,]+)""")
-    for token in command:
-        for match in pattern.finditer(token):
-            rel = match.group(1).rstrip("/")
-            if not rel or any(ch in rel for ch in "$*?[]{}"):
-                continue
-            first = rel.split("/", 1)[0]
-            if first != code_name:
-                raise OrchError(
-                    f"command references '../code/{rel}', but code_root '{code_root}' "
-                    f"stages files under '../code/{code_name}/...'"
-                )
-            if (
-                staged_code_relpaths is not None
-                and rel not in staged_code_relpaths
-                and rel not in code_dirs
-            ):
-                raise OrchError(
-                    f"command references '../code/{rel}', which is not present under code_root '{code_root}'"
-                )
-
-
-def policy(grant: Json | sqlite3.Row) -> GrantPolicy:
-    return GrantPolicy(**json.loads(grant["policy_json"]))
-
-
-def ranked(offer: Offer, needs: HardwareNeeds) -> Offer:
-    rank = offer.speed_rank or default_speed_rank(offer.hardware, offer.ram_gb)
-    warnings = offer.warnings
-    if offer.disk_gb < 2 * needs.disk_gb:
-        warnings = (*warnings, "DISK_HEADROOM_BELOW_2X")
-    return replace(offer, speed_rank=rank, warnings=warnings)
-
-
-def artifact_name(uri: str) -> str:
-    path = canonical(uri)
-    return path.name if isinstance(path, Path) else unquote(path.rsplit("/", 1)[-1])
-
-
 class LocalMaster:
     def __init__(
         self,
@@ -341,7 +234,11 @@ class LocalMaster:
         if poll_interval_s is None or not math.isfinite(poll_interval_s) or poll_interval_s <= 0:
             raise OrchError("invalid poll interval")
         self.poll_interval_s = poll_interval_s
-        self.compute = compute if compute is not None else targets(self.root / "slots", config)
+        self.compute = (
+            compute
+            if compute is not None
+            else targets(self.root / "slots", config, state_root=self.root)
+        )
         for provider_id, adapter in self.compute.items():
             if isinstance(adapter, ColabAdapter):
                 adapter.is_active = lambda did, provider=provider_id: bool(
@@ -435,75 +332,15 @@ class LocalMaster:
     def prepare(self, data: Json, grant_id: str) -> Json:
         """Resolve CLI paths and workflow inputs to immutable references."""
         g = self.db.one(GRANT, grant_id)
-        roots = [self.storage.resolve(r) for r in json.loads(g["readonly_roots_json"])]
-
-        TaskSpec.validate_fields(data)
-
-        def resolve(value: str, kind: str) -> str:
-            if value.startswith("ref:"):
-                return value
-            if not any(within(self.storage.resolve(value), r) for r in roots):
-                raise ReadOnlyViolationError(value)
-            return self.seal(value, kind)
-
-        spec = data.copy()
-        tree_roots = spec.pop("input_roots", ())
-        tree_refs = spec.pop("tree_refs", None)
-        pending = list(tree_roots) if tree_refs is None else []
-        code_root = spec.get("code_root")
-        if code_root:
-            code_root = spec["code_root"] = str(canonical(code_root))
-            if spec.get("code_refs") is None:
-                pending.append(code_root)
-            elif not any(within(self.storage.resolve(code_root), r) for r in roots):
-                raise ReadOnlyViolationError(code_root)
-        trees = self.seal_trees(pending, grant_id) if pending else {}
-        if code_root and spec.get("code_refs") is None:
-            spec["code_refs"] = trees[code_root]
-        if tree_refs is None:
-            tree_refs = [
-                r for root in dict.fromkeys(str(canonical(p)) for p in tree_roots) for r in trees[root]
-            ]
-        elif (
-            not tree_roots
-            or not isinstance(tree_refs, list)
-            or not all(isinstance(r, str) and r.startswith("ref:") for r in tree_refs)
-        ):
-            raise OrchError("invalid tree references")
-        elif any(not any(within(self.storage.resolve(p), r) for r in roots) for p in tree_roots):
-            raise ReadOnlyViolationError("input_roots")
-        for key, kind in (("code", "code"), ("resume_from", "checkpoint")):
-            if spec.get(key) is not None:
-                spec[key] = resolve(spec[key], kind)
-        if "inputs" in spec or tree_roots:
-            spec["inputs"] = [resolve(r, "dataset") for r in spec.get("inputs", ())]
-            spec["inputs"].extend(tree_refs)
-        return spec
+        return staging.prepare_inputs(data, g, self.storage, self.seal, self.seal_trees)
 
     @scoped
     def seal_trees(self, paths: list[str] | tuple[str, ...], grant_id: str) -> dict[str, list[str]]:
         start = monotonic()
         grant = self.db.one(GRANT, grant_id)
-        allowed = [self.storage.resolve(r) for r in json.loads(grant["readonly_roots_json"])]
-        roots = dict.fromkeys(str(canonical(path)) for path in paths)
-        for root in roots:
-            resolved = self.storage.resolve(root)
-            if not any(within(resolved, r) for r in allowed):
-                raise ReadOnlyViolationError(root)
-
-        rows: list[ArtifactRow] = []
-        result: dict[str, list[str]] = {}
-        for root in roots:
-            service, _ = self.storage.locate(root)
-            name = component(artifact_name(root) or urlsplit(root).netloc)
-            refs = result[root] = []
-            for meta in sorted(self.storage.list_tree(root), key=lambda m: m.uri):
-                relpath = "/".join((name, *tree_parts(root, meta.uri)))
-                row = self._artifact_row(service.storage_id, meta.uri, "dataset", meta, relpath)
-                rows.append(row)
-                refs.append(row[0])
+        result, rows = staging.collect_trees(paths, grant, self.storage)
         self._insert_artifacts(rows)
-        if roots:
+        if result:
             self.diag.emit(
                 "seal",
                 files=len(rows),
@@ -512,20 +349,7 @@ class LocalMaster:
             )
         return result
 
-    @staticmethod
-    def _artifact_row(
-        storage_id: str, uri: str, kind: str, meta: ObjectMeta, relpath: str = ""
-    ) -> ArtifactRow:
-        verify_metadata(meta)
-        if kind not in ("code", "dataset", "env", "checkpoint", "receipt", "output"):
-            raise OrchError("invalid artifact kind")
-        details = asdict(meta)
-        if relpath:
-            details["relpath"] = relpath
-        info = json.dumps(details, sort_keys=True)
-        identity = json.dumps([storage_id, uri, kind, info]).encode()
-        ref = "ref:" + hashlib.sha256(identity).hexdigest()
-        return ref, storage_id, uri, kind, meta.sha256, meta.size_bytes, info, time.time()
+    _artifact_row = staticmethod(staging.artifact_row)
 
     def _insert_artifacts(self, rows: list[ArtifactRow]) -> None:
         if rows:
@@ -547,101 +371,12 @@ class LocalMaster:
         return row[0]
 
     def files(self, grant: Json, spec: TaskSpec) -> tuple[Json, ...]:
-        roots = [self.storage.resolve(r) for r in json.loads(grant["readonly_roots_json"])]
-        managed = self.storage.resolve(grant["managed_output_prefix"])
-        code_name = ""
-        if spec.code_root:
-            code_path = self.storage.resolve(spec.code_root)
-            if not any(within(code_path, root) for root in roots):
-                raise ReadOnlyViolationError(spec.code_root)
-            code_name = component(artifact_name(spec.code_root) or urlsplit(spec.code_root).netloc)
-        files = []
-        names: set[tuple[str, str]] = set()
-        directories: set[tuple[str, str]] = set()
-        destinations = [
-            ("code", spec.code),
-            *(("code", r) for r in spec.code_refs or ()),
-            ("resume", spec.resume_from),
-            *(("inputs", r) for r in spec.inputs),
-        ]
-        refs = [ref for _, ref in destinations if ref]
-        query = "SELECT * FROM artifacts WHERE artifact_ref IN (SELECT value FROM json_each(?))"
-        rows = self.db.rows(query, json.dumps(refs)) if refs else []
-        artifacts = {row["artifact_ref"]: row for row in rows}
-        for folder, ref in destinations:
-            if not ref:
-                continue
-            if ref not in artifacts:
-                raise OrchError("Unknown id")
-            item = artifacts[ref]
-            path = self.storage.resolve(item["uri"])
-            own = within(path, managed) and self.db.rows(
-                "SELECT 1 FROM task_leases WHERE task_lease_id=? AND grant_id=?",
-                item["producer_task_lease_id"],
-                grant["grant_id"],
-            )
-            if not own and not any(within(path, root) for root in roots):
-                raise ReadOnlyViolationError(str(path))
-            if folder == "resume" and item["kind"] != "checkpoint":
-                raise OrchError("expected checkpoint")
-            meta = json.loads(item["meta_json"] or "{}")
-            name = component(meta.get("name") or artifact_name(item["uri"]))
-            relpath = "/".join(component(p) for p in meta.get("relpath", name).split("/"))
-            if folder == "code":
-                if spec.code_root:
-                    expected = "/".join((code_name, *tree_parts(spec.code_root, item["uri"])))
-                    if item["kind"] != "dataset" or relpath != expected:
-                        raise ReadOnlyViolationError(item["uri"])
-                elif item["kind"] != "code":
-                    raise OrchError("expected code")
-            # Derive a prefix only from a sealed tree, never from common ancestors
-            # of individually granted objects. Check the entire subtree against this grant.
-            if "relpath" in meta and isinstance(path, str) and path.startswith(("http://", "https://")):
-                prefix = str(canonical(path.rsplit("/", relpath.count("/"))[0]))
-                if any(within(prefix, root) for root in roots) and tree_parts(prefix, path) == tuple(
-                    relpath.split("/")[1:]
-                ):
-                    meta["read_prefix"] = prefix
-            key = folder, relpath.casefold()
-            if key in names or key in directories:
-                raise OrchError(f"duplicate input path: {relpath}")
-            names.add(key)
-            parent = key[1].rpartition("/")[0]
-            while parent:
-                if (folder, parent) in names:
-                    raise OrchError(f"input file shadows directory: {parent}")
-                directories.add((folder, parent))
-                parent = parent.rpartition("/")[0]
-            files.append(
-                {
-                    **meta,
-                    "uri": item["uri"],
-                    "storage_id": item["storage_id"],
-                    "size_bytes": item["size_bytes"],
-                    "dir": folder,
-                    "name": name,
-                    "relpath": relpath,
-                    "ref": ref,
-                    "sha256": item["sha256"],
-                }
-            )
-        return tuple(files)
+        return staging.staged_files(self.storage, self.db, grant, spec)
 
     def access(
         self, grant: Json, files: tuple[Json, ...], tid: str, stop: float, caps: ComputeCapabilities
     ) -> Json:
-        (target_id, target, base), *locations = self.storage.bindings(
-            grant["managed_output_prefix"], files
-        )
-        groups: dict[str, list[Json]] = {target_id: []}
-        services = {target_id: target}
-        for item, (key, service, uri) in zip(files, locations, strict=True):
-            if service.storage_id != item["storage_id"]:
-                raise ReadOnlyViolationError(uri)
-            services[key] = service
-            groups.setdefault(key, []).append(item | {"uri": uri})
-        roots = [str(self.storage.resolve(r)) for r in json.loads(grant["readonly_roots_json"])]
-        guard = GuardedStorage(target, base, roots)
+        target_id, base, guard, services, groups = staging.access_groups(self.storage, grant, files)
         plans = [
             guard.bind(tid, groups.pop(target_id), join_uri(base, tid), stop, caps)
             | {"storage_id": target_id}
@@ -654,25 +389,15 @@ class LocalMaster:
 
     def preflight_access(self, grant: Json, files: tuple[Json, ...], caps: ComputeCapabilities) -> None:
         """Read-only storage validation without creating remote write folders (Lazy Storage Bind)."""
-        (target_id, target, base), *locations = self.storage.bindings(
-            grant["managed_output_prefix"], files
-        )
-        groups: dict[str, list[Json]] = {target_id: []}
-        services = {target_id: target}
-        for item, (key, service, uri) in zip(files, locations, strict=True):
-            if service.storage_id != item["storage_id"]:
-                raise ReadOnlyViolationError(uri)
-            services[key] = service
-            groups.setdefault(key, []).append(item | {"uri": uri})
+        target_id, base, guard, services, groups = staging.access_groups(self.storage, grant, files)
+        namespace = guard.writable(join_uri(base, "preflight"))
         for key, service in services.items():
-            if service.driver not in caps.protocols:
-                raise NoCompatibleAccess(f"protocol {service.driver} unsupported")
-            if service.driver != "posix" and not (service.reachable_from & caps.network_zones):
-                raise NoCompatibleAccess(f"network zone incompatible for {key}")
+            if not service.compatible(caps):
+                raise NoCompatibleAccess(f"incompatible storage {key}")
             if key == target_id and (req_write := getattr(service, "require_write", None)):
                 req_write()
             if pre := getattr(service, "preflight", None):
-                pre(groups.get(key, []), join_uri(base, "preflight") if key == target_id else None)
+                pre(groups[key], namespace if key == target_id else None)
 
     def _bind_and_record_expiries(
         self,
@@ -748,70 +473,13 @@ class LocalMaster:
         sources: tuple[StorageService, ...],
         warm: bool,
         task: TaskSpec | None = None,
+        run: str | None = None,
     ) -> list[Offer]:
-        limits = policy(grant)
-        if prefer is None:
-            prefer = limits.default_prefer
-        if prefer not in ("speed", "cost"):
-            raise OrchError("prefer must be speed or cost")
-        prefs = needs.preferences
         target, _ = self.storage.locate(grant["managed_output_prefix"])
-        if validate_write := getattr(target, "require_write", None):
-            validate_write()
-        allowed = json.loads(grant["allowed_compute_json"])
-        providers = [
-            name
-            for name in allowed
-            if name in self.compute
-            and all(
-                service.compatible(self.compute[name].capabilities) for service in (target, *sources)
-            )
-        ]
-        if allowed and not providers:
-            raise NoCompatibleAccess("no common input and output access")
-        image_error: OrchError | None = None
-
-        def eligible(provider: str, o: Offer) -> bool:
-            nonlocal image_error
-            if not (
-                o.provider_id == provider
-                and limits.permits(provider, o.hardware)
-                and (not warm or o.reusable)
-                and (not prefs or o.hardware in prefs)
-                and o.ram_gb >= needs.ram_gb
-                and o.disk_gb >= needs.disk_gb
-            ):
-                return False
-            adapter = self.compute[provider]
-            if isinstance(adapter, AutoDLAdapter):
-                try:
-                    adapter.resolve_image(o.hardware, task)
-                except OrchError as exc:
-                    image_error = exc
-                    return False
-            return True
-
-        offers: list[Offer] = []
-        for provider in providers:
-            adapter = self.compute[provider]
-            if isinstance(adapter, AutoDLAdapter):
-                choices = adapter.offers(needs, eligible=partial(eligible, provider))
-            else:
-                choices = [o for o in adapter.offers(needs) if eligible(provider, o)]
-            offers.extend(ranked(o, needs) for o in choices)
-        if not offers and image_error:
-            raise image_error
-        offers.sort(key=lambda o: (prefs.index(o.hardware) if prefs else 0, -o.speed_rank))
-        if prefer == "cost":
-            # Keep incomparable billing units in their original positions.
-            groups = {
-                unit: iter(
-                    sorted((o for o in offers if o.billing_unit == unit), key=lambda o: o.rate_per_hour)
-                )
-                for unit in {o.billing_unit for o in offers}
-            }
-            offers = [next(groups[o.billing_unit]) for o in offers]
-        return offers
+        # Link provider calls before reservation, including an unavailable
+        # wallet. A plan alone is not a provider probe or a task attempt.
+        with self.diag.scope(run=run):
+            return planning.offers_for(self.compute, target, grant, needs, prefer, sources, warm, task)
 
     def _sources(self, grant: Json, files: tuple[Json, ...]) -> tuple[StorageService, ...]:
         target, base = self.storage.locate(grant["managed_output_prefix"])
@@ -840,16 +508,6 @@ class LocalMaster:
         retire_lost: bool = False,
         reclaim: str | None = None,
     ) -> list[Candidate]:
-        def reused(o: Offer) -> Offer:
-            if (
-                o.reusable
-                and spec.input_cache != "off"
-                and spec.input_cache_max_bytes != 0
-                and spec.inputs
-            ):
-                return replace(o, warnings=tuple(w for w in o.warnings if w != "DISK_HEADROOM_BELOW_2X"))
-            return o
-
         result: list[Candidate] = []
         if (explicit or spec.reuse_policy != "never") and policy(grant).allow_reuse:
             now = self.clock()
@@ -865,36 +523,8 @@ class LocalMaster:
             )
             for offer in offers:
                 for row in warm:
-                    if not offer.reusable or row["provider_id"] != offer.provider_id:
-                        continue
-                    if explicit and row["device_lease_id"] != explicit:
-                        continue
-                    if (
-                        not explicit
-                        and row["device_lease_id"] != reclaim
-                        and row["stop_by"] < now + spec.duration_s
-                        and not (
-                            grant_policy.allow_extension
-                            and getattr(self.compute[offer.provider_id], "supports_extension", True)
-                            and (
-                                grant["expires_at"] is None
-                                or now + spec.duration_s <= grant["expires_at"]
-                            )
-                            and (
-                                grant_policy.max_duration_s is None
-                                or (now + spec.duration_s) - row["created_at"]
-                                <= grant_policy.max_duration_s
-                            )
-                        )
-                    ):
-                        continue
-                    actual = Offer(**json.loads(row["spec_actual_json"]))
-                    if (
-                        actual.hardware != offer.hardware
-                        or actual.billing_account_id != offer.billing_account_id
-                        or actual.billing_unit != offer.billing_unit
-                        or actual.ram_gb < spec.needs.ram_gb
-                        or actual.disk_gb < spec.needs.disk_gb
+                    if not planning.warm_matches(
+                        offer, row, spec, grant, grant_policy, now, explicit, reclaim, self.compute
                     ):
                         continue
                     did, gen = row["device_lease_id"], row["generation"]
@@ -933,7 +563,7 @@ class LocalMaster:
                         ):
                             health = self._health(row)
                             if health.healthy:
-                                result.append((reused(offer), did, gen))
+                                result.append((planning.reused(offer, spec), did, gen))
                                 continue
                             if health.reason in ("PROBE_UNCERTAIN", "UNREACHABLE"):
                                 continue
@@ -986,12 +616,6 @@ class LocalMaster:
             )
         spec = self._task(grant, spec)
         files = self.files(grant, spec)
-        if spec.code_root:
-            validate_code_root_command(
-                spec.command,
-                spec.code_root,
-                {f["relpath"] for f in files if f["dir"] == "code"},
-            )
         sources = (*sources, *self._sources(grant, files))
         offers = self._offers(
             grant,
@@ -1002,77 +626,12 @@ class LocalMaster:
             spec,
         )
         candidates = self._candidates(grant, spec, offers)
-        eligible: list[Offer] = []
-        rejected = None
         with closing(self.db.connect()) as c:
             c.execute("BEGIN")
             live = c.execute(GRANT, (grant_id,)).fetchone()
-            now = self.clock()
-            if live["status"] != "active" or (
-                live["expires_at"] is not None and now >= live["expires_at"]
-            ):
-                raise OrchError("inactive grant")
-            for offer, device, generation in candidates:
-                if any(
-                    (o.provider_id, o.hardware) == (offer.provider_id, offer.hardware) for o in eligible
-                ):
-                    continue
-                try:
-                    if device is None:
-                        self._check_new(c, live, now + spec.duration_s)
-                        delta = spec.duration_s
-                    else:
-                        can_ext = policy(live).allow_extension and getattr(
-                            self.compute[offer.provider_id], "supports_extension", True
-                        )
-                        warm_row = c.execute(
-                            WARM + " AND d.device_lease_id=? AND d.generation=?",
-                            (
-                                grant_id,
-                                now,
-                                now if can_ext else now + spec.duration_s,
-                                device,
-                                generation,
-                            ),
-                        ).fetchone()
-                        if not warm_row:
-                            continue
-                        delta = max(0.0, (now + spec.duration_s) - warm_row["stop_by"])
-                        if delta > 0:
-                            if not can_ext or (
-                                live["expires_at"] is not None
-                                and warm_row["stop_by"] + delta > live["expires_at"]
-                            ):
-                                continue
-                            try:
-                                policy(live).check_duration(
-                                    warm_row["stop_by"] + delta - warm_row["created_at"]
-                                )
-                            except OrchError:
-                                continue
-                    admit(c, live, offer, delta, now=self.clock())
-                except BudgetExceeded as exc:
-                    rejected = exc
-                else:
-                    eligible.append(offer)
-        if not eligible and rejected:
-            raise rejected
-        if not eligible and spec.reuse_policy == "require":
-            raise WarmDeviceUnavailable()
-        return eligible
+            return planning.admissible(c, live, spec, candidates, self.compute, self.clock)
 
-    @staticmethod
-    def _check_new(c: sqlite3.Connection, grant: sqlite3.Row, stop: float) -> None:
-        if grant["status"] != "active" or (
-            grant["expires_at"] is not None and stop > grant["expires_at"]
-        ):
-            raise OrchError("inactive grant or grant expires before stop_by")
-        count = c.execute(
-            "SELECT count(*) FROM device_leases WHERE grant_id=? AND NOT device_released",
-            (grant["grant_id"],),
-        ).fetchone()[0]
-        if count >= grant["max_concurrent_devices"]:
-            raise ConcurrencyLimit("concurrency")
+    _check_new = staticmethod(planning.check_new)
 
     @scoped
     def submit(
@@ -1359,6 +918,7 @@ class LocalMaster:
             self._sources(grant, files),
             bool(reuse_device or spec.keep_warm_s),
             spec_for_round,
+            run,
         )
         busy = any(device is None for _, _, device in json.loads(q["tried_json"]))
         rejected: BudgetExceeded | None = None
@@ -1387,17 +947,7 @@ class LocalMaster:
                         ).items():
                             cooldown_map[offer.provider_id, acct, hw] = until
 
-            def _cand_key(item: tuple[Offer, str | None, int | None]) -> tuple[int, int, float]:
-                o, dev, _ = item
-                is_demoted = int((o.provider_id, o.hardware) in demoted)
-                if dev is not None:
-                    return (is_demoted, 0, 0.0)
-                cd = cooldown_map.get(
-                    (o.provider_id, o.billing_account_id or "default", o.hardware), 0.0
-                )
-                return (is_demoted, 1 if cd > now_sort else 0, cd if cd > now_sort else 0.0)
-
-            candidates.sort(key=_cand_key)
+            planning.order_candidates(candidates, demoted, cooldown_map, now_sort)
         probe_profile = (
             "long_poll"
             if any(
@@ -1408,7 +958,6 @@ class LocalMaster:
             )
             else "exponential"
         )
-        min_retry_after_s: float | None = None
         skipped_accounts: set[tuple[str, str]] = set()
         preflighted_caps: set[ComputeCapabilities] = set()
         for index, (offer, device, inspected) in enumerate(candidates):
@@ -1788,7 +1337,7 @@ class LocalMaster:
                 )
                 if isinstance(exc, CapacityBusy) and device is None:
                     with self.db.transaction() as c:
-                        acquisition.record_capacity_failure(
+                        cooldown_until = acquisition.record_capacity_failure(
                             c,
                             offer.provider_id,
                             offer.billing_account_id or "default",
@@ -1797,17 +1346,23 @@ class LocalMaster:
                             subcode=exc.subcode,
                             retry_after_s=exc.retry_after_s,
                         )
+                        if exc.retry_after_s is not None and exc.retry_after_s > 0:
+                            # Persist before release so another controller resuming
+                            # this round cannot lose an explicit provider cooldown.
+                            c.execute(
+                                """UPDATE run_acquisitions SET retry_not_before=max(retry_not_before, ?)
+                                WHERE run_id=? AND active_task_lease_id=?""",
+                                (cooldown_until, run, tid),
+                            )
                     if exc.scope == "account":
-                        skipped_accounts.add((offer.provider_id, offer.billing_account_id or "default"))
-                    if exc.retry_after_s is not None:
-                        min_retry_after_s = max(min_retry_after_s or 0.0, exc.retry_after_s)
+                        skipped_accounts.add(acct_key)
                 if not self.release(did, "CAPACITY_UNAVAILABLE", gen, busy=can_retry) or not can_retry:
                     return
                 if self.db.one(acquisition.RUN, run)["active_task_lease_id"]:
                     return
                 busy = busy or (not warm_fallback and not is_ineligible)
                 continue
-            except (PendingVerify, OSError, subprocess.SubprocessError) as exc:
+            except (PendingVerify, OSError, HTTPException, subprocess.SubprocessError) as exc:
                 with self.db.transaction() as c:
                     entered = c.execute(
                         """UPDATE run_acquisitions SET state='pending_verify',last_reason='PENDING_VERIFY'
@@ -1858,7 +1413,6 @@ class LocalMaster:
                 else "CAPACITY_UNAVAILABLE",
                 busy=True,
                 probe_profile=probe_profile,
-                min_retry_after_s=min_retry_after_s,
             )
             return
         if rejected:
@@ -1969,7 +1523,17 @@ class LocalMaster:
                 "acquire_by": None,
             }
             if q:
-                limits = policy(c.execute(GRANT, (q["grant_id"],)).fetchone())
+                grant = c.execute(GRANT, (q["grant_id"],)).fetchone()
+                limits = policy(grant)
+                if q["state"] in ("waiting_capacity", "acquiring", "pending_verify"):
+                    accounts = {
+                        provider: getattr(self.compute.get(provider), "billing_account_id", None)
+                        or "default"
+                        for provider in json.loads(grant["allowed_compute_json"])
+                    }
+                    extra["provider_capacity_state"] = acquisition.capacity_status(
+                        c, run, accounts, limits, self.clock()
+                    )
                 demoted = recovery.demoted(q["hw_faults_json"], limits, self.clock())
                 extra.update(
                     acquisition_state=q["state"],
@@ -2006,6 +1570,11 @@ class LocalMaster:
         if not task:
             raise OrchError("Unknown id")
         t = dict(task)
+        observed = json.loads(t["status_json"] or "{}")
+        if "trainer_started" in observed:
+            extra.update(
+                trainer_started=observed["trainer_started"], failure_phase=observed.get("failure_phase")
+            )
         if q and q["last_reason"] == "CLEARING":
             t.update(phase="acquiring", task_result=None, reason_code=None)
         d = self.db.one(DEV, t["device_lease_id"])
@@ -2644,7 +2213,7 @@ class LocalMaster:
                         """UPDATE run_acquisitions SET last_reason='CAPACITY_UNAVAILABLE',
                         state=CASE WHEN ? THEN 'acquiring' ELSE 'ended' END,
                         active_task_lease_id=CASE WHEN ? THEN NULL ELSE active_task_lease_id END,
-                        next_attempt_at=CASE WHEN ? THEN 0 END
+                        next_attempt_at=CASE WHEN ? THEN retry_not_before END
                         WHERE last_reason='CLEARING' AND NOT cancel_requested AND active_task_lease_id IN
                         (SELECT task_lease_id FROM task_leases WHERE device_lease_id=? AND generation=?)""",
                         (retry, retry, retry, did, d["generation"]),
@@ -2890,7 +2459,8 @@ class LocalMaster:
 
     def _control(self, did: str, gen: int) -> None:
         rows = self.db.rows(
-            """SELECT t.task_lease_id,t.stop_requested,d.provider_id,d.stop_by
+            """SELECT t.task_lease_id,t.run_id,t.grant_id,t.device_lease_id,t.generation,
+            t.stop_requested,t.deadline_changed,d.provider_id,d.stop_by
             FROM task_leases t JOIN device_leases d USING(device_lease_id,generation)
             WHERE device_lease_id=? AND generation=? AND NOT d.release_requested
             AND t.phase!='ended' AND (t.stop_requested OR t.deadline_changed)""",
@@ -2907,8 +2477,20 @@ class LocalMaster:
         }
         try:
             self.compute[row["provider_id"]].send_control(did, gen, payload)
-        except (OSError, subprocess.SubprocessError) as exc:
+        except (OSError, HTTPException, subprocess.SubprocessError, OrchError) as exc:
             self.db.event("control_pending", row, error=type(exc).__name__)
+            return
+        if row["deadline_changed"]:
+            # Delivery was outside SQLite. A concurrent extension or handoff
+            # must retain its own pending notification.
+            with self.db.transaction() as c:
+                c.execute(
+                    """UPDATE task_leases SET deadline_changed=0 WHERE task_lease_id=?
+                    AND device_lease_id=? AND generation=? AND deadline_changed AND EXISTS (
+                        SELECT 1 FROM device_leases d WHERE d.device_lease_id=task_leases.device_lease_id
+                        AND d.generation=task_leases.generation AND d.stop_by=? AND NOT d.release_requested)""",
+                    (row["task_lease_id"], did, gen, row["stop_by"]),
+                )
 
     @scoped
     def refresh(self, d: Json, now: float) -> None:
@@ -2918,14 +2500,20 @@ class LocalMaster:
             return
         expiries = json.loads(t["token_expiries_json"] or "{}")
         periodic = now - (t["refreshed_at"] or t["created_at"]) >= self.drive_refresh_interval_s
-        if (
-            not periodic
-            and not t["deadline_changed"]
-            and all(now < expiry - self.drive_refresh_lead_s for expiry in expiries.values())
+        if not periodic and not expiries:
+            return
+        # HTTP grants have a deadline of their own. A delivered stop_by update
+        # cannot acknowledge credentials that still expire at the previous one.
+        spec = TaskSpec.parse(json.loads(t["spec_json"]))
+        until = d["stop_by"] + min(spec.receipt_grace_s, MAX_RECEIPT_GRACE_S)
+        if not periodic and all(
+            expiry >= until
+            if getattr(self.storages.get(key), "driver", None) == "http"
+            else now < expiry - self.drive_refresh_lead_s
+            for key, expiry in expiries.items()
         ):
             return
         grant = self.db.one(GRANT, d["grant_id"])
-        spec = TaskSpec.parse(json.loads(t["spec_json"]))
         files = self.files(grant, spec)
         (target_id, target, base), *locations = self.storage.bindings(
             grant["managed_output_prefix"], files
@@ -2933,7 +2521,6 @@ class LocalMaster:
         groups = {k: (s, uri) for k, s, uri in locations}
         groups[target_id] = (target, base)
         tid = t["task_lease_id"]
-        until = d["stop_by"] + min(spec.receipt_grace_s, MAX_RECEIPT_GRACE_S)
 
         def renew(key: str) -> tuple[str, float] | None:
             service, uri = groups[key]
@@ -3219,7 +2806,13 @@ class LocalMaster:
                     try:
                         with self.diag.scope(device=did, generation=gen):
                             self.refresh(d, now)
-                    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+                    except (
+                        OSError,
+                        HTTPException,
+                        ValueError,
+                        KeyError,
+                        subprocess.SubprocessError,
+                    ) as exc:
                         self.db.event("refresh_error", d, error=type(exc).__name__)
                     if release_if_due(d):
                         continue
@@ -3545,7 +3138,7 @@ class LocalMaster:
         # A general scheduler can plan its next wakeup, but a due detached job
         # must not keep an unscoped maintenance loop spinning.
         for q in self.db.rows(
-            f"""SELECT next_attempt_at,acquire_by,started_at,spec_json
+            f"""SELECT next_attempt_at,retry_not_before,acquire_by,started_at,spec_json
             FROM run_acquisitions WHERE {acquisition.UNBOUND}
             AND (?1 IS NULL OR run_id IN (SELECT value FROM json_each(?1)))""",
             None if runs is None else json.dumps(runs),
@@ -3560,7 +3153,7 @@ class LocalMaster:
                 for st_q in stages_q:
                     after_q = st_q["after_s"]
                     if after_q > elapsed_q:
-                        due = min(due, q["started_at"] + after_q)
+                        due = min(due, max(q["retry_not_before"], q["started_at"] + after_q))
                         break
             if runs is not None or due > now:
                 interval = min(interval, max(0.0, due - now))
@@ -3633,8 +3226,20 @@ class LocalMaster:
                     spec.auto_extend_s,
                     _auto_extend_cap=(d["stop_by"], spec.auto_extend_max_s),
                 )
-            except (OrchError, OSError, subprocess.SubprocessError):
-                return
+            except (OrchError, OSError, HTTPException, subprocess.SubprocessError) as exc:
+                used = self.db.one(
+                    """SELECT total(json_extract(payload_json,'$.seconds')) AS seconds FROM events
+                    WHERE event_type='auto_extended' AND run_id=?""",
+                    t["run_id"],
+                )["seconds"]
+                self.db.event(
+                    "auto_extend_failed",
+                    t,
+                    reason=exc.code if isinstance(exc, OrchError) else type(exc).__name__,
+                    remaining_allowance_s=max(0.0, spec.auto_extend_max_s - used),
+                    remaining_s=max(0.0, remaining),
+                    stop_by=d["stop_by"],
+                )
 
     def wait(
         self,

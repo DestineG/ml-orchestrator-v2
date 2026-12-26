@@ -120,3 +120,22 @@
 
 ### [x] 31. `waiting_capacity` 期间 `diagnose` 直接短路返回空记录，且 `status` 不展示分卡型探测错误/冷却/账户并发信息；同时每次 503 试卡前都会在 Google Drive 创建空目录并触发多轮冗余 CLI 调用
 - **现场现象**：2026-12-25 源码核查（`diagnostics.py:145-158`、`master.py:1425, 1721-1746`、`storage_gdrive.py:218-268`）：① `active_task_lease_id IS NULL` 时 `diagnose()` 直接返回 `records=[]`；② 每次 503 尝试前 `master.py` 已调用 `GDriveAdapter.bind()` 在 Drive 实际创建空写目录，失败后又串联调用 `colab sessions` / `stop` / `sessions` / `usage`；③ 上游进入 `keep_warm_until` 或释放槽位时未唤醒同 Grant 处于 `waiting_capacity` 退避睡眠期的下游任务。
+
+## P4 · AutoDL 实盘新发现（2026-12-25～）
+
+> 记录口径：仅记录 AutoDL 后端实际运行过程中遇到的异常问题与现场现象，不写猜测性修复方案。
+
+### [x] 32. AutoDL `pro/create` 默认基础镜像 `base-image-l2t43iu6uk` 为 Python 3.8 + PyTorch 2.0.0+cu118，在 RTX PRO 6000（Blackwell）上不支持 `sm_120`；且 `pro/list` 返回的 `region_sign`（如 `bj-B1`）直接传入 `data_center_list` 会触发 `RequestParameterIsWrong`
+- **现场现象**：2026-12-26 `05:55–05:58`，向 `/api/v1/dev/instance/pro/create` 申请 `pro6000-p`：
+  1. 将 `pro/list` 中查到的 `region_sign: "bj-B1"` 传入 `data_center_list: ["bj-B1"]` 返回 `{"code": "RequestParameterIsWrong", "msg": "请求参数错误"}`；改传 `"beijingDC2"` 后成功创建至北京 B 区（`pro-79825a12bf7a`）。
+  2. 使用 `compute_autodl.py` 内置默认镜像 `DEFAULT_IMAGE_UUID = "base-image-l2t43iu6uk"`（`cuda_v_from = 118`）创建出的两台 RTX PRO 6000 实例（`pro-7982f1cff02e`、`pro-79825a12bf7a`）预装均为 `Python 3.8.10` + `PyTorch 2.0.0+cu118`（`get_arch_list()` 最高仅到 `sm_90`，不含 Blackwell `sm_120`）。
+
+### [x] 33. `compute_autodl.py` 私有镜像列表路径与 AutoDL 容器实例 Pro 官方文档不一致
+- **现场现象**：2026-12-26 `08:26`，核对 AutoDL《容器实例 Pro API》官方文档，私有镜像列表接口路径为 `POST /api/v1/dev/instance/pro/image/private/list`，而 `compute_autodl.py:581` 请求的是 `/api/v1/dev/image/private/list`。
+
+### [x] 34. AutoDL 容器实例 Pro 后端对官方文档能力调研与利用不充分（多项关键接口/枚举缺失或未对齐）
+- **现场现象**：2026-12-25 至 2026-12-26 实盘使用 AutoDL 容器实例 Pro 期间集中暴露多处平台 API 对齐与利用缺口：
+  1. 官方已提供 `POST /api/v1/dev/instance/pro/power_on`（`payload="gpu"` 支持将已关机/无卡模式实例自动拉起为有卡模式），但 `compute_autodl.py` 未接入该接口且不支持接管已有实例，导致用户手动预配或经 `release_mode="stop"` 关机留盘的实例无法交由 `ml-orch-v2` 托管拉起；
+  2. 官方文档附录中给出的 `data_center_list` 区域代号（如 `beijingDC2`）与现代 CUDA 12.8 / PyTorch 2.8 基础镜像 UUID 未纳入工具配置或文档参考，默认仍停留在旧版 `cu118` 镜像（`#32`）；
+  3. 私有镜像查询路径与官方 Pro 文档不一致（`#33`）；
+  4. 同区多实例共享文件存储（`/autodl-fs/data`）等平台原生能力未在工具工作流与文档中体现。

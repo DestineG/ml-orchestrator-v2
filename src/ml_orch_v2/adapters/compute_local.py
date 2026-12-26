@@ -4,7 +4,6 @@ import ctypes
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import threading
@@ -29,39 +28,21 @@ from ..types import (
     Offer,
     ReleaseResult,
 )
-from . import health
+from . import _process, health
 
 STARTUP_LIMIT_S = 30.0
 AGENT = Path(__file__).resolve().parents[1] / "agent/node_agent.py"
+windows_identity = _process.windows_identity
 
 
 def system_ram_gb() -> float:
     if sys.platform == "win32":
         status = (ctypes.c_ulonglong * 8)(64)
-        ctypes.windll.kernel32.GlobalMemoryStatusEx(status)
+        kernel = _process.win_kernel32()
+        assert kernel is not None
+        kernel.GlobalMemoryStatusEx(status)
         return status[1] / 2**30
     return float(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 2**30)
-
-
-def windows_identity(pid: int, expected: int | None = None) -> int:
-    """Verify creation time and terminate via the same kernel handle, never a recycled PID."""
-    if sys.platform != "win32":
-        raise OSError("Windows only")
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.OpenProcess.restype = ctypes.c_void_p
-    handle = ctypes.c_void_p(kernel.OpenProcess(0x1000 | (1 if expected else 0), False, pid))
-    if not handle:
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        times = [ctypes.c_uint64() for _ in range(4)]
-        if not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        birth = times[0].value
-        if expected is not None and birth == expected and not kernel.TerminateProcess(handle, 1):
-            raise ctypes.WinError(ctypes.get_last_error())
-        return birth
-    finally:
-        kernel.CloseHandle(handle)
 
 
 def terminate_peer(slot: Path) -> None:
@@ -70,18 +51,7 @@ def terminate_peer(slot: Path) -> None:
         marker.seek(1)  # Windows byte zero is locked for the supervisor's lifetime.
         if pid <= 1 or marker.read() != str(pid).encode():
             return
-    if sys.platform == "win32":
-        windows_identity(pid, int((slot / "birth").read_text()))
-    elif sys.platform == "linux":
-        fd = os.pidfd_open(pid)
-        try:
-            if (
-                Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
-                == (slot / "birth").read_text()
-            ):
-                signal.pidfd_send_signal(fd, signal.SIGKILL)
-        finally:
-            os.close(fd)
+    _process.terminate_pid(pid, int((slot / "birth").read_text()), grace_s=0)
 
 
 def control(slot: Path, payload: Json) -> None:
@@ -254,14 +224,13 @@ class LocalProcessCompute:
             # A sibling master may observe cleanup first. Always reap our own process.
             threading.Thread(target=child.wait, daemon=True).start()
             (slot / "pid").write_text(str(child.pid))
-            if sys.platform == "win32":
-                (slot / "birth").write_text(str(windows_identity(child.pid)))
-            elif sys.platform == "linux":
-                (slot / "birth").write_text(
-                    Path(f"/proc/{child.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
-                )
             assert child.stdin
             with child.stdin as stream:
+                if sys.platform in ("win32", "linux"):
+                    birth = _process.process_birth(child.pid)
+                    if birth is None or birth <= 0:
+                        raise OSError("local supervisor has no verifiable birth timestamp")
+                    (slot / "birth").write_text(str(birth))
                 config: Json = asdict(spec) | {"stop_by": stop_by}
                 if self.gpus is not None:
                     env = config["task"]["env"]

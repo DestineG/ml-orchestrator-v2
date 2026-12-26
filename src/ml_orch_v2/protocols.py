@@ -1,15 +1,18 @@
 import builtins
 import hashlib
+import http.client
 import posixpath
 import re
 import time
 from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager
 from functools import wraps
 from pathlib import Path
 from typing import BinaryIO, Protocol
 from urllib.parse import quote, unquote, urlsplit
 from urllib.request import url2pathname
 
+from . import acquisition
 from .agent.node_agent import resolve_path
 from .types import (
     ComputeCapabilities,
@@ -30,22 +33,34 @@ from .types import (
 SMALL = 1 << 20
 
 
-def retry_api[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
-    """Retry rate limits and temporary service errors only."""
+def retry_api[**P, R](
+    fn: Callable[P, R], *, idempotent: bool = True, deadline: float | None = None
+) -> Callable[P, R]:
+    """Retry explicit service errors. Only replay reads after an ambiguous transport failure."""
 
     @wraps(fn)
     def call(*args: P.args, **kwargs: P.kwargs) -> R:
         for attempt in range(3):
             try:
                 return fn(*args, **kwargs)
-            except OSError as exc:
-                status = exc.errno or 0
-                if attempt == 2 or not (status == 429 or 500 <= status < 600):
+            except (OSError, http.client.HTTPException) as exc:
+                status = (exc.errno or 0) if isinstance(exc, OSError) else 0
+                transient = idempotent and acquisition.transient(exc)
+                delay = 0.2 * 2**attempt
+                if (
+                    attempt == 2
+                    or not (transient or status == 429 or 500 <= status < 600)
+                    or (deadline is not None and time.monotonic() + delay >= deadline)
+                ):
                     raise
-                time.sleep(0.2 * 2**attempt)
+                time.sleep(delay)
         raise AssertionError("unreachable")
 
     return call
+
+
+def retry_write[**P, R](fn: Callable[P, R]) -> Callable[P, R]:
+    return retry_api(fn, idempotent=False)
 
 
 def small(data: bytes) -> bytes:
@@ -63,22 +78,62 @@ def stream_to(
 ) -> str:
     digest = hashlib.sha256()
     started = time.monotonic()
-    last_progress = started
+    deadline = started + total_timeout_s if total_timeout_s is not None else None
+    stall_by = started + stall_timeout_s if stall_timeout_s is not None else None
+    received = 0
+
+    def check(now: float) -> None:
+        if deadline is not None and now >= deadline:
+            raise TimeoutError(f"transfer exceeded total_timeout_s after {received} bytes")
+        if stall_by is not None and now >= stall_by:
+            raise TimeoutError(f"transfer stalled after {received} bytes")
+
+    # HTTPResponse.read(n) can refill its buffer indefinitely on a trickling
+    # connection. read1 returns available bytes after at most one data read.
+    read = getattr(source, "read1", source.read)
+    length = getattr(source, "length", None)
     with dest.open("wb") as output:
         while True:
             now = time.monotonic()
-            if total_timeout_s is not None and now - started > total_timeout_s:
-                raise TimeoutError("transfer exceeded total_timeout_s")
-            block = source.read(256 * 1024)
+            check(now)
+            # CPython exposes the HTTP(S) socket through the live response's
+            # buffered reader. The last read may close it and clear fp.
+            raw = getattr(getattr(source, "fp", None), "raw", None)
+            sock = getattr(raw, "_sock", None)
+            if sock is not None and (stall_by is not None or deadline is not None):
+                sock.settimeout(min(t for t in (stall_by, deadline) if t is not None) - now)
+            block = read(256 * 1024)
             now = time.monotonic()
+            check(now)
             if not block:
+                if length is not None and received != length:
+                    raise ConnectionError(f"incomplete transfer after {received} bytes")
                 break
-            if stall_timeout_s is not None and now - last_progress > stall_timeout_s:
-                raise TimeoutError("transfer stalled without progress")
-            last_progress = now
+            received += len(block)
+            if stall_timeout_s is not None:
+                stall_by = now + stall_timeout_s
             digest.update(block)
             output.write(block)
     return digest.hexdigest()
+
+
+def download_stream(
+    connect: Callable[[float], AbstractContextManager[BinaryIO]], dest: Path, timeout: float
+) -> str:
+    """Share the transfer budget across connection setup, body reads and retries."""
+    deadline = time.monotonic() + timeout
+
+    def remaining() -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("transfer exceeded total_timeout_s")
+        return left
+
+    def attempt() -> str:
+        with connect(min(60.0, remaining())) as source:
+            return stream_to(source, dest, stall_timeout_s=60.0, total_timeout_s=remaining())
+
+    return retry_api(attempt, deadline=deadline)()
 
 
 class ComputeAdapter(Protocol):

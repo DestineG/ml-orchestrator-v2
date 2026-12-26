@@ -8,13 +8,15 @@ import re
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import recovery
 from .adapters.registry import StorageRegistry
+from .adapters.storage_gdrive import RemoteObjectNotFoundError
 from .agent.node_agent import redact
 from .db import Database
 from .diagnostics import GROUPS, Diagnostics
@@ -39,6 +41,34 @@ AND coalesce(json_extract(t.status_json,'$.probe_state'),'pending')='pending'"""
 PROBE_SECONDS = 12.0
 PROBE_WINDOW = 60.0
 PROBE_ATTEMPTS = 3
+
+
+@contextmanager
+def _storage_io(driver: str) -> Iterator[None]:
+    """Only a confirmed missing Drive object is evidence of absence."""
+    try:
+        yield
+    except FileNotFoundError as exc:
+        if driver == "gdrive" and not isinstance(exc, RemoteObjectNotFoundError):
+            raise OSError("Drive control plane unavailable") from exc
+        raise
+
+
+def _valid_terminal(doc: Json) -> bool:
+    if "exit_code" not in doc:
+        return False
+    code = doc["exit_code"]
+    if "trainer_started" not in doc and "failure_phase" not in doc:
+        return type(code) is int  # Legacy receipt.
+    started = doc.get("trainer_started")
+    phase = doc.get("failure_phase")
+    if type(started) is not bool or "failure_phase" not in doc:
+        return False
+    if phase is None:
+        return started and type(code) is int
+    if phase in ("download", "launch"):
+        return not started and code is None
+    return bool(phase == "run" and started and code is None)
 
 
 def arm_recovery(c: sqlite3.Connection, did: str, gen: int) -> None:
@@ -85,6 +115,11 @@ def classify(t: sqlite3.Row | Json, state: str, outputs: Json) -> tuple[str, str
         return "lost", "OOM" if state == "oom" else "AGENT_LOST"
     if t["stop_requested"]:
         return "stopped", "STOP"
+    if t["exit_code"] is None:
+        phase = json.loads(t["status_json"] or "{}").get("failure_phase")
+        if phase in ("download", "launch", "run"):
+            return "failed", f"{phase.upper()}_FAILED"
+        return "lost", "AGENT_LOST"
     if t["exit_code"] != 0:
         return "failed", "EXIT_NONZERO"
     if set(json.loads(t["spec_json"])["required_outputs"]) - outputs.keys():
@@ -181,7 +216,8 @@ def sync(
 
     def read(name: str) -> tuple[Json, bytes]:
         try:
-            data = service.read_small(guard.writable(join_uri(ns, name + ".json")))
+            with _storage_io(service.driver):
+                data = service.read_small(guard.writable(join_uri(ns, name + ".json")))
         except FileNotFoundError:
             if recover_by is not None and name == "terminal":
                 raise
@@ -189,6 +225,8 @@ def sync(
         doc = json.loads(data)
         if not isinstance(doc, dict) or doc.get("fence") != fence:
             return {}, b""
+        if name == "terminal" and not _valid_terminal(doc):
+            raise ValueError("invalid terminal exit evidence")
         return doc, data
 
     def checkpoint(doc: Json) -> Json:
@@ -217,7 +255,6 @@ def sync(
             receipt, raw = read("terminal")
             if (
                 not receipt
-                or type(receipt.get("exit_code")) is not int
                 or not (t["created_at"] <= float(receipt["ts"]) <= t["stop_by"])
                 or receipt.get("phase", "ended") != "ended"
             ):
@@ -243,7 +280,8 @@ def sync(
                 if time.monotonic() >= recover_by:
                     raise TimeoutError()
                 uri = guard.writable(join_uri(ns, filename))
-                meta = service.stat(uri)
+                with _storage_io(service.driver):
+                    meta = service.stat(uri)
                 object_id = item.get("file_id") or item.get("object_id") or ""
                 if meta.size_bytes != item["size_bytes"] or meta.file_id != object_id:
                     return None
@@ -262,7 +300,7 @@ def sync(
                         return None
                     if time.monotonic() >= recover_by:
                         raise TimeoutError()
-                    with TemporaryDirectory() as temp:
+                    with TemporaryDirectory() as temp, _storage_io(service.driver):
                         digest = service.download_to(uri, Path(temp) / "object")
                 if digest != item["sha256"]:
                     return None
@@ -361,6 +399,10 @@ def sync(
                 raise ValueError("invalid heartbeat")
             if terminal or live["remote_ts"] is None or ts > live["remote_ts"]:
                 status: Json = {"tail": redact(doc.get("tail", ""))}
+                if terminal and "trainer_started" in doc:
+                    status.update(
+                        trainer_started=doc["trainer_started"], failure_phase=doc["failure_phase"]
+                    )
                 if recover_by is not None:
                     status.update(
                         probe_state="verified",
@@ -449,7 +491,7 @@ def sync(
                 )
     if sample and diag:
         failed = terminal and (
-            doc["exit_code"]
+            doc["exit_code"] != 0
             or doc.get("log_gap")
             or len(doc.get("outputs", [])) < len(spec["required_outputs"])
         )
@@ -513,7 +555,8 @@ def _prune_task(db: Database, stores: StorageRegistry, task: Json) -> None:
     failure = None
     for seq in sorted(retire):
         try:
-            service.delete(guard.writable(join_uri(ns, f"ckpt-{seq}")))
+            with _storage_io(service.driver):
+                service.delete(guard.writable(join_uri(ns, f"ckpt-{seq}")))
         except FileNotFoundError:
             pass
         except (OSError, http.client.HTTPException) as exc:

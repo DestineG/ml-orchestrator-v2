@@ -7,9 +7,15 @@ import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager, suppress
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from .types import Json, OrchError
+
+BUSY_TIMEOUT_S = 10.0
+# Allow a burst of short reservations on shared WAL without imposing the
+# normal ten-second writer wait on cleanup when a transaction is stuck.
+AUDIT_TIMEOUT_S = 0.25
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS grants (
@@ -62,6 +68,11 @@ CREATE TABLE IF NOT EXISTS device_leases (
     created_at          REAL NOT NULL,
     released_at         REAL,
     release_reason      TEXT,
+    health_json         TEXT,
+    health_checked_at   REAL,
+    handoff_until       REAL,
+    release_rev         INTEGER NOT NULL DEFAULT 0,
+    cleanup_pending     INTEGER NOT NULL DEFAULT 0,
     CHECK (stop_by >= create_by),
     CHECK (device_released = 0 OR release_requested = 1)
 );
@@ -105,6 +116,12 @@ CREATE TABLE IF NOT EXISTS task_leases (
     created_at          REAL NOT NULL,
     started_at          REAL,
     ended_at            REAL,
+    verify_until        REAL,
+    status_json         TEXT,
+    refreshed_at        REAL,
+    remote_ts           REAL,
+    token_expiries_json TEXT,
+    deadline_changed    INTEGER NOT NULL DEFAULT 0,
     UNIQUE (run_id, attempt_no),
     CHECK ((device_lease_id IS NULL AND generation IS NULL)
         OR (device_lease_id IS NOT NULL AND generation IS NOT NULL AND generation >= 1)),
@@ -144,6 +161,7 @@ CREATE TABLE IF NOT EXISTS run_acquisitions (
     last_reason TEXT,
     round_start REAL,
     tried_json TEXT NOT NULL DEFAULT '[]',
+    retry_not_before REAL NOT NULL DEFAULT 0,
     UNIQUE(grant_id,request_key)
 );
 CREATE TABLE IF NOT EXISTS acquisition_extensions (
@@ -267,6 +285,8 @@ CREATE INDEX IF NOT EXISTS idx_ev_device ON events(device_lease_id, event_id);
 class Database:
     def __init__(self, path: Path):
         self.path = path
+        self.dropped_events = 0
+        self._drop_lock = Lock()
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if os.name != "nt":
             with suppress(OSError):
@@ -307,6 +327,10 @@ class Database:
                 )
             if "auto_resumed_to" not in queue_columns:
                 conn.execute("ALTER TABLE run_acquisitions ADD COLUMN auto_resumed_to TEXT")
+            if "retry_not_before" not in queue_columns:
+                conn.execute(
+                    "ALTER TABLE run_acquisitions ADD COLUMN retry_not_before REAL NOT NULL DEFAULT 0"
+                )
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_acquire_root ON run_acquisitions(grant_id,root_run_id)"
             )
@@ -370,20 +394,24 @@ class Database:
                 if column not in columns:
                     conn.execute(f"ALTER TABLE task_leases ADD COLUMN {column} {kind}")
 
-    def connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.executescript("""
-            PRAGMA busy_timeout=10000;
-            PRAGMA journal_mode=WAL;
-            PRAGMA foreign_keys=ON;
-            PRAGMA synchronous=NORMAL;
-        """)
+    def connect(self, *, timeout: float = BUSY_TIMEOUT_S) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path, timeout=timeout, isolation_level=None)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.executescript("""
+                PRAGMA journal_mode=WAL;
+                PRAGMA foreign_keys=ON;
+                PRAGMA synchronous=NORMAL;
+            """)
+        except BaseException:
+            conn.close()
+            raise
         return conn
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
-        with closing(self.connect()) as conn, conn:
+    def transaction(self, *, timeout: float | None = None) -> Iterator[sqlite3.Connection]:
+        conn = self.connect() if timeout is None else self.connect(timeout=timeout)
+        with closing(conn), conn:
             conn.execute("BEGIN IMMEDIATE")
             yield conn
 
@@ -398,22 +426,26 @@ class Database:
         return rows[0]
 
     def event(self, name: str, task: Json, **payload: Any) -> None:
-        # Audit failures never veto cleanup.
-        with suppress(Exception), self.transaction() as conn:
-            conn.execute(
-                """INSERT INTO events(ts,grant_id,run_id,device_lease_id,
-                task_lease_id,generation,event_type,payload_json) VALUES(?,?,?,?,?,?,?,?)""",
-                (
-                    time.time(),
-                    task.get("grant_id"),
-                    task.get("run_id"),
-                    task.get("device_lease_id"),
-                    task.get("task_lease_id"),
-                    task.get("generation"),
-                    name,
-                    json.dumps(payload),
-                ),
-            )
+        # A contended ledger or invalid payload must never block cleanup.
+        try:
+            with self.transaction(timeout=AUDIT_TIMEOUT_S) as conn:
+                conn.execute(
+                    """INSERT INTO events(ts,grant_id,run_id,device_lease_id,
+                    task_lease_id,generation,event_type,payload_json) VALUES(?,?,?,?,?,?,?,?)""",
+                    (
+                        time.time(),
+                        task.get("grant_id"),
+                        task.get("run_id"),
+                        task.get("device_lease_id"),
+                        task.get("task_lease_id"),
+                        task.get("generation"),
+                        name,
+                        json.dumps(payload),
+                    ),
+                )
+        except (sqlite3.Error, OSError, TypeError, ValueError, OverflowError, RuntimeError):
+            with self._drop_lock:
+                self.dropped_events += 1
 
     def events(self, after: int = 0, run: str | None = None, limit: int = 100) -> list[Json]:
         return self.rows(

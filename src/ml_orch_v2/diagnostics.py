@@ -22,13 +22,24 @@ from .db import Database
 from .types import BudgetExceeded, Json
 
 LEVELS = ("OFF", "ERROR", "WARN", "INFO", "DEBUG")
-OPS = "health_check seal plan admit dispatch reconcile release colab rclone ssh sbatch squeue scancel srun oauth status terminal download verify run checkpoint outputs finalize http".split()  # noqa: SIM905
-CODES = "UNHEALTHY HANDOFF_RETRY IO TIMEOUT EXIT INVALID RETRY FAILED MISSING CAPACITY_UNAVAILABLE PENDING_VERIFY BUDGET_EXCEEDED BALANCE_BELOW_FLOOR CONCURRENCY_LIMIT READ_ONLY_VIOLATION".split()  # noqa: SIM905
+OPS = (  # noqa: SIM905
+    "health_check seal plan admit dispatch reconcile release colab autodl rclone ssh sbatch squeue "
+    "scancel srun oauth status terminal download verify launch run checkpoint outputs finalize http"
+).split()
+CODES = (  # noqa: SIM905
+    "UNHEALTHY HANDOFF_RETRY IO TIMEOUT EXIT INVALID RETRY FAILED MISSING CAPACITY_UNAVAILABLE "
+    "PENDING_VERIFY BUDGET_EXCEEDED BALANCE_BELOW_FLOOR CONCURRENCY_LIMIT READ_ONLY_VIOLATION "
+    "PROVIDER_RATE_LIMITED HARDWARE_INELIGIBLE PROVIDER_AUTH_ERROR WARM_DEVICE_UNAVAILABLE "
+    "NO_COMPATIBLE_ACCESS TRANSIENT_IO"
+).split()
 NUMBERS = "v ts generation seq diag_seq attempt retry duration_ms bytes acked_bytes files rc http_status backoff_ms release_confirm_ms dropped_events".split()  # noqa: SIM905
 ENUMS = {"op": OPS, "error_code": CODES, "level": LEVELS, "side": ("node", "master")}
 GROUPS = {
     "phases_ms": "download verify run outputs finalize",
-    "transfer": "download_bytes upload_bytes retry_bytes retries goodput_mib_s cache_hits cache_hit_bytes cache_fast_hits cache_rehash_bytes cache_invalidations",
+    "transfer": (
+        "download_bytes upload_bytes retry_bytes retries goodput_mib_s cache_hits cache_hit_bytes "
+        "cache_fast_hits cache_rehash_bytes cache_invalidations diagnostic_gaps"
+    ),
     "checkpoint": "committed superseded max_upload_ms max_stall_ms",
     "http": "success resume auth missing range throttle server other",
 }
@@ -152,7 +163,13 @@ class Diagnostics:
                 WHERE t.run_id=? ORDER BY t.attempt_no""",
                 run,
             )
-            devices = {(t["device_lease_id"], t["generation"]) for t in prior_tasks}
+            # A rolled-back warm bind must not match unrelated records that
+            # also lack both a device and a generation.
+            devices = {
+                (t["device_lease_id"], t["generation"])
+                for t in prior_tasks
+                if t["device_lease_id"] is not None
+            }
             queue_records: deque[Json] = deque(maxlen=min(limit, 500))
             count = 0
             dropped = self.dropped_events
@@ -170,6 +187,7 @@ class Diagnostics:
                 **{k: {} for k in GROUPS},
                 retries=0,
                 dropped_events=dropped,
+                dropped_audit_events=db.dropped_events,
                 diagnostic_gap=False,
                 records=list(queue_records),
                 truncated=count > len(queue_records),
@@ -211,7 +229,9 @@ class Diagnostics:
             **{k: summary.get(k, {}) for k in GROUPS},
             retries=summary.get("transfer", {}).get("retries", 0),
             dropped_events=dropped,
-            diagnostic_gap=not tasks[-1]["receipt_ref"],
+            dropped_audit_events=db.dropped_events,
+            diagnostic_gap=not tasks[-1]["receipt_ref"]
+            or bool(summary.get("transfer", {}).get("diagnostic_gaps")),
             records=list(records),
             truncated=count > len(records),
             device_released=all(t["device_released"] for t in tasks),

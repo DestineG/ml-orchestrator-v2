@@ -10,7 +10,8 @@ from typing import Any
 
 from . import acquisition
 from .diagnostics import LEVELS
-from .master import GRANT, TASK, LocalMaster, policy
+from .master import GRANT, TASK, LocalMaster
+from .planning import policy
 from .types import Budget, Grant, Json, OrchError, TaskSpec, envelope
 from .workflow import WorkflowEngine
 
@@ -183,6 +184,8 @@ def main() -> int:
                 p.add_argument("id", help="grant ID for plan, otherwise workflow ID")
                 if name == "create":
                     p.add_argument("grant_id")
+                if name in ("create", "patch"):
+                    p.add_argument("--reuse-policy", choices=["never", "prefer", "require"])
                 if name == "patch":
                     p.add_argument("node_id")
                     flags = p.add_mutually_exclusive_group()
@@ -228,7 +231,9 @@ def main() -> int:
                 p.add_argument("--prefer", choices=["speed", "cost"])
             if name == "extend":
                 p.add_argument("seconds", type=float, nargs="?")
-                p.add_argument("--acquire-timeout", dest="acquire_timeout_s", type=float)
+                p.add_argument(
+                    "--acquire-timeout", "--acquire-timeout-s", dest="acquire_timeout_s", type=float
+                )
                 p.add_argument("--key", dest="request_key")
             if name == "fetch":
                 p.add_argument("ref")

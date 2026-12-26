@@ -5,7 +5,7 @@ description: Plan, submit, queue, monitor, resume and release grant-scoped ML jo
 
 # Operate ml-orch-v2
 
-Use Python 3.12+ from a consistent working directory. Pass `--root PATH` before subcommands to share a private state directory (default `.ml-orch-v2`). Never place cloud credentials in commands, task environments, or workflows. On Windows, JSON arguments accept `@path.json`.
+Use Python 3.12+ on the controller. The standalone `node_agent.py` requires Python 3.8+ on workers. Pass `--root PATH` before subcommands to share a private state directory (default `.ml-orch-v2`). Never place cloud credentials in commands, task environments, or workflows. On Windows, JSON arguments accept `@path.json`.
 
 ## Authorization & pre-flight (paid work)
 
@@ -27,17 +27,17 @@ Effective scope is always **`user authorization ∩ Grant hard limits ∩ task c
 ```sh
 uv run --project . ml-orch-v2 --json grant create demo
 uv run --project . ml-orch-v2 --json run submit demo '{"command":["python","-c","print(42)"],"duration_s":60}' --key smoke-1
-# Long-running job template with bounded auto-extend + Agent wakeup on exhausted cap:
-uv run --project . ml-orch-v2 --json run submit demo '{"command":["python","../code/repo/train.py"],"duration_s":7200,"auto_extend_s":1800,"auto_extend_max_s":7200,"auto_extend_lead_s":300}' --key train-1 --exit-on-deadline-warning
+# Long-job template for a Grant that authorizes store://data/code/repo
+uv run --project . ml-orch-v2 --json run submit GRANT '{"code_root":"store://data/code/repo","command":["python","../code/repo/train.py"],"duration_s":7200,"auto_extend_s":1800,"auto_extend_max_s":7200,"auto_extend_lead_s":300}' --key train-1 --exit-on-deadline-warning
 ```
 
 `ok: true` only means the CLI/MCP call succeeded. Always inspect `phase`, `task_result`, `reason`, `log_gap`, `recovery_pending`, and `device_released` independently:
 
 | Observed state | Required Agent action |
 |---|---|
-| `waiting_capacity` | Keep original `run_id` (0 devices, 0 CU, does not spend `max_retries_per_run`). Advance via `wf watch`, `wf tick`, `run submit`, or authorized `reconcile --dispatch-due`; **never duplicate-submit**. |
-| Extend a queue | `run extend RUN --acquire-timeout 600 --key extra-1` adds 600 seconds of waiting within the grant. It does not extend training time. |
-| `acquiring` or `PendingVerify` | Reconcile original device only; **never switch hardware or retry blindly**. |
+| `waiting_capacity` | Keep the original Run. Clean capacity refusals consume no training retry. Inspect `provider_capacity_state` and `next_attempt_at`. Advance via an existing wait, `wf watch`, `wf tick` or authorized `reconcile --dispatch-due`. |
+| Extend a queue | `run extend RUN --acquire-timeout-s 600 --key extra-1` adds 600 seconds of waiting within the grant. `--acquire-timeout` is an alias. Use `run extend RUN 600` for live training time. |
+| `acquiring` or `pending_verify` | Reconcile the original lease. Check `provider_capacity_state` for per-model cooldowns, consecutive failures and last subcodes. A newly unlocked stage cannot override an explicit provider retry deadline. |
 | Slurm `queued` | Job is accepted by Slurm; wait on original Job ID, never resubmit. |
 | `running` / `finalizing` | Keep reconciling periodically (every 10–15 min for Colab+Drive >45 min to refresh 1h tokens). |
 | `recovery_pending: true` | Wait for bounded post-deadline receipt verdict before retrying. |
@@ -57,7 +57,7 @@ sandbox/
 ├── inputs/     ML_INPUT_DIR    (0555 read-only; `inputs` keep basenames, `input_roots` preserve subpaths)
 ├── resume/     ML_RESUME_DIR   (0555 read-only; always created & set; empty when fresh)
 ├── work/       ML_WORK_DIR     (writable; default `cwd` of `command`)
-├── ckpt/ready/ ML_CKPT_DIR/ready/<positive-sequence>
+├── ckpt/ready/ ML_CKPT_DIR/ready/<positive-sequence>  (0 < seq < 2**63)
 ├── out/        ML_OUTPUT_DIR   (place all `required_outputs` here before exit 0)
 └── control/    ML_STOP_FILE    (cooperative stop signal)
 ```
@@ -69,6 +69,8 @@ sandbox/
 
 ## Workflows, warm handoff & recovery
 
+Use `wf create WF GRANT @flow.json --reuse-policy prefer` to supply the default for nodes without an explicit policy. Use `wf patch WF NODE --reuse-policy require` to change one pending node. Re-supply `input_roots` or `code_root` to refresh a tree. Sealing rejects missing, unreadable and empty roots. Plan, submit and workflow edits check literal `../code/<root-name>/...` paths against the sealed tree.
+
 - **DAG (`wf`)**: `wf plan` → `wf create` → `wf tick` / `wf watch`. Bind upstream artifacts via `@node/name` and `@node/checkpoint`. Recover failed/pending nodes with `wf patch WF NODE [@changes.json] --resume | --retry | --skip` (remove `@skipped/...` references from consumers).
 - **Automatic recovery** defaults to `auto_resume="off"`. With grant approval, `infra` retries agent loss or confirmed device faults once without progress. A deadline retry needs a committed checkpoint. `progress` also retries nonzero exits after a newer checkpoint with different contents. Use `reuse_policy="prefer"` for warm retries. Check `demoted_hardware` and `auto_resumed_to`. Plain status and reconcile never dispatch.
 - **Warm handoff**: set `keep_warm_s` on the upstream task or `lease handoff D --window S` before exit. Downstream tasks/nodes (`submit`, `resume`, `wf`) default to `reuse_policy="never"`; use `"prefer"` to claim a healthy compatible warm device in the same Grant or `"require"` to forbid new allocation. Budget the first lease's `duration_s` to cover subsequent handoff nodes (or use `run extend`).
@@ -76,7 +78,11 @@ sandbox/
 ## Diagnostics, backends & MCP differences
 
 - **Troubleshooting**: pass `--diag-level DEBUG` for one command (or configure `[diagnostics]` / `ML_ORCH_DIAG_LEVEL`). Inspect failures locally via `diagnose RUN` (read-only, never touches cloud), `run logs RUN`, and `events --run RUN`.
-- **Canonical storage & compute**: configure named `[compute.<name>]` and `[storage.<name>]` in `ROOT/targets.toml` using `store://<storage>/<path>` URIs. For LAN HTTP storage on Windows, set `proxy = "direct"` under `[storage.<name>]` (RFC1918 private IPs and `NO_PROXY` also bypass Windows system proxy automatically). For Colab, `transport = "auto" | "sdk" | "cli"` supports in-process `colab_cli.client.Client` with automatic CLI fallback. For AutoDL Container Instance Pro (`type = "autodl"`, `billing_unit = "CNY"`), register the controller's SSH public key in AutoDL Console (Settings → SSH免密登录, `BatchMode=yes`), configure `token_file` or `AUTODL_TOKEN` (never plaintext), default `image_uuid` (overridable per task via `image_uuid`; optional `save_image_name` powers off, saves system disk as a private image, and waits for completion before release), and `release_mode = "release" | "stop"` (default `"release"`). Local `127.0.0.1` `storage_server` endpoints are forwarded automatically over SSH reverse tunnels (`-R`); use `/root/autodl-tmp` for high-speed scratch, `ms-relay --network direct` for large datasets, and temporary `source /etc/network_turbo` (then `unset http_proxy && unset https_proxy`) only when pulling GitHub/HuggingFace inside AutoDL scripts (it does not interfere with `127.0.0.1` tunnels or `ms-relay`). Key platform traps: Colab `ram_gb` is host RAM (not VRAM); Drive needs authorized local `rclone` (+ `HTTP_PROXY`/`HTTPS_PROXY` on Windows); configured `[compute.*] type="local"` replaces the built-in local slot; SSH reserves its GPU set together; Slurm wall time is fixed.
+- **Storage.** Configure named `[compute.<name>]` and `[storage.<name>]` tables in `ROOT/targets.toml` with `store://<storage>/<path>` URIs. HTTP and Drive accept `proxy = "direct"` for Python requests, including Drive OAuth refresh. Drive also needs an authorized local `rclone` executable. Check `transfer_timeout_s` for large downloads.
+- **Compute.** Colab uses the installed CLI for `transport = "auto"` and `"cli"`. Its `ram_gb` is host RAM. A named local compute replaces the built-in slot. SSH reserves its configured GPU set together. Slurm wall time is fixed.
+- **AutoDL Pro (#32–#34).** Set `type = "autodl"`, register an SSH public key and configure `token_file` or `AUTODL_TOKEN`. AutoDL always bills in CNY. Use `budgets.CNY` on the Grant and omit `billing_unit` from the target. For Blackwell, choose a CUDA 12.8+ profile with `cuda_v_from >= 128` and `sm_120` support. Use `data_center_list = ["beijingDC2"]` for that center. The private image endpoint is `POST /api/v1/dev/instance/pro/image/private/list`.
+- **Pinned adoption.** Match `shapes` and the installed image, set `pinned_instance_uuid` and use `release_mode = "stop"`. A stopped instance receives `power_on` in GPU mode. Release cleans the sandbox and confirms shutdown, retaining the disk. Ephemeral instances default to `"release"`. A successful task may set `save_image_name` to save the system disk. For same-center runs, verify the shared dataset under `/autodl-fs/data` and pass its worker path to the trainer. See the [adoption recipe](references/recipes-and-recovery.md) for sealing boundaries and HTTP reverse forwarding.
+- **Failure evidence.** Consult `trainer_started` and `failure_phase` when `exit_code` is null. Inspect `diagnose RUN --op autodl` for API timing. Check `auto_extend_failed` for a sanitized reason and `remaining_allowance_s`. Both MCP `run_extend` forms bypass blocking waits.
 - **MCP differences**: `uv run --project . ml-orch-v2-mcp --root PATH` (discover exact schemas via `tools/list`). Submission/tick default to `wait: false`; `reconcile` defaults to `dispatch_due: false`; `wf_watch` takes `workflow_id` (and optional `interval`), not `spec`; `run_fetch` writes only a new bare filename under `ROOT/exports/`; `run_stop`, `lease_release`, and `grant_revoke` fence dispatch immediately in SQLite before queued backend cleanup.
 
 ## On-demand references

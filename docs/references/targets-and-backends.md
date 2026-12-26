@@ -1,6 +1,6 @@
 # Targets, Backends & Tuning Reference
 
-Configure `ROOT/targets.toml` with named `[compute.<name>]` and `[storage.<name>]` tables and reference objects via `store://<storage>/<path>`. Storage names must be lowercase. Legacy shorthand tables (`[colab]`, `[ssh]`, `[slurm]`, `[gdrive]`, `[targets.<name>]`) remain compatible aliases — do not mix them under the same name. Remote agents require Linux and Python 3.12+ on `PATH`.
+Configure `ROOT/targets.toml` with named `[compute.<name>]` and `[storage.<name>]` tables and reference objects via `store://<storage>/<path>`. Storage names must be lowercase. Legacy shorthand tables (`[colab]`, `[autodl]`, `[ssh]`, `[slurm]`, `[gdrive]`, `[targets.<name>]`) remain compatible aliases. Use each name once. The controller requires Python 3.12+. Remote Linux workers run the standalone, standard-library-only `node_agent.py` on Python 3.8+. Set the target's `python` to an executable available on the worker. The trainer may require a different environment.
 
 ## Canonical Colab + Google Drive example
 
@@ -19,6 +19,10 @@ backup_count = 4
 [compute.colab]
 type = "colab"
 command = ["colab"]
+transport = "auto"      # Both "auto" and "cli" use the installed Colab CLI
+assign_request_timeout_s = 45
+usage_cache_ttl_s = 20.0
+breaker_cooldown_s = 900.0
 reusable = true         # Released immediately unless keep_warm_s / handoff is set
 absence_grace_s = 30.0
 timeout = 300
@@ -50,6 +54,59 @@ transfer_timeout_s = 300.0
 - **SSH (`type = "ssh"`)**: configure `host`, `gpus = [0]` (or `[]` for CPU-only), `hardware`, `ram_gb`, `disk_gb`, `reusable = true`, optional `remote_root`, `python`, `ssh_args`, `network_zones`, `mounted_volumes`, `billing_unit`, `rate_per_hour`, `billing_account_id`, `account_balance`. Reserves its configured GPU set together; verify non-interactive login and direct storage access.
 - **Slurm (`type = "slurm"`)**: run on a trusted Linux submit host (`sbatch`/`squeue`/`scancel`) with `partition`, `gpu_count` (`0` for CPU jobs), `sbatch_args` (existing `--gres`/`--gpus` are not duplicated), optional `bootstrap_output`, and shared slot directory visible at the same path on submit and worker hosts. Wall time is fixed (no `run extend`). Drive token refresh and opt-in `reusable = true` require `srun --overlap`.
 
+### Colab acquisition
+
+Use `transport = "auto"` or `"cli"`. The adapter runs `colab new` with CLI assignment retries disabled. Keep `assign_request_timeout_s` at 45 or higher to cover a long poll. `timeout` bounds the create command, while `startup_timeout_s` covers supervisor startup. `usage_cache_ttl_s` controls balance caching. Set the same `billing_account_id` on targets sharing an account and state directory to serialize assignment requests and share balance reservations.
+
+The controller tries compatible hardware in preference order. HTTP 412 defers the account, while 429 or repeated fast 503s can trigger `breaker_cooldown_s`. An ambiguous create enters `pending_verify`. Reconcile the original lease before deciding whether another attempt is safe. Read `provider_capacity_state` in `run status RUN` for the failure count, last subcode and cooldown per model. A fallback stage or a newly freed slot can shorten ordinary backoff. Explicit provider retry deadlines still apply.
+
+### AutoDL Container Instance Pro
+
+AutoDL offers always use **CNY**. Set `budgets.CNY` in the Grant. The target constructor does not accept `billing_unit`. Register the controller's public SSH key with AutoDL for noninteractive login. The controller reads `AUTODL_TOKEN` by default. To use a different variable, set `token_env`. Optional `token_file` and `ssh_identity` paths resolve relative to the state directory. Keep credential values out of the TOML, tasks and agent environment.
+
+This example restricts new instances to one center and GPU shape. Replace the example image UUID and verify the Python path, capacity and hourly rate before use.
+
+```toml
+[compute.pro]
+type = "autodl"
+proxy = "direct"                 # AutoDL control API
+data_center_list = ["beijingDC2"]
+release_mode = "release"         # Destroy an ephemeral instance after cleanup
+image_uuid = "blackwell"
+shapes = { Pro6000 = ["pro6000-p", 1, 120.0, 50.0, 4.50] }
+
+[compute.pro.image_profiles.blackwell]
+image_uuid = "REPLACE_WITH_PRIVATE_IMAGE_UUID"
+cuda_v_from = 128
+min_cuda = 128
+python = "/root/miniconda3/bin/python3"
+```
+
+Each shape lists the provider GPU specification, GPU count, host RAM in GiB, disk in GiB and CNY per hour. The adapter's catalog also includes `3090-48G`, `4080S-32G`, `4090D`, `4090-48G`, `5090-32G` and `H800`. Specify `billing_account_id` when multiple targets draw on one wallet.
+
+**Placement and images (#32, #33).** The 11 Pro data center codes accepted by `data_center_list` are `beijingDC1`, `beijingDC2`, `beijingDC3`, `beijingDC4`, `chongqingDC1`, `foshanDC1`, `neimengDC1`, `neimengDC3`, `westDC2`, `westDC3` and `yangzhouDC1`. Pass an array. The inventory field `region_sign` has different values, for example `bj-B1` corresponds to `beijingDC2`. Omit the array to leave placement open.
+
+For `Pro6000` and `5090-32G`, select a private or custom image with CUDA 12.8+ and a framework build supporting `sm_120`. Verify the installed build and driver on the intended hardware. The legacy `base-image-l2t43iu6uk` CUDA 11.8 image is rejected for these models. Raising `cuda_v_from` alone does not update the installed framework. The task can select an image profile or literal UUID with `image_uuid` and override `cuda_v_from` subject to `min_cuda`. Warm reuse requires the same resolved image. Private image discovery uses `POST /api/v1/dev/instance/pro/image/private/list` with validated pagination. A successful task can request `save_image_name` to save the system disk before final release.
+
+**Adopting an existing instance (#34).** For a retained machine, change the main `[compute.pro]` table above to set `pinned_instance_uuid = "REPLACE_WITH_INSTANCE_UUID"` and `release_mode = "stop"`. Remove `data_center_list` and configure the exact existing hardware and image. The default for pinned targets is `"stop"` and `"release"` is rejected. Each UUID can belong to only one target in a registry. Other AutoDL targets automatically exclude those UUIDs from inventory adoption. Use `ignore_instance_uuids` to exclude additional machines.
+
+The adapter claims exclusive local ownership, queries the specified instance and calls `POST /api/v1/dev/instance/pro/power_on` with `payload="gpu"` when stopped. An already running GPU instance can be adopted. A running CPU-only instance is busy. A lost power-on response requires verification. On release, the adapter cleans the training processes and sandbox and confirms shutdown before relinquishing ownership. Stopped disks are retained. Check storage charges separately.
+
+**Shared inputs.** For repeated runs in one center, provision a versioned, read-only dataset once under `/autodl-fs/data/<version>`. Verify that each selected instance sees the same mount and manifest. Pass that worker path directly to the trainer for a pre-provisioned dataset. This bypasses controller sealing, so record the manifest digest in your experiment. To use `input_roots` instead, provide a storage service visible to both controller and worker. A shared POSIX target requires the same paths, a matching `volume_id` in `mounted_volumes` and a common network zone. Keep writable scratch on `/root/autodl-tmp` and publish results through `ML_OUTPUT_DIR`.
+
+**Loopback storage.** For an HTTP service on the controller, specify an explicit loopback port. AutoDL opens SSH reverse forwarding for the ports in the access plan. Keep the service running for the lifetime of the task. This example restricts reachability to targets that advertise `autodl_tunnel`.
+
+```toml
+[storage.bridge]
+type = "http"
+base_url = "http://127.0.0.1:8787/objects"
+proxy = "direct"
+reachable_from = ["autodl_tunnel"]
+auth_mode = "scoped"
+token_env = "ML_ORCH_STORAGE_TOKEN"
+transfer_timeout_s = 900
+```
+
 ## Storage backends
 
 - **Local / Shared POSIX (`type = "local"`)**: configure `root`, optional `volume_id` (must match `mounted_volumes` on compute for cross-host NFS/shared mounts).
@@ -57,6 +114,10 @@ transfer_timeout_s = 300.0
 - **HTTP (`type = "http"`)**: configure `base_url`, `reachable_from`, `auth_mode` (`"anonymous"`, `"scoped"` task HMAC token, `"bearer"` only if safe to share with worker, or read-only `"presigned"`), `token_env`, `api_timeout_s`, `transfer_timeout_s`.
   - Built-in server: `python -m ml_orch_v2.storage_server --root ./objects` (binds loopback by default; set `ML_ORCH_STORAGE_TOKEN` for scoped HMAC; supports paginated `list_tree` and 16 MiB chunked resumable upload; use TLS for external endpoints).
 - Missing `Storage offers ∩ Compute capabilities ∩ Grant` returns `NO_COMPATIBLE_ACCESS`.
+
+HTTP and Google Drive storage accept `proxy = "auto"` (default) or `proxy = "direct"`. Direct mode bypasses proxy discovery for Python requests, including Drive OAuth refresh. The external `rclone` executable has its own environment. Its folder creation locks live under `ROOT/drive-locks`. A missing executable is a controller installation error. An absent Drive object produces `RemoteObjectNotFoundError`.
+
+For controller downloads, `transfer_timeout_s` covers connection setup, retries and the media body, including slow trickles. Each read has at most 60 seconds and is also bounded by the remaining total time. Set this high enough for the largest artifact. Drive metadata and OAuth use separate limits. Worker input stalls use `input_stall_s`.
 
 ## Default tuning parameters
 

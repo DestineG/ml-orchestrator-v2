@@ -196,9 +196,15 @@ def slot_lock(directory: Path, *, timeout: float | None = None) -> Iterator[None
 
 
 def write_marker(path: Path, value: str) -> None:
-    with NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as temp:
-        temp.write(value)
-    Path(temp.name).replace(path)
+    marker = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as temp:
+            marker = Path(temp.name)
+            temp.write(value)
+        marker.replace(path)
+    finally:
+        if marker is not None:
+            marker.unlink(missing_ok=True)
 
 
 def claim(

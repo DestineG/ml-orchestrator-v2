@@ -9,8 +9,10 @@ from http.client import HTTPException
 from . import acquisition
 from .acquisition import transient
 from .agent.node_agent import redact, training_env
-from .master import GRANT, LocalMaster, policy, retry_root, validate_code_root_command
+from .master import GRANT, LocalMaster, retry_root
+from .planning import policy
 from .protocols import canonical, component, within
+from .staging import validate_code_root_command
 from .types import (
     CapacityUnavailable,
     ConcurrencyLimit,
@@ -93,13 +95,12 @@ class WorkflowEngine:
             if not code_root:
                 continue
             code_refs = node.get("code_refs")
-            staged: set[str] | None = None
+            staged: set[str] = set()
             if code_refs:
                 rows = self.db.rows(
-                    "SELECT meta_json, uri FROM artifacts WHERE artifact_ref IN (SELECT value FROM json_each(?))",
+                    "SELECT meta_json FROM artifacts WHERE artifact_ref IN (SELECT value FROM json_each(?))",
                     json.dumps(list(code_refs)),
                 )
-                staged = set()
                 for row in rows:
                     meta = json.loads(row["meta_json"] or "{}")
                     if rp := meta.get("relpath"):
@@ -256,6 +257,7 @@ class WorkflowEngine:
         self._check_static_inputs(wf["grant_id"], {node_id: spec}, changes)
         self._check_fallback_stages(wf["grant_id"], {node_id: spec})
         self._freeze_trees(wf["grant_id"], {node_id: spec}, changes)
+        self._check_code_root_commands({node_id: spec})
         now = time.time()
         with self.db.transaction() as c:
             if c.execute(WF, (workflow_id,)).fetchone()["updated_at"] != wf["updated_at"]:

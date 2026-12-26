@@ -1,7 +1,6 @@
 """Generic object endpoint. Signed request URLs stay in memory."""
 
 import base64
-import http.client
 import json
 import math
 import os
@@ -12,7 +11,7 @@ from urllib.parse import urlencode, urlsplit
 
 from ..agent.node_agent import request
 from ..http_scope import sign_scope
-from ..protocols import SMALL, Service, join_uri, retry_api, small, stream_to, tree_parts
+from ..protocols import SMALL, Service, download_stream, join_uri, retry_api, small, tree_parts
 from ..types import ComputeCapabilities, Json, NoCompatibleAccess, ObjectMeta
 
 
@@ -141,17 +140,14 @@ class HTTPStorageAdapter(Service):
             return url, ""
         return path, self.token
 
-    @retry_api
     def download_to(self, uri: str, dest: Path) -> str:
         url, token = self.endpoint("GET", uri)
-        chunk_timeout = min(self.transfer_timeout_s, 60.0)
-        try:
-            with request("GET", url, token, chunk_timeout, proxy_mode=self.proxy) as response:
-                return stream_to(response, dest, stall_timeout_s=chunk_timeout)
-        except http.client.HTTPException as exc:
-            raise OSError("HTTP download failed") from exc
+        return download_stream(
+            lambda timeout: request("GET", url, token, timeout, proxy_mode=self.proxy),
+            dest,
+            self.transfer_timeout_s,
+        )
 
-    @retry_api
     def call(
         self, method: str, uri: str, data: bytes | None = None, query: str = ""
     ) -> tuple[Json, bytes]:
@@ -159,13 +155,17 @@ class HTTPStorageAdapter(Service):
         if query and self.auth_mode == "presigned":
             raise NoCompatibleAccess("presigned directory listings are unsupported")
         url += query
-        try:
+
+        def send() -> tuple[Json, bytes]:
             with request(
                 method, url, token, self.api_timeout_s, data, proxy_mode=self.proxy
             ) as response:
-                return {k.lower(): v for k, v in response.getheaders()}, small(response.read(SMALL))
-        except http.client.HTTPException as exc:
-            raise OSError("HTTP storage unavailable") from exc
+                body = small(response.read(SMALL))
+                if method == "GET" and getattr(response, "length", None):
+                    raise ConnectionError("incomplete HTTP response")
+                return {k.lower(): v for k, v in response.getheaders()}, body
+
+        return retry_api(send, idempotent=method in ("GET", "HEAD"))()
 
     def stat(self, uri: str) -> ObjectMeta:
         h, _ = self.call("HEAD", uri)

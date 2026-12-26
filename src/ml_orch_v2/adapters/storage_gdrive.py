@@ -1,33 +1,55 @@
 """Drive control plane. rclone stays on the operator machine."""
 
+import hashlib
+import http.client
 import json
 import math
 import re
 import subprocess
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import ExitStack, contextmanager
+from copy import copy
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
-from tempfile import gettempdir
 from urllib.parse import unquote, urlencode, urlsplit
 
 from ..agent.node_agent import DRIVE, drive_find, drive_put, drive_url, request
 from ..diagnostics import span
-from ..protocols import SMALL, Service, canonical, join_uri, retry_api, small, stream_to
+from ..protocols import (
+    SMALL,
+    Service,
+    canonical,
+    download_stream,
+    join_uri,
+    retry_api,
+    retry_write,
+    small,
+)
 from ..types import ComputeCapabilities, Json, ObjectMeta, ReadOnlyViolationError
 from .remote import slot_lock
 
 
+class RemoteObjectNotFoundError(FileNotFoundError):
+    """The storage service confirmed that the requested Drive object is absent."""
+
+
 class RcloneTransport:
+    proxy = "auto"
+
     def __init__(
         self,
         command: tuple[str, ...] = ("rclone",),
         metadata_timeout_s: float = 300,
         extra_args: tuple[str, ...] = (),
         api_timeout_s: float = 15,
+        proxy: str = "auto",
     ):
+        if proxy not in ("auto", "direct"):
+            raise ValueError("proxy must be 'auto' or 'direct'")
+        self.proxy = proxy
         self.command = [*command, *extra_args, "--drive-skip-shortcuts"]
         self.metadata_timeout_s = metadata_timeout_s
         self.api_timeout_s = api_timeout_s
@@ -58,8 +80,8 @@ class RcloneTransport:
                 fields["rc"] = p.returncode
         except subprocess.TimeoutExpired:
             raise TimeoutError("Drive metadata timed out") from None
-        if p.returncode in (3, 4):
-            raise FileNotFoundError(args[-1])
+        if p.returncode in (3, 4) and args[0] == "lsjson":
+            raise RemoteObjectNotFoundError(args[-1])
         if p.returncode:
             if status := re.search(rb"\b(429|5\d\d)\b", p.stderr):
                 raise OSError(int(status[1]), "Drive metadata request failed")
@@ -103,6 +125,7 @@ class RcloneTransport:
                         getattr(self, "api_timeout_s", 15),
                         form,
                         {"Content-Type": "application/x-www-form-urlencoded"},
+                        **({"proxy_mode": self.proxy} if self.proxy != "auto" else {}),
                     ) as response,
                 ):
                     fields["rc"] = 0
@@ -133,10 +156,12 @@ class GDriveAdapter(Service):
         api_timeout_s: float = 15,
         transfer_timeout_s: float = 120,
         proxy: str = "auto",
+        state_root: Path | None = None,
     ):
         if proxy not in ("auto", "direct"):
             raise ValueError("proxy must be 'auto' or 'direct'")
         self.proxy = proxy
+        self.state_root = state_root if state_root is not None else Path.home() / ".ml-orch-v2"
         super().__init__(
             storage_id,
             root or ("gdrive://" + remote + "/" if remote else ""),
@@ -146,9 +171,13 @@ class GDriveAdapter(Service):
         if not all(math.isfinite(t) and t > 0 for t in (api_timeout_s, transfer_timeout_s)):
             raise ValueError("invalid Drive timeout")
         self.api_timeout_s, self.transfer_timeout_s = api_timeout_s, transfer_timeout_s
-        self.transport = transport or RcloneTransport(
-            command, metadata_timeout_s, extra_args, api_timeout_s
-        )
+        if transport is None:
+            transport = RcloneTransport(command, metadata_timeout_s, extra_args, api_timeout_s, proxy)
+        elif proxy == "direct" and transport.proxy != proxy:
+            # A transport may also be used by another adapter with automatic proxy discovery.
+            transport = copy(transport)
+            transport.proxy = proxy
+        self.transport = transport
         self.remote = urlsplit(self.root).netloc
         self.api = api_base.rstrip("/")
         self._tokens: dict[str, tuple[str, float]] = {}
@@ -168,7 +197,7 @@ class GDriveAdapter(Service):
         remote = remote or self.remote
         if not remote or (self.remote and remote != self.remote):
             raise ValueError("missing or inconsistent Drive remote")
-        token, expiry = retry_api(self.transport.token)(remote)
+        token, expiry = retry_write(self.transport.token)(remote)
         with self._lock:
             if expiry >= self.expiry(remote):
                 self._tokens[remote] = token, expiry
@@ -194,7 +223,7 @@ class GDriveAdapter(Service):
         try:
             row = json.loads(self.transport.call("lsjson", "--stat", self.path(uri)))
             return not bool(row.get("IsDir"))
-        except FileNotFoundError:
+        except RemoteObjectNotFoundError:
             return False
 
     @retry_api
@@ -218,12 +247,15 @@ class GDriveAdapter(Service):
         )
         return [self.metadata(join_uri(root_uri, *r["Path"].split("/")), r) for r in rows]
 
-    @retry_api
+    @retry_write
     def folder(self, ns: str) -> str:
         remote, _, path = self.path(ns, True).partition(":")
         token = self.token(remote)
         # All paths on this remote may share an as-yet uncreated ancestor.
-        with slot_lock(Path(gettempdir()) / "ml-orch-v2-drive" / remote):
+        # Keep the lock in the controller's private state, shared across its
+        # processes. Do not interpret remote names as platform filenames.
+        lock_id = hashlib.sha256(remote.encode()).hexdigest()
+        with slot_lock(self.state_root / "drive-locks" / lock_id):
             parent: str = getattr(self.transport, "root_ids", {}).get(remote, self.transport.root_id)
             for name in filter(None, path.split("/")):
                 existing = drive_find(
@@ -286,37 +318,49 @@ class GDriveAdapter(Service):
             "proxy": self.proxy,
         }
 
-    @retry_api
+    @contextmanager
+    def _object_request(
+        self, method: str, url: str, token: str, timeout: float
+    ) -> Iterator[http.client.HTTPResponse]:
+        # Only translate a 404 while opening a media request. A missing local
+        # rclone binary or destination directory must remain an operational error.
+        with ExitStack() as stack:
+            try:
+                response = stack.enter_context(
+                    request(method, url, token, timeout, proxy_mode=self.proxy)
+                )
+            except FileNotFoundError as exc:
+                raise RemoteObjectNotFoundError("Drive object not found") from exc
+            yield response
+
     def download_to(self, uri: str, dest: Path) -> str:
         meta = self.stat(uri)
-        chunk_timeout = min(self.transfer_timeout_s, 60.0)
         url = drive_url(self.api, "/drive/v3/files/" + meta.file_id, alt="media")
-        remote = urlsplit(uri).netloc
-        for attempt in range(2):
-            try:
-                with request("GET", url, self.token(remote), chunk_timeout, proxy_mode=self.proxy) as r:
-                    return stream_to(r, dest, stall_timeout_s=chunk_timeout)
-            except (TimeoutError, ConnectionError):
-                if attempt == 1:
-                    raise
-                time.sleep(1.0)
-        raise AssertionError("unreachable")
+        token = self.token(urlsplit(uri).netloc)
+        return download_stream(
+            lambda timeout: self._object_request("GET", url, token, timeout),
+            dest,
+            self.transfer_timeout_s,
+        )
 
-    @retry_api
     def read_small(self, uri: str) -> bytes:
         m = self.stat(uri)
         if m.size_bytes >= SMALL:
             raise ValueError("oversized control object")
-        with request(
-            "GET",
-            drive_url(self.api, "/drive/v3/files/" + m.file_id, alt="media"),
-            self.token(urlsplit(uri).netloc),
-            self.api_timeout_s,
-            proxy_mode=self.proxy,
-        ) as response:
-            return small(response.read(SMALL))
+        url = drive_url(self.api, "/drive/v3/files/" + m.file_id, alt="media")
+        token = self.token(urlsplit(uri).netloc)
 
-    @retry_api
+        @retry_api
+        def read() -> bytes:
+            with self._object_request("GET", url, token, self.api_timeout_s) as response:
+                body = small(response.read(SMALL))
+                if getattr(response, "length", None):
+                    raise ConnectionError("incomplete Drive response")
+                return body
+
+        return read()
+
+    @retry_write
     def put_small(self, uri: str, data: bytes) -> None:
         self.path(uri, True)
         parent, _, name = uri.rpartition("/")
@@ -328,14 +372,13 @@ class GDriveAdapter(Service):
         }
         drive_put(plan, unquote(name), BytesIO(small(data)), len(data), self.api_timeout_s)
 
-    @retry_api
+    @retry_write
     def delete(self, uri: str) -> None:
         self.path(uri, True)
-        with request(
+        with self._object_request(
             "DELETE",
             drive_url(self.api, "/drive/v3/files/" + self.stat(uri).file_id),
             self.token(urlsplit(uri).netloc),
             self.api_timeout_s,
-            proxy_mode=self.proxy,
         ):
             pass

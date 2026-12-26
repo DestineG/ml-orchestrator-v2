@@ -19,6 +19,17 @@ from .types import Json, OrchError, ReadOnlyViolationError, envelope
 
 # Each stdio session owns one master. Direct dispatch uses the same lifetime.
 _initialized: WeakSet[LocalMaster] = WeakSet()
+TOOL_ERRORS = (
+    OrchError,
+    sqlite3.Error,
+    ValueError,
+    KeyError,
+    AttributeError,
+    TypeError,
+    OverflowError,
+    OSError,
+    HTTPException,
+)
 
 # The first identifier maps to the CLI's positional id. A ? marks an optional field.
 TOOLS = {
@@ -151,17 +162,7 @@ def invoke(master: LocalMaster, name: str, values: Json) -> Json:
         else:
             args = argparse.Namespace(cmd=cmd, id=values.get(primary), **values)
             result = envelope(execute(master, args))
-    except (
-        OrchError,
-        sqlite3.Error,
-        ValueError,
-        KeyError,
-        AttributeError,
-        TypeError,
-        OverflowError,
-        OSError,
-        HTTPException,
-    ) as exc:
+    except TOOL_ERRORS as exc:
         result = failure(exc)
     return tool_result(result)
 
@@ -244,14 +245,14 @@ def handle(
                     with master.diag.scope(args.get("diag_level")):
                         try:
                             cleanup = prepare_control(master, name, args)
-                        except (OrchError, sqlite3.Error, OSError) as exc:
+                        except TOOL_ERRORS as exc:
                             return reply | {"result": tool_result(failure(exc))}
 
                     def finish() -> Json:
                         try:
                             with master.diag.scope(args.get("diag_level")):
                                 data = envelope(cleanup())
-                        except (OrchError, sqlite3.Error, OSError, ValueError, KeyError) as exc:
+                        except TOOL_ERRORS as exc:
                             data = failure(exc)
                         except Exception:  # noqa: BLE001 - isolate provider failures
                             return error(-32603, "Internal error")
@@ -289,6 +290,7 @@ def main() -> None:
         closing(LocalMaster(parser.parse_args().root)) as master,
         ThreadPoolExecutor(1) as ordinary,
         ThreadPoolExecutor(4) as control,
+        ThreadPoolExecutor(2) as extensions,
     ):
         for line in sys.stdin.buffer:
             if not line.strip():
@@ -310,14 +312,15 @@ def main() -> None:
             # Preserve pipeline order except for liveness and cancellation during a long wait.
             if master not in _initialized or method == "ping":
                 dispatch(request)
-            elif (
-                isinstance(params, dict)
-                and params.get("name") == "run_extend"
-                and isinstance(params.get("arguments"), dict)
-                and "acquire_timeout_s" in params["arguments"]
-            ):
-                # A queue extension is SQLite-only and must overtake a waiting watch.
-                dispatch(request)
+            elif isinstance(params, dict) and params.get("name") == "run_extend":
+                args = params.get("arguments")
+                if isinstance(args, dict) and "acquire_timeout_s" in args:
+                    # SQLite-only. Preserve ordering with subsequent cancellations.
+                    dispatch(request)
+                else:
+                    # Balance probes and control delivery must neither wait for a watch
+                    # nor hold up the stdio reader or a cancellation.
+                    extensions.submit(dispatch, request)
             elif isinstance(params, dict) and params.get("name") in (
                 "grant_revoke",
                 "run_stop",

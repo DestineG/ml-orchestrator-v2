@@ -12,14 +12,16 @@ CLI / MCP → LocalMaster → Compute.ensure / inspect / send_control / release
 
 每个输入和输出命名空间独立计算 Storage offers ∩ Compute capabilities ∩ Grant → AccessPlan。协议、可达网络域或挂载卷不匹配时返回 `NO_COMPATIBLE_ACCESS`。例如节点直接从 Drive 读取数据并向自建 HTTP 存储提交结果。用户可以在本机或远端运行独立的存储服务器。节点必须能直接访问服务器。
 
-SSH 和 Colab 通过短连接启动独立会话，Slurm 提交批作业。本机代理也可在 CLI 退出后独立完成任务。`--no-wait` 在派发后返回。控制连接中断不证明设备死亡，重连后按持久化状态对账。用户仍需定期运行 reconcile，尤其是付费设备回收和短效凭据刷新。节点截止时间限制训练进程，云服务停费取决于提供商确认。
+控制端使用 Python 3.12+。`staging.py` 解析输入、生成封存记录并检查暂存路径，`planning.py` 选择候选并按调用方的数据库快照核算预算。`LocalMaster` 控制事务边界，网络调用在写事务外进行。单文件 `node_agent.py` 仅依赖 Python 3.8+ 标准库。
+
+SSH、AutoDL 和 Colab 通过短连接启动独立会话，Slurm 提交批作业。本机代理也可在 CLI 退出后独立完成任务。`--no-wait` 在首轮派发后返回。控制连接中断不证明设备死亡，重连后按持久化状态对账。定期运行 `reconcile`，尤其是付费设备回收和短效凭据刷新。释放和续签使用独立线程池。节点截止时间限制训练进程，云服务停费取决于提供商确认。
 
 ## 二、核心领域模型（5 个一等概念）
 
 | 概念 | 最小职责与核心不变量 |
 |---|---|
-| **1. `Grant`（顶层总预算与权限护栏）** | 用户开工前一次性签发：允许的算力与输入/输出范围、按计价单位（CU/USD/GPU-h）设定的总预算与账户最低保底余额、并发与重试上限。**创建即自带本次资源的无条件回收权**（取消额外 `allow_destructive` 自锁）；支持 Agent 在总额内用 `run extend` 上调单任务软线。 |
-| **2. `Device Lease (D)`（设备租约）** | 管**钱和机器**，**零数据权限**：绑定 `device_lease_id`、后端真实句柄、归属（`ephemeral` 销毁/撤单 vs `attached` 共享机仅还槽）、费用上界、`create_by`（最迟创建）与绝对 `stop_by`（最迟停费，平台支持时由平台兜底）、清场证明 `device_released`。算力费按 `D` 只计一次。 |
+| **1. `Grant`（预算与权限）** | 用户授权可用的算力、输入和输出范围、按计价单位（CU/CNY/USD/GPU-h）设定的总预算与最低余额、并发和重试上限。授权覆盖本次分配资源的回收。在限额内可用 `run extend` 延长任务。 |
+| **2. `Device Lease (D)`（设备租约）** | 绑定设备标识、后端句柄、归属、费用上界、`create_by`（最迟创建）与 `stop_by`（停止训练和发起释放的期限）。`device_released` 表示后端已确认清场。算力费按 `D` 只计一次，设备租约不授予数据权限。 |
 | **3. `Task Lease (T)`（任务租约）** | 管**进程和数据**，用完即吊销：将单次执行尝试绑定到 **`(D, 代次)`**，含命令、代码 `Ref`、只读输入 `Ref[]`、可选解耦断点 `resume_from: Ref`、有序硬件偏好（如 `["H100","A100","L4"]`）、本次最小只读/隔离写存储权限与退出小回执。**断点与代码哈希解耦**，改代码可直接从任意已有断点新建关联任务续跑。 |
 | **4. `Artifact Ref`（不可变对象引用）** | 统一表达已封存版本（位置、大小、摘要、类型：`code / dataset / env / checkpoint / receipt / output`）。半包不可见、迟到旧序号不可覆盖新断点；每个任务维护 `O(1)` 原子指针 `latest.json`（滚动保留最近 K 个有效版本及被引用版本）。 |
 | **5. `Workflow`（极轻 DAG 胶水）** | 仅存任务模板与依赖边；派发节点时才将上游产物解析为具体 `Ref`。所有未派发节点随时可 `wf patch` 换卡、改参、改代码或改依赖，单步失败只重做该步。 |
@@ -42,11 +44,11 @@ SSH 和 Colab 通过短连接启动独立会话，Slurm 提交批作业。本机
 | **AutoDL Pro 租卡云** | 临时创建的实例或按 UUID 指定的已有实例 | 同一镜像可串行复用 | 临时实例按配置销毁或关机，指定实例只关机 |
 | **Slurm / HPC 批作业** | 单个 Job ID 对应的排队与分配 | 默认一步提交。显式启用复用时，同一分配可通过 `srun --overlap` 串行交接 | `scancel` 撤单，调度器收回资源 |
 
-**Colab** 使用 CLI，`transport="auto"` 等同于 `"cli"`，显式指定 `"sdk"` 会报错。同一计费账户的目标应设置相同的 `billing_account_id`，让共享注册目录的控制器串行申请会话。每次使用 SSH 代理前都重新查询会话，查询失败或查不到目标时停止连接。
+**Colab** 使用 CLI，`transport="auto"` 等同于 `"cli"`。同一计费账户的目标应设置相同的 `billing_account_id`，让共享注册目录的控制器串行申请会话。每次使用 SSH 代理前都重新查询会话，查询失败或查不到目标时停止连接。
 
 **AutoDL Pro** 的 `data_center_list` 使用数据中心编号数组，例如 `["beijingDC2"]`。列表接口中的区域标记 `bj-B1` 不能直接用于创建。Pro6000 和 5090-32G 需要支持 CUDA 12.8 及以上的私有或自定义镜像，且 `cuda_v_from` 至少为 `128`。可在目标下定义 `image_profiles.<名称>`，填写真实的 `image_uuid`、`cuda_v_from`、`python` 和最低版本 `min_cuda`。任务的 `image_uuid` 可填写配置名或实际 UUID，任务的 `cuda_v_from` 优先于配置值。
 
-指定 `pinned_instance_uuid` 时，请按现有实例的实际硬件配置 `shapes`。控制器通过目标目录下的 `owner` 互斥占用实例，必要时以 GPU 模式开机。释放时先清理远端进程和沙箱，确认关机后才归还占用权。此模式禁止 `release_mode="release"`。同一配置内的临时目标自动排除所有指定实例，另可用 `ignore_instance_uuids` 排除其他实例。
+AutoDL 固定按 CNY 计费。指定 `pinned_instance_uuid` 时，请按现有实例的实际硬件配置 `shapes`。控制器通过目标目录下的 `owner` 互斥占用实例，对已关机实例调用 `power_on`，指定 `payload="gpu"`。已运行的无卡实例按容量不足处理。释放时先清理远端进程和沙箱，确认关机后才归还占用权。此模式禁止 `release_mode="release"`。同一配置内的临时目标自动排除所有指定实例，另可用 `ignore_instance_uuids` 排除其他实例。区域编号、私有镜像和同区共享目录 `/autodl-fs/data` 见[后端配置](references/targets-and-backends.md)。
 
 任务成功且配置了 `save_image_name` 时，保存镜像和释放设备的意图在同一事务中提交。保存期间其他控制器可以关机，只有记录了保存成功或失败后才能销毁实例。控制器中断后，后继控制器根据本地记录继续查询已提交的保存请求，避免重复提交。
 
@@ -56,10 +58,12 @@ SSH 和 Colab 通过短连接启动独立会话，Slurm 提交批作业。本机
 
 - 正常启动按 `create_by + visibility_grace_s` 判定超时。进入 `pending_verify` 后才从 `pending_verify_since` 起算额外的核验时限。首次建机超时后，只有确认从未创建且申请窗口仍有效，才将 Run 送回 `waiting_capacity`。
 - 排队延期仅在 SQLite 事务内修改 `acquire_by`，以 Run 和请求键去重，受 Grant 到期时间和任务时长约束。建机和轮末退避都读取最新期限。
+- `provider_capacity_state` 按后端、账户和硬件累计失败，软冷却影响候选顺序。显式重试下限保存在 `run_acquisitions.retry_not_before`。解锁备选卡型和同 Grant 释放槽位都不能提前越过该时刻。`status` 在排队、申请和待核验期间展示脱敏的分卡型状态。
+- `run_extend` 的排队延期和运行时延期均可越过阻塞的 MCP 等待。控制消息投递成功后，仅当任务、设备代次、`stop_by` 仍匹配才清除延期标记。HTTP 写权限按自身过期时间续签。自动延期异常会产生 `auto_extend_failed` 事件。
 - 只读输入在设备内按 SHA-256 复用。清理沙箱后原子封存 `D/_cache/meta.json`。快路径核对普通文件、只读位、设备、inode、大小、修改时间及 POSIX ctime。MD5 来源还要匹配已封存的 MD5。仅有 ETag 时，还须核对封存的来源标识与大小。清理前核对文件变更时间，清理后仅封存只读且没有其他硬链接的文件。索引缺失或失配时并行复核内容，损坏时重新下载。可用 `verify` 强制校验。
 - `auto_resume` 默认关闭。启用后，由 Master 在等待、显式派发或 Workflow 推进时决定是否续跑。手动和自动续跑按失败任务租约共同领取唯一后继。自动子 Run 用 `auto-resume:{parent}` 去重，先在一个事务内绑定父子关系和仍指向原尝试的工作流节点，再调用算力后端。查询不会创建新设备。
 - 停止与迟到建机清场沿 `auto_resumed_to` 链取消后继，按设备、代次与任务围栏隔离无关任务。前代设备仍在清场时禁止建替代机。失败后的热机复用沿用原复用策略，只使用原租约剩余时间。续跑仍受授权、余额和整棵实验树的重试配额限制。硬件故障按同一 Grant 的实验树、后端及型号累计，只对授权后的候选降权，成功后清零。
 
 ## 四、信任边界
 
-移除 `proxy.py`、SSH 反向隧道和 CLI `--drain` 保活。每次尝试拥有独立命名空间。Master 仅接收当前 D、gen、T 全部匹配且没有被撤销的状态。过期或迟到的旧任务不能覆盖后续代次。节点进程只在内存中接收 AccessPlan，训练子进程仅继承白名单环境。普通文件权限与用户级沙箱不提供同 UID 恶意代码隔离。只在可信节点执行可信训练程序，按最小权限配置存储账户。Drive 短效 OAuth 令牌的实际权限由账户授权决定。
+AutoDL 的 `ReverseTunnelManager` 可为明确指定端口的回环 HTTP 存储建立 SSH 反向隧道。本机进程与隧道共用 `adapters/_process.py`，终止前核对进程创建时间。每次尝试拥有独立命名空间。Master 仅接收当前 D、gen、T 全部匹配且没有被撤销的状态。过期或迟到的旧任务不能覆盖后续代次。节点进程只在内存中接收 AccessPlan，训练子进程仅继承白名单环境。普通文件权限与用户级沙箱不提供同 UID 恶意代码隔离。只在可信节点执行可信训练程序，按最小权限配置存储账户。Drive 短效 OAuth 令牌的实际权限由账户授权决定。

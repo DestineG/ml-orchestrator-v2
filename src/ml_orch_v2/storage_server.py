@@ -147,6 +147,30 @@ def server(
         def log_message(self, format: str, *args: object) -> None:
             pass
 
+        def send_object(self, path: Path) -> None:
+            # Writers atomically replace paths. Keep the snapshot open through
+            # the body so a concurrent PUT cannot change what the headers mean.
+            with path.open("rb") as source:
+                size = os.fstat(source.fileno()).st_size
+                offset = 0
+                if value := self.headers.get("Range"):
+                    match = re.fullmatch(r"bytes=(\d+)-", value)
+                    if not match or (offset := int(match[1])) >= size:
+                        self.send_error(416)
+                        return
+                digest = hashlib.file_digest(source, "sha256").hexdigest()
+                self.send_response(206 if offset else 200)
+                if offset:
+                    self.send_header("Content-Range", f"bytes {offset}-{size - 1}/{size}")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(size - offset))
+                self.send_header("X-Checksum-Sha256", digest)
+                self.send_header("ETag", f'"{digest}"')
+                self.end_headers()
+                if self.command == "GET":
+                    source.seek(offset)
+                    shutil.copyfileobj(source, self.wfile)
+
         def handle_object(self) -> None:
             try:
                 url = urlsplit(self.path)
@@ -190,27 +214,7 @@ def server(
                     )
                     return
                 else:
-                    meta = storage.stat(str(path))
-                    offset = 0
-                    if value := self.headers.get("Range"):
-                        match = re.fullmatch(r"bytes=(\d+)-", value)
-                        if not match or (offset := int(match[1])) >= meta.size_bytes:
-                            self.send_error(416)
-                            return
-                    self.send_response(206 if offset else 200)
-                    if offset:
-                        self.send_header(
-                            "Content-Range", f"bytes {offset}-{meta.size_bytes - 1}/{meta.size_bytes}"
-                        )
-                    self.send_header("Accept-Ranges", "bytes")
-                    self.send_header("Content-Length", str(meta.size_bytes - offset))
-                    self.send_header("X-Checksum-Sha256", meta.sha256)
-                    self.send_header("ETag", f'"{meta.sha256}"')
-                    self.end_headers()
-                    if self.command == "GET":
-                        with path.open("rb") as f:
-                            f.seek(offset)
-                            shutil.copyfileobj(f, self.wfile)
+                    self.send_object(path)
                     return
                 self.end_headers()
             except FileNotFoundError:

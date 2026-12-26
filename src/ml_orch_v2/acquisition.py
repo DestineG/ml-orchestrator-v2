@@ -4,13 +4,14 @@ After reservation, retry requires proof of cleanup or an unstarted binding.
 
 import errno
 import json
+import re
 import sqlite3
 import ssl
 from collections.abc import Callable
 from http.client import HTTPException, InvalidURL
 
 from .db import Database
-from .types import IdempotencyConflict, Json
+from .types import GrantPolicy, IdempotencyConflict, Json
 
 RUN = "SELECT * FROM run_acquisitions WHERE run_id=?"
 LOOKUP = """SELECT run_id,request_hash FROM run_acquisitions WHERE grant_id=?1 AND request_key=?2
@@ -39,6 +40,14 @@ def replay(c: sqlite3.Connection, grant: str, key: str | None, digest: str) -> s
 
 
 def transient(exc: BaseException) -> bool:
+    # Some transports attach a safe message to an errno-less OSError. Follow
+    # explicit chaining only, never an unrelated exception from cleanup.
+    seen: set[int] = set()
+    while type(exc) is OSError and exc.errno is None and exc.__cause__ is not None:
+        if id(exc) in seen:
+            return False
+        seen.add(id(exc))
+        exc = exc.__cause__
     if isinstance(exc, (ssl.SSLCertVerificationError, InvalidURL)):
         return False
     return isinstance(exc, (ConnectionError, TimeoutError, ssl.SSLError, HTTPException)) or (
@@ -83,8 +92,8 @@ def claim(db: Database, run: str, now: float) -> Json | None:
             round_start=CASE WHEN state='waiting_capacity' THEN ? ELSE round_start END,
             tried_json=CASE WHEN state='waiting_capacity' THEN '[]' ELSE tried_json END,
             state='acquiring'
-            WHERE run_id=? AND {UNBOUND} AND next_attempt_at<=? RETURNING *""",
-            (now + 60, now, run, now),
+            WHERE run_id=? AND {UNBOUND} AND next_attempt_at<=? AND retry_not_before<=? RETURNING *""",
+            (now + 60, now, run, now, now),
         ).fetchone()
         # Check before starting maintenance. Otherwise a fast background cleanup
         # can erase the very conflict that made this claim unsafe.
@@ -222,9 +231,8 @@ def next_attempt(
     else:
         period = min(300.0, 10.0 * 2 ** min(q["round_no"] - 1, 5)) * uniform(0.8, 1.0)
         due = float(max(now + uniform(3.0, 8.0), q["round_start"] + period))
-    if min_retry_after_s is not None and min_retry_after_s > 0:
-        due = max(due, float(now + min_retry_after_s))
-    spec_raw = dict(q).get("spec_json")
+    fields = dict(q)
+    spec_raw = fields.get("spec_json")
     if spec_raw:
         stages = (json.loads(spec_raw).get("needs") or {}).get("fallback_stages") or ()
         elapsed = max(0.0, now - q["started_at"])
@@ -232,15 +240,16 @@ def next_attempt(
             if stage["after_s"] > elapsed:
                 due = min(due, float(q["started_at"] + stage["after_s"]))
                 break
-    return due
+    # A hardware stage may shorten jitter but never the provider's Retry-After.
+    return max(due, float(fields.get("retry_not_before", 0)), now + (min_retry_after_s or 0))
 
 
 def wake_waiting(c: sqlite3.Connection, grant_id: str, now: float) -> int:
-    """Wake waiting_capacity runs in this grant immediately when a warm slot or capacity frees."""
+    """Skip soft backoff when a slot frees, respecting a durable provider cooldown."""
     return c.execute(
-        """UPDATE run_acquisitions SET next_attempt_at=min(coalesce(next_attempt_at, ?1), ?1)
+        """UPDATE run_acquisitions SET next_attempt_at=max(retry_not_before, ?1)
         WHERE grant_id=?2 AND state='waiting_capacity' AND active_task_lease_id IS NULL
-        AND NOT cancel_requested AND (next_attempt_at IS NULL OR next_attempt_at > ?1)""",
+        AND NOT cancel_requested AND (next_attempt_at IS NULL OR next_attempt_at > max(retry_not_before, ?1))""",
         (now, grant_id),
     ).rowcount
 
@@ -317,6 +326,38 @@ def capacity_cooldowns(
     return {str(r["hardware"]): float(r["cooldown_until"]) for r in rows}
 
 
+def capacity_status(
+    c: sqlite3.Connection, run: str, accounts: dict[str, str], limits: GrantPolicy, now: float
+) -> list[Json]:
+    """Only disclose authorized hardware for the target or a recorded offer on this run."""
+    rows = c.execute(
+        """SELECT p.provider_id, p.hardware, p.consecutive_failures, p.cooldown_until,
+                  max(0, p.cooldown_until - ?) AS cooldown_remaining_s, p.last_subcode
+        FROM provider_capacity_state p JOIN json_each(?) a ON p.provider_id=a.key
+        WHERE p.account_key=a.value OR EXISTS (
+            SELECT 1 FROM task_leases t JOIN device_leases d USING(device_lease_id)
+            WHERE t.run_id=? AND d.provider_id=p.provider_id AND
+                  json_extract(d.spec_requested_json,'$.billing_account_id')=p.account_key)
+        ORDER BY p.provider_id, p.hardware""",
+        (now, json.dumps(accounts), run),
+    )
+    result = []
+    for row in rows:
+        provider, hardware = row["provider_id"], row["hardware"]
+        if not limits.permits(provider, hardware):
+            continue
+        item = dict(row)
+        for key in ("provider_id", "hardware"):
+            if not re.fullmatch(r"[\w .+()-]{1,96}", item[key]):
+                item[key] = "[REDACTED]"
+        if item["last_subcode"] is not None and not re.fullmatch(
+            r"[A-Z0-9_]{1,48}", item["last_subcode"]
+        ):
+            item["last_subcode"] = "OTHER"
+        result.append(item)
+    return result
+
+
 def retry_binding(
     c: sqlite3.Connection, did: str, gen: int, now: float, uniform: Callable[[float, float], float]
 ) -> None:
@@ -367,7 +408,15 @@ def complete_round(
                 )
                 state = "waiting_capacity"
         c.execute(
-            f"""UPDATE run_acquisitions SET state=?,next_attempt_at=?,last_reason=?
+            f"""UPDATE run_acquisitions SET state=?,next_attempt_at=?,last_reason=?,
+            retry_not_before=max(retry_not_before, ?)
             WHERE run_id=? AND claim_generation=? AND {UNBOUND}""",
-            (state, due, reason, q["run_id"], q["claim_generation"]),
+            (
+                state,
+                due,
+                reason,
+                now + min_retry_after_s if min_retry_after_s else 0,
+                q["run_id"],
+                q["claim_generation"],
+            ),
         )

@@ -32,7 +32,9 @@ def settings(root: Path) -> Json:
     return tomllib.loads(path.read_text(encoding="utf8")) if path.exists() else {}
 
 
-def targets(root: Path, config: Json | None = None) -> dict[str, ComputeAdapter]:
+def targets(
+    root: Path, config: Json | None = None, *, state_root: Path | None = None
+) -> dict[str, ComputeAdapter]:
     result: dict[str, ComputeAdapter] = {
         "mock": MockCloudCompute(root / "mock"),
     }
@@ -66,7 +68,10 @@ def targets(root: Path, config: Json | None = None) -> dict[str, ComputeAdapter]
                 if isinstance(val := params.get(path_key), str) and val:
                     p = Path(val).expanduser()
                     if not p.is_absolute():
-                        params[path_key] = str((root.parent / p).resolve())
+                        if state_root is None:
+                            raise ValueError(f"relative AutoDL {path_key} requires state_root")
+                        p = (state_root / p).resolve()
+                    params[path_key] = str(p)
             result[name] = AutoDLAdapter(root=slot, provider_id=name, **params)
         else:
             result[name] = ColabAdapter(root=slot, provider_id=name, **params)
@@ -102,7 +107,7 @@ def storages(config: Json, root: Path = Path(".")) -> dict[str, StorageService]:
                 params["base_url"] = params.pop("root")
             result[name] = HTTPStorageAdapter(storage_id=name, **params)
         elif kind == "gdrive":
-            result[name] = GDriveAdapter(storage_id=name, **params)
+            result[name] = GDriveAdapter(storage_id=name, state_root=root, **params)
         else:
             raise ValueError(f"unknown storage type {kind}")
     return result
@@ -142,7 +147,7 @@ class StorageRegistry:
                 return self.services["gdrive"], path
             key = "gdrive-" + component(u.netloc)
             if key not in self.services:
-                self.services[key] = GDriveAdapter(storage_id=key, remote=u.netloc)
+                self.services[key] = GDriveAdapter(storage_id=key, remote=u.netloc, state_root=self.root)
             return self.services[key], path
         raise ReadOnlyViolationError(uri)
 

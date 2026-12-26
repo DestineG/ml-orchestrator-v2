@@ -155,10 +155,16 @@ def ready(
 ) -> bool:
     if not t or t["task_result"] not in ("failed", "lost"):
         return True
+    # A failed bind rolled the untouched warm slot back to its prior generation.
+    # A missing device is safe only for this explicitly unstarted reservation.
+    if t["device_lease_id"] is None:
+        return bool(
+            t["reason_code"] == "BIND_FAILED" and not t["ensure_started"] and t["generation"] is None
+        )
     d = c.execute(
         "SELECT * FROM device_leases WHERE device_lease_id=?", (t["device_lease_id"],)
     ).fetchone()
-    if d["release_reason"] == "LATE_CREATE":
+    if not d or d["release_reason"] == "LATE_CREATE":
         return False
     if d["device_released"]:
         return True
