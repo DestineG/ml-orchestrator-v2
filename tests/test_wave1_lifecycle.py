@@ -37,7 +37,9 @@ class Cloud:
             self.sessions.add(cmd[3])
         elif cmd[1] == "stop":
             self.stops.append(cmd[3])
-            self.sessions.discard(cmd[3])
+            if cmd[3] not in self.sessions:
+                return subprocess.CompletedProcess(cmd, 1, "", "session not found")
+            self.sessions.remove(cmd[3])
         elif cmd[1] == "sessions":
             return subprocess.CompletedProcess(cmd, 0, "\n".join(self.sessions), "")
         elif cmd[1] == "usage":
@@ -251,13 +253,14 @@ def test_image_intent_blocks_concurrent_destroy_even_before_marker(
     adapter = master.compute["autodl"]
     save = adapter.save_image
 
-    def pause_before_marker(did, name):
+    def pause_before_marker(did, name, *, backend_ref):
+        assert backend_ref == d["backend_ref"]
         entered.set()
         if not proceed.wait(10):
             raise TimeoutError("worker stalled")
         if failed:
             raise OSError("image save failed")
-        return save(did, name)
+        return save(did, name, backend_ref=backend_ref)
 
     monkeypatch.setattr(adapter, "save_image", pause_before_marker)
     with ThreadPoolExecutor(max_workers=1) as pool:

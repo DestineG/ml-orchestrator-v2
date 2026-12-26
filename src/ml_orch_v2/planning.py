@@ -41,10 +41,13 @@ def costs(
     *,
     now: float | None = None,
 ) -> tuple[float, float]:
+    # Inventory can bind a UUID before activation. Without an actual spec,
+    # retain the full reservation until attributed cost or non-creation is proven.
     actual, upper = conn.execute(
         """SELECT total(actual_cost) FILTER (WHERE device_released), total(CASE
         WHEN device_released AND (actual_cost IS NOT NULL OR creation_state='NEVER_CREATED') THEN 0
-        ELSE max(CASE WHEN NOT device_released OR backend_ref IS NULL THEN worst_case_cost ELSE 0 END,
+        ELSE max(CASE WHEN NOT device_released OR backend_ref IS NULL OR spec_actual_json IS NULL
+                 THEN worst_case_cost ELSE 0 END,
                  rate_per_hour/3600 * (coalesce(CASE WHEN device_released THEN released_at END,?)-created_at)) END)
         FROM device_leases WHERE billing_unit=? AND (? IS NULL OR grant_id=?)
         AND (? IS NULL OR coalesce(nullif(json_extract(spec_requested_json,'$.billing_account_id'),''),provider_id)=?)""",

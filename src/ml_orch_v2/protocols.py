@@ -13,7 +13,7 @@ from urllib.parse import quote, unquote, urlsplit
 from urllib.request import url2pathname
 
 from . import acquisition
-from .agent.node_agent import HTTP_DEADLINE, limit_response, resolve_path
+from .agent.node_agent import limit_response, resolve_path, transfer_deadline
 from .types import (
     ComputeCapabilities,
     EnsureResult,
@@ -93,7 +93,11 @@ def stream_to(
     read = getattr(source, "read1", source.read)
     length = getattr(source, "length", None)
     if isinstance(source, http.client.HTTPResponse) and (deadline is not None or stall_by is not None):
-        limit_response(source, deadline or float("inf"), stall_timeout_s or float("inf"))
+        check(started)
+        if limit_response(source, deadline or float("inf"), stall_timeout_s or float("inf")):
+            # HTTP read1 can consume many chunk framing or trailer bytes before
+            # returning. The socket reader sees that progress, this loop cannot.
+            stall_timeout_s = stall_by = None
     with dest.open("wb") as output:
         while True:
             now = time.monotonic()
@@ -135,11 +139,8 @@ def download_stream(
         with connect(min(60.0, remaining())) as source:
             return stream_to(source, dest, stall_timeout_s=60.0, total_timeout_s=remaining())
 
-    token = HTTP_DEADLINE.set(deadline)
-    try:
+    with transfer_deadline(deadline):
         return retry_api(attempt, deadline=deadline)()
-    finally:
-        HTTP_DEADLINE.reset(token)
 
 
 class ComputeAdapter(Protocol):

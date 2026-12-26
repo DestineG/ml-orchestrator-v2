@@ -325,12 +325,13 @@ def test_longest_local_root_precedes_builtin(tmp_path):
         assert registry.locate(str(tmp_path / path))[0] is services[key]
 
 
-def test_colab_stop_first_and_anonymous_endpoint_blocks_clean(tmp_path):
+def test_colab_checks_before_stop_and_anonymous_endpoint_blocks_clean(tmp_path):
     calls = []
     reports = iter(
         [
             "[colab] Active sessions (1):\n[colab] [orch-d1] endpoint1\n",
             "[colab] [?] endpoint1\n",
+            "[colab] No running sessions found.",
             "[colab] No running sessions found.",
         ]
     )
@@ -342,9 +343,12 @@ def test_colab_stop_first_and_anonymous_endpoint_blocks_clean(tmp_path):
 
     backend = ColabAdapter(root=tmp_path, runner=run)
     (tmp_path / "d1/1").mkdir(parents=True)
-    assert backend.sessions() == {"d1"}
     assert not backend.release("d1").clean
-    assert calls[1:3] == [["colab", "stop", "-s", "orch-d1"], ["colab", "sessions"]]
+    assert calls[:3] == [
+        ["colab", "sessions"],
+        ["colab", "stop", "-s", "orch-d1"],
+        ["colab", "sessions"],
+    ]
     assert backend.release("d1").clean
 
 

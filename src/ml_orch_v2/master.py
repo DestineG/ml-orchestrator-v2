@@ -95,6 +95,12 @@ class ProbeExpired(TimeoutError):
     """The controller's total verification budget elapsed."""
 
 
+def _balance_bound(prior: float | None, observed: float | None) -> float | None:
+    if prior is None or observed is None or not math.isfinite(prior) or not math.isfinite(observed):
+        return None
+    return min(prior, observed)
+
+
 def bounded_probe[T](probe: Callable[[], T], timeout: float) -> T:
     """Abandon a wedged read-only provider call. Only the caller may publish the result."""
     if timeout <= 0:
@@ -240,7 +246,7 @@ class LocalMaster:
             else targets(self.root / "slots", config, state_root=self.root)
         )
         if compute is not None:
-            protect_pinned_instances(self.compute)
+            protect_pinned_instances(self.compute, autodl_root=self.root / "slots" / "autodl")
         for provider_id, adapter in self.compute.items():
             if isinstance(adapter, ColabAdapter):
                 adapter.is_active = lambda did, provider=provider_id: bool(
@@ -512,6 +518,15 @@ class LocalMaster:
     ) -> list[Candidate]:
         result: list[Candidate] = []
         balances: dict[tuple[str, str], float | None] = {}
+
+        def observe_balance(offer: Offer, balance: float | None) -> None:
+            # Targets sharing a wallet may have different cache ages. Call order
+            # cannot establish freshness, so keep the lower bound for this pass.
+            key = offer.billing_unit, offer.billing_account_id or offer.provider_id
+            balances[key] = _balance_bound(balances.get(key, balance), balance)
+
+        for offer in offers:
+            observe_balance(offer, offer.account_balance)
         if (explicit or spec.reuse_policy != "never") and policy(grant).allow_reuse:
             now = self.clock()
             grant_policy = policy(grant)
@@ -566,17 +581,7 @@ class LocalMaster:
                         if item.balance is not None or (
                             isinstance(adapter, ColabAdapter) and adapter.usage_cache_ttl_s > 0
                         ):
-                            key = offer.billing_unit, offer.billing_account_id or offer.provider_id
-                            # Sibling targets may have different cache ages.
-                            # No higher reading can erase a low one in this pass.
-                            prior = balances.get(key, item.balance)
-                            balances[key] = (
-                                min(prior, item.balance)
-                                if prior is not None
-                                and item.balance is not None
-                                and math.isfinite(item.balance)
-                                else None
-                            )
+                            observe_balance(offer, item.balance)
                         if item.state == "finished" or (
                             item.state == "unstarted" and gen >= 2 and row["handoff_until"]
                         ):
@@ -602,12 +607,10 @@ class LocalMaster:
             raise StaleLease()
         if not explicit and spec.reuse_policy != "require":
             result.extend((offer, None, None) for offer in offers)
-        # Inventory follows offer collection. Use its newer account snapshot
-        # for warm extensions and any cold fallback on the same account.
+        # Apply the same bound to warm extensions and cold fallback.
         for i, (candidate, device, generation) in enumerate(result):
             key = candidate.billing_unit, candidate.billing_account_id or candidate.provider_id
-            if key in balances:
-                result[i] = (replace(candidate, account_balance=balances[key]), device, generation)
+            result[i] = (replace(candidate, account_balance=balances[key]), device, generation)
         return result
 
     @scoped
@@ -1013,14 +1016,8 @@ class LocalMaster:
                 )
                 if fresh is None:
                     raise CapacityUnavailable("offer withdrawn")
-                balance = fresh.account_balance
-                if (
-                    device is not None
-                    and balance is not None
-                    and math.isfinite(balance)
-                    and offer.account_balance is not None
-                ):
-                    balance = min(offer.account_balance, balance)
+                # A second offers() call may still return the target's own cached balance.
+                balance = _balance_bound(offer.account_balance, fresh.account_balance)
                 offer = replace(offer, account_balance=balance, rate_per_hour=fresh.rate_per_hour)
             started = monotonic()
             tid = "t" + secrets.token_hex(10)
@@ -2160,7 +2157,7 @@ class LocalMaster:
                     "UPDATE device_leases SET save_image_started=1 WHERE device_lease_id=?", (did,)
                 )
             try:
-                uid = saver(did, name)
+                uid = saver(did, name, backend_ref=live["backend_ref"])
                 if not uid:
                     raise OrchError("Image save returned no image UUID")
                 event, payload = "image_saved", {"image_name": name, "image_uuid": str(uid)}
@@ -2779,10 +2776,14 @@ class LocalMaster:
                 (provider_id, rev, did, did, json.dumps(list(inventory))),
             )
             c.executemany(
-                """UPDATE device_leases SET creation_state='OBSERVED'
+                """UPDATE device_leases SET creation_state='OBSERVED',backend_ref=coalesce(backend_ref,?)
                 WHERE device_lease_id=? AND provider_id=? AND generation=coalesce(?, generation)
-                  AND NOT device_released AND NOT cleanup_pending AND creation_state!='OBSERVED'""",
-                [(row.device_lease_id, provider_id, row.generation) for row in inventory.values()],
+                  AND NOT device_released AND NOT cleanup_pending
+                  AND (creation_state!='OBSERVED' OR backend_ref IS NULL)""",
+                [
+                    (row.backend_ref or None, row.device_lease_id, provider_id, row.generation)
+                    for row in inventory.values()
+                ],
             )
         return inventory, affected
 

@@ -75,11 +75,13 @@ def targets(
             result[name] = AutoDLAdapter(root=slot, provider_id=name, **params)
         else:
             result[name] = ColabAdapter(root=slot, provider_id=name, **params)
-    protect_pinned_instances(result)
+    protect_pinned_instances(result, autodl_root=root / "autodl")
     return result
 
 
-def protect_pinned_instances(compute: dict[str, ComputeAdapter]) -> None:
+def protect_pinned_instances(
+    compute: dict[str, ComputeAdapter], *, autodl_root: Path | None = None
+) -> None:
     # A retained instance can still be named orch-<old lease>. Protect it across
     # targets, irrespective of configuration order or the provider's display name.
     autodl = [adapter for adapter in compute.values() if isinstance(adapter, AutoDLAdapter)]
@@ -87,6 +89,9 @@ def protect_pinned_instances(compute: dict[str, ComputeAdapter]) -> None:
     if len(pinned) != len(set(pinned)):
         raise ValueError("duplicate AutoDL pinned_instance_uuid")
     for adapter in autodl:
+        # Named targets have separate lease folders but can see the same private images.
+        if autodl_root is not None:
+            adapter.image_lock_root = autodl_root
         if not adapter.pinned_instance_uuid:
             adapter.ignore_instance_uuids = adapter.ignore_instance_uuids.union(pinned)
 

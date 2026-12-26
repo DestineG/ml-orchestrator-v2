@@ -421,9 +421,18 @@ def _resolve_proxy(scheme: str, hostname: str | None, proxy_mode: str = "auto") 
     return getproxies().get(scheme)
 
 
-# The controller caps idle socket time separately from the whole download.
-# Propagate its absolute deadline through the HTTP and Drive context managers.
+# Carry the whole-transfer deadline through HTTP and Drive context managers.
+# An idle-only download uses infinity. Ordinary API calls keep their own deadline.
 HTTP_DEADLINE: ContextVar[float | None] = ContextVar("http_deadline", default=None)
+
+
+@contextmanager
+def transfer_deadline(deadline: float) -> Iterator[None]:
+    token = HTTP_DEADLINE.set(deadline)
+    try:
+        yield
+    finally:
+        HTTP_DEADLINE.reset(token)
 
 
 def _time_left(deadline: float) -> float:
@@ -446,7 +455,9 @@ class _DeadlineReader(RawIOBase):
         return True
 
     def readinto(self, buffer: Any) -> int:
-        self.sock.settimeout(max(0.05, min(self.stall, _time_left(self.deadline))))
+        # readinto1 performs at most one socket read, so each successful refill
+        # buys a fresh idle interval even inside a partial header or trailer.
+        self.sock.settimeout(min(self.stall, _time_left(self.deadline)))
         size = self.stream.readinto1(buffer)
         _time_left(self.deadline)
         return size
@@ -456,18 +467,21 @@ class _DeadlineReader(RawIOBase):
         super().close()
 
 
-def limit_response(response: http.client.HTTPResponse, deadline: float, stall: float) -> None:
+def limit_response(response: http.client.HTTPResponse, deadline: float, stall: float) -> bool:
+    """Return whether the response now enforces timeouts at the socket layer."""
     fp = response.fp
     if fp is None:
-        return
+        return False
     raw = fp.raw
     if isinstance(raw, _DeadlineReader):
         raw.deadline = min(raw.deadline, deadline)
         raw.stall = min(raw.stall, stall)
     else:
         sock = getattr(raw, "_sock", None)
-        if sock is not None:
-            response.fp = BufferedReader(_DeadlineReader(fp, sock, deadline, stall))
+        if sock is None:
+            return False
+        response.fp = BufferedReader(_DeadlineReader(fp, sock, deadline, stall))
+    return True
 
 
 def _connect(conn: http.client.HTTPConnection, deadline: float) -> None:
@@ -538,7 +552,8 @@ def request(
         conn = client(u.netloc, timeout=connect_timeout)
     with closing(conn):
         conn.response_class = TimedResponse
-        _connect(conn, deadline)
+        # DNS and multiple address attempts must also fit in one idle interval.
+        _connect(conn, min(deadline, time.monotonic() + timeout))
         sock = conn.sock
         assert sock is not None
 
@@ -777,12 +792,16 @@ def renewed(plan: Json, token: str, timeout: float) -> bool:
 
 
 def download(plan: Json, item: Json, path: Path, timeout: float) -> tuple[str, str]:
-    timeout = min(timeout, plan.get("transfer_timeout_s", timeout))
-    deadline = time.monotonic() + timeout
+    """Use input_stall_s for idle reads and honor a separate, explicit transfer cap."""
+    deadline = time.monotonic() + remaining(plan.get("transfer_timeout_s", math.inf))
+
+    def read_timeout() -> float:
+        return remaining(min(timeout, _time_left(deadline)))
+
     for delay in backoff():
         token = ""
         hashes = Digests()
-        remaining(_time_left(deadline))
+        read_timeout()
         try:
             if plan["driver"] == "posix":
                 with Path(item["uri"]).open("rb") as src:
@@ -800,14 +819,15 @@ def download(plan: Json, item: Json, path: Path, timeout: float) -> tuple[str, s
                 headers = {"Range": f"bytes={n}-"} if n else {}
                 if item.get("etag"):
                     headers["If-Match"] = item["etag"]
-                with request(
+                response = request(
                     "GET",
                     url,
                     token,
-                    remaining(_time_left(deadline)),
+                    read_timeout(),
                     headers=headers,
                     proxy_mode=plan.get("proxy", "auto"),
-                ) as r:
+                )
+                with transfer_deadline(deadline), response as r:
                     span = r.getheader("Content-Range") or ""
                     if r.status == 206 and not span.startswith(f"bytes {n}-"):
                         raise ValueError("bad range")
@@ -815,9 +835,9 @@ def download(plan: Json, item: Json, path: Path, timeout: float) -> tuple[str, s
                         hash_file(path, hashes)
                     with path.open("ab" if r.status == 206 else "wb") as dest:
                         while True:
-                            remaining(_time_left(deadline))
+                            read_timeout()
                             block = r.read1(BLOCK)
-                            remaining(_time_left(deadline))
+                            read_timeout()
                             if not block:
                                 break
                             dest.write(block)
@@ -844,17 +864,17 @@ def download(plan: Json, item: Json, path: Path, timeout: float) -> tuple[str, s
                 path.unlink(missing_ok=True)
             if (
                 delay is None
-                or isinstance(exc, FileNotFoundError)
+                or isinstance(exc, (FileNotFoundError, TimeoutError, socket.timeout))
                 or getattr(exc, "errno", 0) in (400, 403)
             ):
                 raise
-            left = _time_left(deadline)
+            left = read_timeout()
             note_retry("download", item["size_bytes"] if isinstance(exc, ValueError) else 0)
             if getattr(exc, "errno", None) == 401:
                 if not renewed(plan, token, left):
                     raise
             else:
-                # Leave room for the range or digest retry within this budget.
+                # Leave room for a range or digest retry.
                 pause(min(delay, left / 2))
     raise TimeoutError("download failed")
 

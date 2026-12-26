@@ -723,11 +723,13 @@ class ColabAdapter(DetachedLease):
                 return ReleaseResult(False, warning="Colab release could not be verified")
 
     @staticmethod
-    def _baseline(slot: Path) -> set[str]:
-        try:
-            return set((slot / "baseline").read_text().splitlines())
-        except FileNotFoundError:
-            return set()
+    def _baseline(slot: Path) -> set[str] | None:
+        for name in ("baseline", "baseline_unknowns"):
+            try:
+                return set((slot / name).read_text().splitlines())
+            except FileNotFoundError:
+                continue
+        return None
 
     def _release(self, d: Path, backend_ref: str | None) -> ReleaseResult:
         did = d.name
@@ -739,29 +741,36 @@ class ColabAdapter(DetachedLease):
         endpoints = {p.read_text() for p in d.glob("*/endpoint")}
         first = d / "1"
         rejected, observed = first / "rejected", d / "observed"
-        if backend_ref or endpoints or (first / "created").exists() or (first / "active").exists():
+        confirmed = bool(
+            backend_ref or endpoints or (first / "created").exists() or (first / "active").exists()
+        )
+        if confirmed:
             observed.touch()
-        # A late named VM invalidates a refusal, including when the CLI only
-        # prints names. Check before stop can remove the evidence.
+        # Even an in-flight new can have a visible VM before the creator has
+        # written any outcome marker. Stop may erase the only evidence.
+        before = self.sessions()
+        if did in before:
+            confirmed = True
+            observed.touch()
+            endpoints.update(p.read_text() for p in d.glob("*/endpoint"))
         uncertain = (first / "uncertain").exists()
-        expired = uncertain and (first / "pending").exists() and not pending(first)
-        if not observed.exists() and (rejected.exists() or uncertain):
-            before = self.sessions()
-            if did in before:
-                observed.touch()
-                endpoints.update(p.read_text() for p in d.glob("*/endpoint"))
-            elif (
-                rejected.exists()
-                and not uncertain
-                and not starting
-                and not any(pending(s) for s in known)
-            ):
-                prior = self._baseline(first)
-                if {s[1:] for s in before if s.startswith("?")} <= prior and not observed.exists():
-                    (d / "released").touch()
-                    return ReleaseResult(True, balance=self._cached_balance(), never_created=True)
-        if observed.exists():
-            rejected.unlink(missing_ok=True)
+        baseline = self._baseline(first)
+        # A crash after preflight can leave a baseline without an uncertain marker.
+        expired = (
+            not starting
+            and not pending(first)
+            and (baseline is not None or (uncertain and (first / "pending").exists()))
+        )
+        if (
+            rejected.exists()
+            and not uncertain
+            and not starting
+            and not any(pending(s) for s in known)
+            and {s[1:] for s in before if s.startswith("?")} <= (baseline or set())
+            and not observed.exists()
+        ):
+            (d / "released").touch()
+            return ReleaseResult(True, balance=self._cached_balance(), never_created=True)
         try:
             stopped = invoke(
                 "colab",
@@ -772,15 +781,21 @@ class ColabAdapter(DetachedLease):
             failed = bool(stopped.returncode)
         except Exception:  # noqa: BLE001 - release must still verify absence via sessions
             failed = True
+        if not failed:
+            observed.touch()
+        if observed.exists():
+            rejected.unlink(missing_ok=True)
         sessions = self.sessions()
+        if did in sessions:
+            observed.touch()
         anonymous = {s[1:] for s in sessions if s.startswith("?")}
         if did in sessions or endpoints & anonymous:
             return ReleaseResult(False, balance=self.snapshot(), warning="Colab stop not confirmed")
         if failed or not endpoints or any((s / "uncertain").exists() for s in known):
-            if expired and not starting and not observed.exists():
-                # Both inventories lack the named lease. Only endpoints already
-                # present before this assignment can be excluded as unrelated.
-                anonymous.difference_update(self._baseline(first))
+            if expired and not confirmed and baseline is not None:
+                # A prior stop ACK precludes a refund, but does not make a
+                # pre-existing anonymous endpoint part of this assignment.
+                anonymous.difference_update(baseline)
             for sibling in slots(self.root, None):
                 endpoint = sibling / "endpoint"
                 if (
@@ -797,7 +812,9 @@ class ColabAdapter(DetachedLease):
                     balance=self.snapshot(),
                     warning="Unattributed Colab endpoint(s): " + ", ".join(sorted(anonymous)),
                 )
-        if observed.exists():
+        # Stop success rules out a refund, but cannot by itself shorten the
+        # visibility window for an assignment that has yet to appear.
+        if confirmed:
             for slot in known:
                 (slot / "pending").unlink(missing_ok=True)
         if starting or any(pending(s) for s in known):

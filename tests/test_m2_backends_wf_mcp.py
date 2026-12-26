@@ -60,9 +60,12 @@ class Commands:
                 return subprocess.CompletedProcess(argv, 1, "", "503 capacity unavailable")
             self.sessions.add(argv[3])
         elif argv[:2] == ["colab", "stop"]:
+            absent = argv[3] not in self.sessions
             if not self.linger:
                 self.sessions.discard(argv[3])
             self.done.set()
+            if absent:
+                return subprocess.CompletedProcess(argv, 1, "", "session not found")
         elif argv[0] in ("ssh", "srun") and "def probe(" in (input or ""):
             out = "[100,true]"
         elif argv[0] == "ssh":

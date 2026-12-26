@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 from test_compute_autodl import _FakeAutoDLAPI, _FakeProc
 
-from ml_orch_v2.adapters.compute_autodl import AutoDLAdapter
+from ml_orch_v2.adapters.compute_autodl import DEFAULT_IMAGE_UUID, AutoDLAdapter
 from ml_orch_v2.adapters.registry import targets
 from ml_orch_v2.types import CapacityBusy, EnsureSpec, HardwareNeeds, OrchError, PendingVerify, TaskSpec
 
@@ -99,6 +99,7 @@ def test_registry_protects_all_pins_across_targets(tmp_path: Path) -> None:
 def test_pin_power_on_reuse_isolation_and_ssh_cleanup(tmp_path: Path) -> None:
     api = API()
     api.add(PIN, "manual", "shutdown")
+    api.instances[PIN]["image_uuid"] = DEFAULT_IMAGE_UUID
     api.add("other", "orch-foreign")
     state = "running"
 

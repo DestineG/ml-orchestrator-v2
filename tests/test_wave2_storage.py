@@ -159,7 +159,7 @@ def test_drive_direct_oauth_and_private_folder_lock(
     )
     monkeypatch.setattr(storage_gdrive, "request", send)
     monkeypatch.setattr(storage_gdrive, "drive_find", lambda *a, **kw: "folder")
-    monkeypatch.setattr(storage_gdrive, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
     drive = GDriveAdapter(transport, state_root=tmp_path / "first", proxy="direct")
     assert drive.folder(DRIVE) == "folder"
     peer = GDriveAdapter(transport, state_root=tmp_path / "second", proxy="direct")
@@ -167,7 +167,7 @@ def test_drive_direct_oauth_and_private_folder_lock(
     assert send.call_args.kwargs["proxy_mode"] == "direct"
     assert transport.proxy == "auto"
     lock = storage_gdrive._folder_lock_dir("team")
-    assert list(tmp_path.glob("*/.lock")) == [lock / ".lock"]
+    assert list((tmp_path / ".ml-orch-v2/drive-locks").glob("*/.lock")) == [lock / ".lock"]
     assert storage_gdrive._folder_lock_dir("other") != lock
     if os.name == "nt":
         monkeypatch.setattr(storage_gdrive.getpass, "getuser", lambda: "another-controller-user")

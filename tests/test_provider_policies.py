@@ -69,12 +69,12 @@ def test_failed_stop_needs_independent_evidence(tmp_path, after, clean):
 
     def runner(argv, **kw):
         calls.append(argv[1])
-        text = after if argv[1] == "sessions" else ""
+        text = after if argv[1] == "sessions" and "stop" in calls else ""
         return subprocess.CompletedProcess(argv, int(argv[1] == "stop"), text, "")
 
     adapter = ColabAdapter(root=tmp_path, runner=runner)
     assert adapter.release("d1").clean is clean
-    assert calls[:2] == ["stop", "sessions"]
+    assert calls[:3] == ["sessions", "stop", "sessions"]
     assert (tmp_path / "d1/released").exists() is clean
 
 

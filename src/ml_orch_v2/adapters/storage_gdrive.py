@@ -36,10 +36,17 @@ from .remote import slot_lock
 
 
 def _folder_lock_dir(remote: str) -> Path:
-    # Two state roots may share the same rclone account and folder ancestors.
+    # Controllers may share folder ancestors despite different state and temp roots.
     getuid = getattr(os, "getuid", None)
     user = str(getuid()) if getuid else getpass.getuser()
     key = hashlib.sha256(f"{user}\0{remote}".encode()).hexdigest()
+    try:
+        directory = Path.home() / ".ml-orch-v2" / "drive-locks" / key
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if os.access(directory, os.W_OK):
+            return directory
+    except OSError:
+        pass
     return Path(gettempdir()) / f"ml-orch-v2-drive-{key}"
 
 

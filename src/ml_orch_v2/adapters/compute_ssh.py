@@ -147,7 +147,7 @@ class SSHAdapter(DetachedLease):
         results = []
         for slot in slots(self.root, device_lease_id):
             did, gen = slot.parent.name, int(slot.name)
-            if (slot / "rejected").exists():
+            if (slot.parent / "release").exists() or (slot / "rejected").exists():
                 continue
             active = (slot / "active").exists()
             if not active and not (slot / "uncertain").exists() and pending(slot):
@@ -174,6 +174,9 @@ class SSHAdapter(DetachedLease):
             (d / "release").touch()
             epoch = owner.read_text() if owner.exists() else ""
             if epoch.split(":")[0] != device_lease_id:
+                # Release can win between claim() and acquisition of the GPU slot.
+                if (d / "1").exists():
+                    (d / "released").touch()
                 return ReleaseResult(
                     True, never_created=not backend_ref and (d / "1" / "rejected").exists()
                 )

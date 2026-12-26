@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import logging
@@ -188,6 +189,7 @@ class _InstanceProof:
     uid: str = ""
     status: str = ""
     warning: str = ""
+    no_gpu: bool = False
 
 
 def _data_centers(values: tuple[str, ...] | list[str]) -> tuple[str, ...]:
@@ -528,6 +530,7 @@ class AutoDLAdapter(DetachedLease):
         if parsed_api.scheme != "https" and parsed_api.hostname not in ("127.0.0.1", "localhost", "::1"):
             raise ValueError("AutoDL api_base must use https://")
         self.root = root
+        self.image_lock_root = root
         self.runner = runner
         self.token_file = token_file
         self.token_env = token_env
@@ -744,9 +747,11 @@ class AutoDLAdapter(DetachedLease):
             ImageProfile(uid, self.cuda_v_from, self.remote.python),
         )
 
-    def _pinned_image(self, spec: EnsureSpec, profile: ImageProfile, snap: Json) -> ImageProfile:
+    def _pinned_image(self, spec: EnsureSpec, profile: ImageProfile, snap: Json) -> ImageProfile | None:
         installed = str(snap.get("image_uuid") or "").strip()
-        if not installed or installed == profile.image_uuid:
+        if not installed:
+            return None
+        if installed == profile.image_uuid:
             return profile
         if spec.task.image_uuid:
             raise OrchError("AutoDL pinned instance image_uuid mismatch")
@@ -921,6 +926,15 @@ class AutoDLAdapter(DetachedLease):
             raise OrchError("conflicting AutoDL lease UUIDs")
         return next(iter(refs), "")
 
+    def _remember_uuid(self, d: Path, uid: str) -> None:
+        """Bind the first proven identity under slot_lock(d), even before activation."""
+        if not uid or self._recorded_uuid(d, uid) != uid:
+            raise OrchError("missing AutoDL lease UUID")
+        marker = d / "1" / "instance_uuid"
+        if not marker.is_file() or marker.read_text(encoding="utf-8").strip() != uid:
+            marker.parent.mkdir(exist_ok=True)
+            write_marker(marker, uid)
+
     def _probe_uuid(self, uid: str, did: str, *, require_name: bool = False) -> _InstanceProof:
         try:
             snap = self._instance_snapshot(uid)
@@ -939,20 +953,30 @@ class AutoDLAdapter(DetachedLease):
             return _InstanceProof("UNKNOWN", uid, warning="AutoDL instance name mismatch")
         if status not in PRESENT_STATUSES:
             return _InstanceProof("UNKNOWN", uid, warning="unknown AutoDL instance status")
-        return _InstanceProof("PRESENT", uid, status)
+        return _InstanceProof("PRESENT", uid, status, no_gpu=self._no_gpu(snap))
+
+    @staticmethod
+    def _unadopted_pin(first: Path, recorded: str) -> bool:
+        # The controller can die between reserving owner and inspecting the machine.
+        # A caller's backend_ref cannot substitute for a local adoption or boot record.
+        return (first / "external_boot").exists() or (
+            not recorded and not (first / "powering_on").exists()
+        )
 
     def _observe_instance(
         self, d: Path, backend_ref: str | None = None, *, inventory: list[Json] | None = None
     ) -> _InstanceProof:
         """Prove identity before acting. A list omission alone cannot disprove a known UUID."""
         did = d.name
-        uid = self._recorded_uuid(d, backend_ref)
         if pinned := self.pinned_instance_uuid:
-            if self._owner() != did or (uid and uid != pinned):
+            recorded = self._recorded_uuid(d)
+            if self._owner() != did or recorded not in ("", pinned) or backend_ref not in (None, pinned):
                 return _InstanceProof("UNKNOWN", warning="AutoDL pinned lease owner or UUID mismatch")
-            if (d / "1" / "external_boot").exists():
-                return _InstanceProof("UNKNOWN", pinned, warning="AutoDL external boot not yet adopted")
+            first = d / "1"
+            if self._unadopted_pin(first, recorded):
+                return _InstanceProof("UNKNOWN", warning="AutoDL pinned instance not yet adopted")
             return self._probe_uuid(pinned, did)
+        uid = self._recorded_uuid(d, backend_ref)
         if uid in self.ignore_instance_uuids:
             return _InstanceProof("UNKNOWN", warning="AutoDL UUID excluded from management")
         rows = self.list_instances() if inventory is None else inventory
@@ -960,11 +984,11 @@ class AutoDLAdapter(DetachedLease):
         gone_uid = ""
         for row in rows:
             ref = _row_uuid(row)
+            if ref in self.ignore_instance_uuids:
+                continue
             gone = str(row.get("status") or "").lower() in GONE_STATUSES
             if not uid and not gone and not _row_name(row).strip():
                 return _InstanceProof("UNKNOWN", warning="AutoDL instance name missing")
-            if ref in self.ignore_instance_uuids:
-                continue
             if uid and ref == uid and not _is_managed_row(row, did):
                 return _InstanceProof("UNKNOWN", uid, warning="AutoDL instance name mismatch")
             if not _is_managed_row(row, did):
@@ -992,7 +1016,7 @@ class AutoDLAdapter(DetachedLease):
             return self._probe_uuid(uid, did)
         if status not in PRESENT_STATUSES:
             return _InstanceProof("UNKNOWN", uid, warning="unknown AutoDL instance status")
-        return _InstanceProof("PRESENT", uid, status)
+        return _InstanceProof("PRESENT", uid, status, no_gpu=self._no_gpu(row))
 
     def _find_instances_for_did(self, did: str) -> list[Json]:
         proof = self._observe_instance(lease(self.root, did))
@@ -1050,18 +1074,49 @@ class AutoDLAdapter(DetachedLease):
     def _maybe_heal_tunnel(self, d: Path) -> None:
         self._tunnels.maybe_heal(d)
 
-    def _wait_ready(self, d: Path, instance_uuid: str, deadline: float) -> tuple[str, int, Json]:
+    def _running_pin_image(
+        self, slot: Path, spec: EnsureSpec, profile: ImageProfile, snap: Json
+    ) -> ImageProfile | None:
+        if self._no_gpu(snap):
+            raise CapacityBusy("AutoDL pinned instance has no GPU")
+        try:
+            return self._pinned_image(spec, profile, snap)
+        except OrchError as exc:
+            d = slot.parent
+            if (slot / "powering_on").exists():
+                result = self.release(d.name, self.pinned_instance_uuid)
+                if not result.clean:
+                    raise BootstrapFailed(f"{exc} Shutdown unconfirmed: {result.warning}") from exc
+            else:
+                with slot_lock(d):
+                    if self._owner() == d.name and not (d / "release").exists():
+                        self._reject_pinned_locked(slot)
+            raise
+
+    def _wait_ready(
+        self,
+        slot: Path,
+        instance_uuid: str,
+        deadline: float,
+        spec: EnsureSpec,
+        profile: ImageProfile,
+        installed: ImageProfile | None,
+    ) -> tuple[str, int, ImageProfile]:
         while True:
-            if (d / "release").exists():
+            if (slot.parent / "release").exists():
                 raise PendingVerify(instance_uuid, detail="release requested while waiting for boot")
             snap = self._instance_snapshot(instance_uuid)
             status = str(snap.get("status") or "").lower()
             if status == "running":
-                if self.pinned_instance_uuid and self._no_gpu(snap):
-                    raise CapacityBusy("AutoDL pinned instance has no GPU")
+                if self.pinned_instance_uuid:
+                    # The first running snapshot may reveal the image before SSH is ready.
+                    installed = self._running_pin_image(slot, spec, profile, snap) or installed
                 ep = _parse_ssh_endpoint(snap)
                 if ep is not None:
-                    return ep[0], ep[1], snap
+                    if self.pinned_instance_uuid:
+                        # Configured Python remains useful, but config is not proof of the image.
+                        profile = installed or replace(profile, image_uuid="")
+                    return ep[0], ep[1], profile
             elif status in GONE_STATUSES or status in ("error", "failed", "create_failed"):
                 raise CapacityUnavailable(f"AutoDL instance entered terminal status: {status}")
             if time.time() >= deadline:
@@ -1098,7 +1153,7 @@ class AutoDLAdapter(DetachedLease):
 
     def _power_on_pinned(
         self, slot: Path, spec: EnsureSpec, uid: str, deadline: float, profile: ImageProfile
-    ) -> ImageProfile:
+    ) -> ImageProfile | None:
         d = slot.parent
         owner = self.root / "owner"
         # Serialize power_on against release of this lease. The provider lock
@@ -1116,7 +1171,7 @@ class AutoDLAdapter(DetachedLease):
             try:
                 snap = self._instance_snapshot(uid)
                 status = str(snap.get("status") or "").lower()
-                profile = self._pinned_image(spec, profile, snap)
+                installed = self._pinned_image(spec, profile, snap)
                 if status in BOOTING_STATUSES | {"running"} and self._no_gpu(snap):
                     raise CapacityBusy("AutoDL pinned instance has no GPU")
                 if status not in STOPPED_STATUSES | BOOTING_STATUSES | {"running"}:
@@ -1125,7 +1180,7 @@ class AutoDLAdapter(DetachedLease):
                     # Reserve the slot, but adopt an external boot only once a
                     # running GPU endpoint is observed. Release may race this wait.
                     write_marker(slot / "external_boot", uid)
-                    return profile
+                    return installed
                 write_marker(slot / "instance_uuid", uid)
                 if status in STOPPED_STATUSES:
                     remaining = deadline - time.time()
@@ -1139,7 +1194,7 @@ class AutoDLAdapter(DetachedLease):
                         {"instance_uuid": uid, "payload": "gpu"},
                         timeout=min(self.control_timeout_s, remaining),
                     )
-                return profile
+                return installed
             except (OSError, OrchError) as exc:
                 if isinstance(exc, OSError) and (slot / "powering_on").exists():
                     (slot / "uncertain").touch()
@@ -1210,6 +1265,7 @@ class AutoDLAdapter(DetachedLease):
         instance_uuid = ""
         host = ""
         port = 0
+        installed = None
         if gen > 1:
             previous = slot.parent / str(gen - 1)
             try:
@@ -1258,7 +1314,9 @@ class AutoDLAdapter(DetachedLease):
                 raise
         elif self.pinned_instance_uuid:
             instance_uuid = self.pinned_instance_uuid
-            profile = self._power_on_pinned(slot, spec, instance_uuid, min(create_by, stop_by), profile)
+            installed = self._power_on_pinned(
+                slot, spec, instance_uuid, min(create_by, stop_by), profile
+            )
         else:
             if (d / "release").exists() or time.time() >= min(create_by, stop_by):
                 (slot / "pending").unlink(missing_ok=True)
@@ -1289,7 +1347,7 @@ class AutoDLAdapter(DetachedLease):
                 else:
                     raise OSError("AutoDL create did not return instance_uuid")
                 with slot_lock(d):
-                    write_marker(slot / "instance_uuid", instance_uuid)
+                    self._remember_uuid(d, instance_uuid)
                     (slot / "rejected").unlink(missing_ok=True)
                     if (d / "release").exists() or (d / "released").exists():
                         (d / "released").unlink(missing_ok=True)
@@ -1309,14 +1367,14 @@ class AutoDLAdapter(DetachedLease):
             ready_deadline = min(create_by, stop_by, time.time() + self.ready_timeout_s)
             external = slot / "external_boot"
             try:
-                host, port, snap = self._wait_ready(d, instance_uuid, ready_deadline)
-                if self.pinned_instance_uuid:
-                    profile = self._pinned_image(spec, profile, snap)
-                    if external.exists():
-                        with slot_lock(d):
-                            if (d / "release").exists() or self._owner() != did:
-                                raise CapacityBusy("AutoDL lease closed during external boot")
-                            external.replace(slot / "instance_uuid")
+                host, port, profile = self._wait_ready(
+                    slot, instance_uuid, ready_deadline, spec, profile, installed
+                )
+                if self.pinned_instance_uuid and external.exists():
+                    with slot_lock(d):
+                        if (d / "release").exists() or self._owner() != did:
+                            raise CapacityBusy("AutoDL lease closed during external boot")
+                        external.replace(slot / "instance_uuid")
                 write_marker(
                     slot / "endpoint",
                     json.dumps(
@@ -1451,14 +1509,34 @@ class AutoDLAdapter(DetachedLease):
         terminal_statuses = GONE_STATUSES | (
             STOPPED_STATUSES if self.release_mode == "stop" else frozenset()
         )
+        # Bind unambiguous names before startup filters, wallet or SSH probes.
+        # Even a booting VM may disappear before the next controller runs.
+        named: dict[str, list[str]] = {}
+        incomplete = False
+        for row in remote_rows:
+            uid = _row_uuid(row)
+            if (
+                uid in self.ignore_instance_uuids
+                or str(row.get("status") or "").lower() in GONE_STATUSES
+            ):
+                continue
+            if not _row_name(row).strip():
+                incomplete = True
+            elif _is_managed_row(row, device_lease_id):
+                named.setdefault(_row_name(row)[5:], []).append(uid)
+        for did, refs in named.items():
+            if incomplete or len(refs) != 1:
+                continue
+            d = lease(self.root, did)
+            marker = d / "1" / "instance_uuid"
+            if marker.is_file() and marker.read_text(encoding="utf-8").strip() == refs[0]:
+                continue
+            with slot_lock(d):
+                if self._recorded_uuid(d) in ("", refs[0]):
+                    self._remember_uuid(d, refs[0])
         balance = self.snapshot()
         rows: list[InspectResult] = []
-        known_dids = {s.parent.name for s in known}
-        extra_dids = {
-            _row_name(r)[5:]
-            for r in remote_rows
-            if _is_managed_row(r, device_lease_id) and _row_uuid(r) not in self.ignore_instance_uuids
-        } - known_dids
+        extra_dids = named.keys() - {s.parent.name for s in known}
         for did in sorted(extra_dids):
             proof = self._observe_instance(lease(self.root, did), inventory=remote_rows)
             if proof.state == "PRESENT" and proof.status not in terminal_statuses:
@@ -1547,17 +1625,46 @@ class AutoDLAdapter(DetachedLease):
             )
         return rows
 
+    def _image_name_lock(self, name: str) -> Path:
+        return self.image_lock_root / "image_name_locks" / hashlib.sha256(name.encode()).hexdigest()
+
+    @staticmethod
+    def _image_claims(directory: Path) -> dict[str, Json]:
+        """Under the name lock, keep each lease's unresolved deadline or claimed UUID."""
+        try:
+            claims: dict[str, Json] = json.loads((directory / "claims.json").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        return claims
+
     def _find_saved_image_status(
-        self, image_uuid: str, image_name: str, before_uuids: set[str]
+        self, did: str, image_uuid: str, image_name: str, before_uuids: set[str]
     ) -> tuple[str | None, str | None]:
-        """Return (matched_uuid, normalized_status) from private image list."""
+        directory = self._image_name_lock(image_name)
+        claims = self._image_claims(directory)
+        image_uuid = image_uuid or claims.get(did, {}).get("image_uuid", "")
+        others = {claim.get("image_uuid", "") for owner, claim in claims.items() if owner != did}
+        # With two unresolved requests a new name alone proves neither owner.
+        if image_uuid in others:
+            return None, None
+        matches = []
         for img in self.list_private_images():
             uid = str(img.get("image_uuid") or "")
             name = str(img.get("image_name") or img.get("name") or "")
             if image_uuid and uid == image_uuid:
                 return uid, str(img.get("status") or "").lower()
-            if not image_uuid and uid and uid not in before_uuids and name == image_name:
-                return uid, str(img.get("status") or "").lower()
+            if (
+                not image_uuid
+                and uid
+                and uid not in before_uuids
+                and uid not in others
+                and name == image_name
+            ):
+                matches.append((uid, str(img.get("status") or "").lower()))
+        if len(matches) == 1:
+            claims[did] = {"image_uuid": matches[0][0]}
+            write_marker(directory / "claims.json", json.dumps(claims))
+            return matches[0]
         return None, None
 
     def _power_off(self, did: str, uid: str, status: str) -> None:
@@ -1567,7 +1674,7 @@ class AutoDLAdapter(DetachedLease):
             # supersedes the boot intent. Release still verifies STOPPED.
             (lease(self.root, did) / "1" / "powering_on").unlink(missing_ok=True)
 
-    def save_image(self, device_lease_id: str, image_name: str) -> str:
+    def save_image(self, device_lease_id: str, image_name: str, backend_ref: str | None = None) -> str:
         """Safely power off the instance, save its system disk as a private image, and wait until finished."""
         clean_name = image_name.strip()
         if not clean_name:
@@ -1577,11 +1684,13 @@ class AutoDLAdapter(DetachedLease):
         with slot_lock(d):
             if self._saving_image(d):
                 raise OrchError("AutoDL image save already in progress")
-            rows = self._find_instances_for_did(device_lease_id)
-            if not rows or not _row_uuid(rows[0]):
-                raise OrchError(f"AutoDL instance not found for {device_lease_id}")
-            instance_uuid = _row_uuid(rows[0])
-            status = str(rows[0].get("status") or "").lower()
+            if backend_ref and not self.pinned_instance_uuid:
+                self._remember_uuid(d, backend_ref)
+            proof = self._observe_instance(d, backend_ref)
+            if proof.state != "PRESENT" or (backend_ref and proof.uid != backend_ref):
+                raise OrchError(proof.warning or f"AutoDL instance not found for {device_lease_id}")
+            instance_uuid, status = proof.uid, proof.status
+            self._remember_uuid(d, instance_uuid)
             self._stop_tunnel_locked(d)
             self._cleanup_pinned(device_lease_id, status)
             save_deadline = time.time() + self.save_image_timeout_s
@@ -1621,83 +1730,113 @@ class AutoDLAdapter(DetachedLease):
                         )
                     time.sleep(2.0)
 
-            # Step 2: Snapshot existing private images and request image save.
-            before_uuids = {
-                str(i.get("image_uuid") or "") for i in self.list_private_images() if i.get("image_uuid")
-            }
-            intent = {
-                "instance_uuid": instance_uuid,
-                "image_uuid": "",
-                "image_name": clean_name,
-                "before_uuids": sorted(before_uuids),
-                "deadline": save_deadline,
-                "ambiguous": True,
-            }
-            if time.time() >= save_deadline:
-                raise TimeoutError("AutoDL save_image timed out before request")
-            # Publish the ambiguous intent before the non-idempotent POST. A
-            # crash, lost reply or failed ACK write must leave it recoverable.
-            write_marker(save_marker, json.dumps(intent))
-            keep_marker = True
-            try:
-                res = self._api(
-                    "POST",
-                    "/api/v1/dev/instance/pro/image/save",
-                    {"instance_uuid": instance_uuid, "image_name": clean_name},
-                )
-            except OrchError:
-                keep_marker = False
-                raise
-            except OSError as exc:
-                # The HTTP transport wraps status errors in a redacted OSError.
-                keep_marker = not any(
-                    isinstance(err, FileNotFoundError)
-                    or (isinstance(err, OSError) and 400 <= (err.errno or 0) < 500)
-                    for err in (exc, exc.__cause__)
-                )
-                raise
-            data = res.get("data")
-            image_uuid = ""
-            if isinstance(data, dict) and data.get("image_uuid"):
-                image_uuid = str(data["image_uuid"])
-            elif isinstance(data, str) and data:
-                image_uuid = data
-            intent["image_uuid"] = image_uuid
-            intent["ambiguous"] = False
-            write_marker(save_marker, json.dumps(intent))
+            # Serialize the baseline, POST and ACK with recovery of the same name.
+            directory = self._image_name_lock(clean_name)
+            with slot_lock(directory, timeout=max(0.0, save_deadline - time.time())):
+                claims = self._image_claims(directory)
+                now = time.time()
+                claims = {k: v for k, v in claims.items() if v.get("image_uuid") or v["deadline"] > now}
+                intent: Json = {
+                    "instance_uuid": instance_uuid,
+                    "image_uuid": "",
+                    "image_name": clean_name,
+                    "before_uuids": sorted(i["image_uuid"] for i in self.list_private_images()),
+                    "deadline": save_deadline,
+                    "ambiguous": True,
+                }
+                if time.time() >= save_deadline:
+                    raise TimeoutError("AutoDL save_image timed out before request")
+                # Publish both barriers before the non-idempotent POST.
+                claims[device_lease_id] = {"deadline": save_deadline}
+                write_marker(directory / "claims.json", json.dumps(claims))
+                write_marker(save_marker, json.dumps(intent))
+                keep_marker = True
+                try:
+                    res = self._api(
+                        "POST",
+                        "/api/v1/dev/instance/pro/image/save",
+                        {"instance_uuid": instance_uuid, "image_name": clean_name},
+                    )
+                except OrchError:
+                    keep_marker = False
+                    raise
+                except OSError as exc:
+                    # The HTTP transport wraps status errors in a redacted OSError.
+                    keep_marker = not any(
+                        isinstance(err, FileNotFoundError)
+                        or (isinstance(err, OSError) and 400 <= (err.errno or 0) < 500)
+                        for err in (exc, exc.__cause__)
+                    )
+                    raise
+                finally:
+                    if not keep_marker:
+                        del claims[device_lease_id]
+                        write_marker(directory / "claims.json", json.dumps(claims))
+                data = res.get("data")
+                image_uuid = data.get("image_uuid") if isinstance(data, dict) else data
+                if isinstance(image_uuid, str) and image_uuid:
+                    claims[device_lease_id] = {"image_uuid": image_uuid}
+                    write_marker(directory / "claims.json", json.dumps(claims))
+                    intent["image_uuid"] = image_uuid
+                intent["ambiguous"] = False
+                write_marker(save_marker, json.dumps(intent))
         finally:
             if not keep_marker:
                 with slot_lock(d):
                     save_marker.unlink(missing_ok=True)
-        return self.resume_image_save(device_lease_id, clean_name)
+        return self.resume_image_save(device_lease_id, clean_name, backend_ref=backend_ref)
 
     def image_save_pending(self, did: str) -> bool:
         """An outstanding POST must be reconciled before the disk can be released."""
         return self._saving_image(lease(self.root, did))
 
-    def resume_image_save(self, did: str, name: str) -> str:
+    def resume_image_save(self, did: str, name: str, backend_ref: str | None = None) -> str:
         """Observe a previous controller's request without issuing another save."""
         d = lease(self.root, did)
         marker = d / "saving_image.json"
-        intent = json.loads(marker.read_text(encoding="utf-8"))
-        if intent.get("image_name") != name.strip():
-            raise OrchError("AutoDL image save name mismatch")
+        with slot_lock(d):
+            if backend_ref and not self.pinned_instance_uuid:
+                self._remember_uuid(d, backend_ref)
+            intent = json.loads(marker.read_text(encoding="utf-8"))
+            if intent.get("image_name") != name.strip():
+                raise OrchError("AutoDL image save name mismatch")
+            if backend_ref and intent["instance_uuid"] != backend_ref:
+                raise OrchError("AutoDL image save instance UUID mismatch")
+            if self.pinned_instance_uuid and (
+                self._owner() != did
+                or self.pinned_instance_uuid != intent["instance_uuid"]
+                or self._unadopted_pin(d / "1", self._recorded_uuid(d))
+            ):
+                raise OrchError("AutoDL pinned image source not owned")
+            self._remember_uuid(d, intent["instance_uuid"])
+        deadline = float(intent["deadline"])
+        terminal = False
         try:
             if "before_uuids" not in intent:
                 raise OrchError("Interrupted before the image save request")
-            return self._wait_image(
+            uid = self._wait_image(
+                did,
                 intent["instance_uuid"],
                 intent["image_uuid"],
                 intent["image_name"],
                 set(intent["before_uuids"]),
-                float(intent["deadline"]),
+                deadline,
             )
+            terminal = True
+            return uid
+        except OrchError:
+            # _wait_image only raises this for a confirmed failed image.
+            terminal = True
+            raise
         finally:
-            with slot_lock(d):
-                marker.unlink(missing_ok=True)
+            if terminal or time.time() >= deadline:
+                with slot_lock(d):
+                    if marker.exists() and json.loads(marker.read_text(encoding="utf-8")) == intent:
+                        marker.unlink()
 
     def _wait_image(
         self,
+        did: str,
         instance_uuid: str,
         image_uuid: str,
         clean_name: str,
@@ -1710,9 +1849,11 @@ class AutoDLAdapter(DetachedLease):
             with suppress(OSError, http.client.HTTPException, OrchError):
                 inst_status = str(self._instance_snapshot(instance_uuid).get("status") or "").lower()
                 if inst_status and inst_status not in SAVING_STATUSES:
-                    matched_uid, img_status = self._find_saved_image_status(
-                        image_uuid, clean_name, before_uuids
-                    )
+                    directory = self._image_name_lock(clean_name)
+                    with slot_lock(directory, timeout=max(0.0, save_deadline - time.time())):
+                        matched_uid, img_status = self._find_saved_image_status(
+                            did, image_uuid, clean_name, before_uuids
+                        )
             if matched_uid:
                 image_uuid = matched_uid
                 if img_status in ("failed", "error"):
@@ -1850,11 +1991,10 @@ class AutoDLAdapter(DetachedLease):
         # A caller's reference can recover a lost ephemeral UUID. Pinned handoff
         # still needs independent on-disk evidence of the former owner's lease.
         recorded = self._recorded_uuid(d, None if self.pinned_instance_uuid else backend_ref)
-        if not self.pinned_instance_uuid and recorded and not (first / "instance_uuid").is_file():
+        if not self.pinned_instance_uuid and recorded:
             # A recovered database handle must survive even an absent snapshot.
             # Otherwise a future namesake could be adopted after release.
-            first.mkdir(exist_ok=True)
-            write_marker(first / "instance_uuid", recorded)
+            self._remember_uuid(d, recorded)
         if backend_ref or recorded:
             rejected.unlink(missing_ok=True)
             if not self.pinned_instance_uuid:
@@ -1872,9 +2012,10 @@ class AutoDLAdapter(DetachedLease):
                 return ReleaseResult(True)
             return ReleaseResult(False, warning="AutoDL pinned lease owner mismatch")
 
-        if self.pinned_instance_uuid and (first / "external_boot").exists():
+        if self.pinned_instance_uuid and self._unadopted_pin(first, recorded):
             if recorded or backend_ref not in (None, self.pinned_instance_uuid):
                 return ReleaseResult(False, warning="AutoDL external boot UUID conflict")
+            first.mkdir(exist_ok=True)
             self._reject_pinned_locked(first)
             (d / "released").touch()
             return ReleaseResult(True, never_created=True)
@@ -1889,9 +2030,8 @@ class AutoDLAdapter(DetachedLease):
         if proof.state == "UNKNOWN":
             return ReleaseResult(False, warning=proof.warning)
         # Even a tombstone can be the only surviving proof of a late create.
-        if proof.uid and not (first / "instance_uuid").is_file():
-            first.mkdir(exist_ok=True)
-            write_marker(first / "instance_uuid", proof.uid)
+        if proof.uid and not recorded:
+            self._remember_uuid(d, proof.uid)
         if proof.state == "ABSENT":
             if self.pinned_instance_uuid:
                 return ReleaseResult(False, warning="AutoDL pinned instance missing")
