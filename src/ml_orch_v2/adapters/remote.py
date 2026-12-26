@@ -172,8 +172,9 @@ def lease(root: Path, did: str) -> Path:
 
 
 @contextmanager
-def slot_lock(directory: Path) -> Iterator[None]:
+def slot_lock(directory: Path, *, timeout: float | None = None) -> Iterator[None]:
     """All local masters sharing the registry use the same OS lock inode."""
+    deadline = None if timeout is None else time.monotonic() + timeout
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / ".lock").open("a+b") as lock:
         lock.seek(0)
@@ -184,7 +185,13 @@ def slot_lock(directory: Path) -> Iterator[None]:
             except OSError as exc:
                 if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
                     raise
-                time.sleep(0.01)
+                if deadline is None:
+                    time.sleep(0.01)
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("slot lock timed out") from exc
+                    time.sleep(min(0.01, remaining))
         yield
 
 
@@ -222,7 +229,9 @@ def claim(
         # The task fence uniquely identifies the creator. The pending marker must
         # be visible to release before any provider operation can start.
         write_marker(slot / "task", spec.fence)
-        write_marker(slot / "pending", str((visibility_until or create_by) + 120))
+        write_marker(
+            slot / "pending", str(create_by + 120 if visibility_until is None else visibility_until)
+        )
         return slot, True
 
 
@@ -237,10 +246,9 @@ def slots(root: Path, did: str | None) -> list[Path]:
     return result
 
 
-def pending(slot: Path) -> bool:
-    marker = slot / "pending"
+def pending(slot: Path, marker: str = "pending") -> bool:
     try:
-        return time.time() < float(marker.read_text())
+        return time.time() < float((slot / marker).read_text())
     except FileNotFoundError:
         return False
 
@@ -495,6 +503,19 @@ class DetachedLease:
     def connection(self, did: str) -> tuple[list[str], str]:
         raise NotImplementedError
 
+    def remote_python(self, did: str) -> str:
+        return self.remote.python
+
+    def _ssh_timeout(
+        self,
+        did: str,
+        delay: int,
+        deadline: float | None,
+        cancelled: Callable[[], bool] | None,
+    ) -> float:
+        """Run provider preflight after backoff, immediately before each SSH attempt."""
+        return self.transport_timeout(did, delay, deadline, cancelled)
+
     def execute(
         self,
         did: str,
@@ -511,7 +532,7 @@ class DetachedLease:
             *self.remote.keepalive(),
             "--",
             host,
-            shlex.quote(self.remote.python),
+            shlex.quote(self.remote_python(did)),
             "-I",
             "-",
         ]
@@ -527,7 +548,7 @@ class DetachedLease:
                     if rem_retry <= 0:
                         break
                     delay = min(delay, int(rem_retry))
-                timeout = self.transport_timeout(did, delay, deadline, cancelled)
+                timeout = self._ssh_timeout(did, delay, deadline, cancelled)
                 try:
                     reply = invoke("ssh", self.runner, command, input=source, timeout=timeout)
                 except (TimeoutError, subprocess.TimeoutExpired):
@@ -540,7 +561,7 @@ class DetachedLease:
                     break
             raise OSError("remote control unavailable")
         for delay in (0, 2, 4):
-            timeout = self.transport_timeout(did, delay, deadline, cancelled)
+            timeout = self._ssh_timeout(did, delay, deadline, cancelled)
             reply = invoke("ssh", self.runner, command, input=source, timeout=timeout)
             if not reply.returncode:
                 return reply.stdout.strip()

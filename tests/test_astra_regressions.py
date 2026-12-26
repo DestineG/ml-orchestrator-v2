@@ -64,10 +64,12 @@ def paused_create(kind, root, writing, resume, launch, return_handle):
     provider = remote_backend(kind, root, runner)
     offer = provider.offers(HardwareNeeds())[0]
     try:
-        provider.ensure("d1", assignment(offer), time.time() + 60, time.time() + 90)
+        ack = provider.ensure("d1", assignment(offer), time.time() + 60, time.time() + 90)
     except PendingVerify:
+        assert kind == "slurm"
         return
-    raise AssertionError("late assignment returned to caller")
+    # Colab hands the late handle back to the master for fenced release.
+    assert kind == "colab" and ack.backend_ref == "orch-d1"
 
 
 @pytest.mark.parametrize("kind", ["colab", "slurm"])
@@ -91,7 +93,12 @@ def test_claim_vs_release_process_barriers(tmp_path, kind, monkeypatch):
             try:
                 acquire(fd)
             except OSError:
-                contended.set()
+                if not contended.is_set():
+                    contended.set()
+                    if kind == "colab":
+                        # Make release overtake an in-flight RPC, after the
+                        # last cancellable check immediately before creation.
+                        launch.wait()
                 raise
 
         monkeypatch.setattr(remote, "lock_agent", observe_lock)
@@ -99,7 +106,8 @@ def test_claim_vs_release_process_barriers(tmp_path, kind, monkeypatch):
             future = pool.submit(backend.release, "d1")
             assert contended.wait(5) and not future.done()
             resume.wait()
-            launch.wait()
+            if kind != "colab":
+                launch.wait()
             assert not future.result(timeout=5).clean
         # A delayed RPC can outlive even the visibility grace and an absence proof.
         marker = tmp_path / "slots/d1/1/pending"
@@ -112,6 +120,10 @@ def test_claim_vs_release_process_barriers(tmp_path, kind, monkeypatch):
         return_handle.wait()
         creator.join(10)
         assert creator.exitcode == 0
+        if kind == "colab":
+            (late,) = backend.inspect("d1")
+            assert late.backend_ref == "orch-d1" and late.state == "lost"
+            assert backend.release("d1", late.backend_ref).clean
         assert not (tmp_path / ("orch-d1" if kind == "colab" else "job")).exists()
         assert not backend.inspect() and backend.release("d1").clean
     finally:

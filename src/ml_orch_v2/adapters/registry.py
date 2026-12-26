@@ -70,6 +70,15 @@ def targets(root: Path, config: Json | None = None) -> dict[str, ComputeAdapter]
             result[name] = AutoDLAdapter(root=slot, provider_id=name, **params)
         else:
             result[name] = ColabAdapter(root=slot, provider_id=name, **params)
+    # A retained instance can still be named orch-<old lease>. Protect it across
+    # targets, irrespective of configuration order or the provider's display name.
+    autodl = [adapter for adapter in result.values() if isinstance(adapter, AutoDLAdapter)]
+    pinned = [adapter.pinned_instance_uuid for adapter in autodl if adapter.pinned_instance_uuid]
+    if len(pinned) != len(set(pinned)):
+        raise ValueError("duplicate AutoDL pinned_instance_uuid")
+    for adapter in autodl:
+        if not adapter.pinned_instance_uuid:
+            adapter.ignore_instance_uuids = adapter.ignore_instance_uuids.union(pinned)
     return result
 
 

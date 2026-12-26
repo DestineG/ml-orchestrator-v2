@@ -30,7 +30,15 @@ from ml_orch_v2.agent import node_agent
 from ml_orch_v2.agent.node_agent import download, drive_put, request
 from ml_orch_v2.master import DEV, TASK, LocalMaster
 from ml_orch_v2.storage_server import server
-from ml_orch_v2.types import Budget, Grant, HardwareNeeds, OrchError, PendingVerify, TaskSpec
+from ml_orch_v2.types import (
+    BootstrapFailed,
+    Budget,
+    Grant,
+    HardwareNeeds,
+    OrchError,
+    PendingVerify,
+    TaskSpec,
+)
 
 
 class Device(MockCloudCompute):
@@ -354,14 +362,15 @@ def test_colab_lost_bootstrap_ack_checks_remote_before_release(tmp_path, state):
             return subprocess.CompletedProcess(argv, 0, state, "")
         return calls(argv, input=input, timeout=timeout)
 
-    backend = ColabAdapter(root=tmp_path, runner=runner)
+    backend = ColabAdapter(root=tmp_path, runner=runner, startup_timeout_s=0)
     spec = assignment(backend.offers(HardwareNeeds())[0])
     if state == "running":
         assert backend.ensure("d1", spec, time.time() + 30, time.time() + 60).backend_ref == "orch-d1"
     else:
-        with pytest.raises(PendingVerify):
+        with pytest.raises(BootstrapFailed if state == "lost" else PendingVerify):
             backend.ensure("d1", spec, time.time() + 30, time.time() + 60)
-    assert ("orch-d1" in calls.sessions) == (state != "lost")
+    assert "orch-d1" in calls.sessions
+    assert not calls.done.is_set()
     assert backend.release("d1").clean
 
 

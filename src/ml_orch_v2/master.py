@@ -25,11 +25,12 @@ from time import monotonic
 from urllib.parse import unquote, urlsplit
 
 from . import acquisition, recovery
+from .adapters.compute_autodl import AutoDLAdapter
 from .adapters.compute_colab import ColabAdapter
 from .adapters.compute_local import LocalProcessCompute
 from .adapters.registry import StorageRegistry, settings, storages, targets
 from .adapters.remote import transport_guard
-from .agent.node_agent import redact, training_env
+from .agent.node_agent import lock_agent, redact, training_env
 from .db import Database
 from .diagnostics import Diagnostics, scoped, span, trace_id
 from .observations import (
@@ -81,6 +82,7 @@ from .types import (
     TaskSpec,
     WarmDeviceUnavailable,
     WarmHandoffUnstarted,
+    default_speed_rank,
 )
 
 type ArtifactRow = tuple[str, str, str, str, str, int, str, float]
@@ -88,7 +90,8 @@ type ArtifactRow = tuple[str, str, str, str, str, int, str, float]
 DEV = "SELECT * FROM device_leases WHERE device_lease_id=?"
 TASK = "SELECT * FROM task_leases WHERE run_id=? ORDER BY attempt_no DESC LIMIT 1"
 GRANT = "SELECT * FROM grants WHERE grant_id=?"
-WARM = """SELECT d.* FROM device_leases d JOIN task_leases t USING(device_lease_id,generation)
+WARM = """SELECT d.*, json_extract(t.spec_json,'$.image_uuid') AS previous_image_uuid
+    FROM device_leases d JOIN task_leases t USING(device_lease_id,generation)
     WHERE d.grant_id=? AND d.reusable AND d.phase='active' AND NOT d.release_requested
     AND d.keep_warm_until>? AND d.stop_by>=? AND t.phase='ended' AND t.token_revoked
     AND t.task_result IN ('succeeded','stopped','failed')"""
@@ -171,15 +174,40 @@ def admit(
     return new
 
 
+def settle_expired_create(c: sqlite3.Connection, now: float, did: str) -> None:
+    # Release and the retry decision share a writer transaction. An observed
+    # allocation or an exhausted acquisition window always ends the run.
+    c.execute(
+        """UPDATE run_acquisitions SET state='waiting_capacity',active_task_lease_id=NULL,
+        next_attempt_at=?1,last_reason='CREATE_EXPIRED'
+        WHERE last_reason='CLEARING' AND NOT cancel_requested AND acquire_by>?1
+        AND active_task_lease_id IN (
+            SELECT t.task_lease_id FROM task_leases t JOIN device_leases d USING(device_lease_id)
+            WHERE d.device_lease_id=?2 AND t.generation=1 AND t.reason_code='CREATE_EXPIRED'
+            AND d.device_released AND d.creation_state='NEVER_CREATED')""",
+        (now, did),
+    )
+    c.execute(
+        """UPDATE run_acquisitions SET state='ended',next_attempt_at=NULL,last_reason='CREATE_EXPIRED'
+        WHERE last_reason='CLEARING' AND NOT cancel_requested AND active_task_lease_id IN (
+            SELECT task_lease_id FROM task_leases WHERE device_lease_id=? AND reason_code='CREATE_EXPIRED')""",
+        (did,),
+    )
+
+
 def retire_unstarted(c: sqlite3.Connection, now: float) -> None:
     # A committed release intent makes the pre-ensure CAS impossible. There
     # is no backend to contact, and both cost and retry quota return together.
-    c.execute(
+    retired = c.execute(
         """UPDATE device_leases SET creation_state='NEVER_CREATED',phase='released',
         device_released=1,released_at=? WHERE release_requested AND NOT device_released
-        AND NOT ensure_started AND creation_state='UNKNOWN' AND backend_ref IS NULL""",
+        AND NOT ensure_started AND creation_state='UNKNOWN' AND backend_ref IS NULL
+        RETURNING device_lease_id, release_reason""",
         (now,),
-    )
+    ).fetchall()
+    for did, reason in retired:
+        if reason == "CREATE_EXPIRED":
+            settle_expired_create(c, now, did)
 
 
 def retry_usage(c: sqlite3.Connection, root: str, current: str | None = None) -> int:
@@ -255,10 +283,7 @@ def policy(grant: Json | sqlite3.Row) -> GrantPolicy:
 
 
 def ranked(offer: Offer, needs: HardwareNeeds) -> Offer:
-    # Hardware tier dominates RAM, with a stable order for equal offers.
-    tiers = {"CPU": 0, "T4": 2, "L4": 3, "A100": 4, "G4": 5, "H100": 6}
-    tier = tiers.get(offer.hardware.upper(), 1)
-    rank = offer.speed_rank or tier * 10000 + min(offer.ram_gb, 9999)
+    rank = offer.speed_rank or default_speed_rank(offer.hardware, offer.ram_gb)
     warnings = offer.warnings
     if offer.disk_gb < 2 * needs.disk_gb:
         warnings = (*warnings, "DISK_HEADROOM_BELOW_2X")
@@ -722,6 +747,7 @@ class LocalMaster:
         prefer: str | None,
         sources: tuple[StorageService, ...],
         warm: bool,
+        task: TaskSpec | None = None,
     ) -> list[Offer]:
         limits = policy(grant)
         if prefer is None:
@@ -743,17 +769,38 @@ class LocalMaster:
         ]
         if allowed and not providers:
             raise NoCompatibleAccess("no common input and output access")
-        offers = [
-            ranked(o, needs)
-            for provider in providers
-            for o in self.compute[provider].offers(needs)
-            if o.provider_id == provider
-            and limits.permits(provider, o.hardware)
-            and (not warm or o.reusable)
-            and (not prefs or o.hardware in prefs)
-            and o.ram_gb >= needs.ram_gb
-            and o.disk_gb >= needs.disk_gb
-        ]
+        image_error: OrchError | None = None
+
+        def eligible(provider: str, o: Offer) -> bool:
+            nonlocal image_error
+            if not (
+                o.provider_id == provider
+                and limits.permits(provider, o.hardware)
+                and (not warm or o.reusable)
+                and (not prefs or o.hardware in prefs)
+                and o.ram_gb >= needs.ram_gb
+                and o.disk_gb >= needs.disk_gb
+            ):
+                return False
+            adapter = self.compute[provider]
+            if isinstance(adapter, AutoDLAdapter):
+                try:
+                    adapter.resolve_image(o.hardware, task)
+                except OrchError as exc:
+                    image_error = exc
+                    return False
+            return True
+
+        offers: list[Offer] = []
+        for provider in providers:
+            adapter = self.compute[provider]
+            if isinstance(adapter, AutoDLAdapter):
+                choices = adapter.offers(needs, eligible=partial(eligible, provider))
+            else:
+                choices = [o for o in adapter.offers(needs) if eligible(provider, o)]
+            offers.extend(ranked(o, needs) for o in choices)
+        if not offers and image_error:
+            raise image_error
         offers.sort(key=lambda o: (prefs.index(o.hardware) if prefs else 0, -o.speed_rank))
         if prefer == "cost":
             # Keep incomparable billing units in their original positions.
@@ -822,22 +869,6 @@ class LocalMaster:
                         continue
                     if explicit and row["device_lease_id"] != explicit:
                         continue
-                    if not explicit:
-                        prev_task = self.db.rows(
-                            "SELECT spec_json FROM task_leases WHERE device_lease_id=? AND generation=?",
-                            row["device_lease_id"],
-                            row["generation"],
-                        )
-                        if prev_task:
-                            default_img = getattr(self.compute[offer.provider_id], "image_uuid", None)
-                            prev_img = (
-                                json.loads(prev_task[0]["spec_json"]).get("image_uuid") or default_img
-                            )
-                            want_img = spec.image_uuid or default_img
-                            if (prev_img or want_img) and (prev_img or "").strip() != (
-                                want_img or ""
-                            ).strip():
-                                continue
                     if (
                         not explicit
                         and row["device_lease_id"] != reclaim
@@ -867,6 +898,22 @@ class LocalMaster:
                     ):
                         continue
                     did, gen = row["device_lease_id"], row["generation"]
+                    adapter = self.compute[offer.provider_id]
+                    if isinstance(adapter, AutoDLAdapter):
+                        try:
+                            image = adapter.resolve_image(offer.hardware, spec)
+                            adapter.warm_endpoint(did, gen, image.image_uuid)
+                        except OrchError:
+                            if explicit:
+                                raise
+                            continue
+                    else:
+                        default = getattr(adapter, "image_uuid", "") or ""
+                        previous = row["previous_image_uuid"] or default
+                        if previous.strip() != (spec.image_uuid or default).strip():
+                            if explicit:
+                                raise OrchError("warm device image_uuid mismatch")
+                            continue
                     # Provider I/O stays outside the write transaction. Fence the
                     # inspected generation again at the point of reservation.
                     try:
@@ -952,6 +999,7 @@ class LocalMaster:
             prefer if prefer is not None else spec.prefer,
             sources,
             spec.keep_warm_s > 0,
+            spec,
         )
         candidates = self._candidates(grant, spec, offers)
         eligible: list[Offer] = []
@@ -1067,6 +1115,7 @@ class LocalMaster:
             "auto_extend_lead_s",
             "image_uuid",
             "save_image_name",
+            "cuda_v_from",
         ):
             if fields[name] == getattr(TaskSpec, name):
                 del fields[name]
@@ -1309,6 +1358,7 @@ class LocalMaster:
             spec.prefer,
             self._sources(grant, files),
             bool(reuse_device or spec.keep_warm_s),
+            spec_for_round,
         )
         busy = any(device is None for _, _, device in json.loads(q["tried_json"]))
         rejected: BudgetExceeded | None = None
@@ -1483,7 +1533,7 @@ class LocalMaster:
                     c.execute(
                         """UPDATE device_leases SET generation=?,handoff_until=keep_warm_until,keep_warm_until=NULL,
                               health_checked_at=NULL,health_json=NULL,stop_by=?,worst_case_cost=worst_case_cost+?,
-                              phase='acquiring',create_by=? WHERE device_lease_id=?""",
+                              phase='acquiring',pending_verify_since=NULL,create_by=? WHERE device_lease_id=?""",
                         (gen, stop, extra, deadline, did),
                     )
                     if delta > 0:
@@ -1759,10 +1809,17 @@ class LocalMaster:
                 continue
             except (PendingVerify, OSError, subprocess.SubprocessError) as exc:
                 with self.db.transaction() as c:
-                    c.execute(
+                    entered = c.execute(
                         """UPDATE run_acquisitions SET state='pending_verify',last_reason='PENDING_VERIFY'
-                        WHERE active_task_lease_id=? AND state='acquiring'""",
+                        WHERE active_task_lease_id=? AND state='acquiring' AND NOT cancel_requested""",
                         (tid,),
+                    ).rowcount
+                    if not entered:
+                        return
+                    c.execute(
+                        """UPDATE device_leases SET pending_verify_since=? WHERE device_lease_id=?
+                        AND generation=? AND phase='acquiring' AND NOT release_requested""",
+                        (self.clock(), did, gen),
                     )
                 detail = redact(getattr(exc, "detail", "") or str(exc))[:512]
                 self.db.event(
@@ -2458,12 +2515,72 @@ class LocalMaster:
                 if not self._releasing[did]:
                     del self._releasing[did]
 
+    def _settle_image(self, d: sqlite3.Row) -> bool:
+        """Keep destruction fenced while one controller saves or recovers the image."""
+        did, gen = d["device_lease_id"], d["generation"]
+        provider = self.compute[d["provider_id"]]
+        locks = self.root / "image_locks"
+        locks.mkdir(exist_ok=True)
+        with (locks / did).open("a+b") as lock:
+            lock.seek(0)
+            try:
+                lock_agent(lock.fileno())
+            except OSError:
+                # Do not wait on the image worker. Another controller may
+                # stop GPU billing, but must leave the disk and lease intact.
+                power_off = getattr(provider, "power_off_for_image", None)
+                if callable(power_off):
+                    power_off(did, d["backend_ref"])
+                return False
+            with self.db.transaction() as c:
+                live = c.execute(DEV, (did,)).fetchone()
+                if live["generation"] != gen or live["device_released"]:
+                    return False
+                if not live["save_image_pending"]:
+                    return True
+                name = live["save_image_name"]
+                # An abandoned worker may have sent the save request. Never
+                # repeat a non-idempotent POST on recovery.
+                operation = "resume_image_save" if live["save_image_started"] else "save_image"
+                saver = getattr(provider, operation, None)
+                if not callable(saver):
+                    raise OrchError(f"Provider cannot {operation}")
+                c.execute(
+                    "UPDATE device_leases SET save_image_started=1 WHERE device_lease_id=?", (did,)
+                )
+            try:
+                uid = saver(did, name)
+                if not uid:
+                    raise OrchError("Image save returned no image UUID")
+                event, payload = "image_saved", {"image_name": name, "image_uuid": str(uid)}
+            except Exception as exc:  # noqa: BLE001 - record a definitive adapter failure before teardown
+                event, payload = (
+                    "image_save_failed",
+                    {"image_name": name, "error": redact(f"{type(exc).__name__}: {exc}")[:240]},
+                )
+            with self.db.transaction() as c:
+                c.execute(
+                    """INSERT INTO events(ts,grant_id,run_id,device_lease_id,task_lease_id,
+                    generation,event_type,payload_json)
+                    SELECT ?,grant_id,run_id,device_lease_id,task_lease_id,generation,?,?
+                    FROM task_leases WHERE device_lease_id=? AND generation=?""",
+                    (self.clock(), event, json.dumps(payload), did, gen),
+                )
+                c.execute(
+                    """UPDATE device_leases SET save_image_pending=0
+                    WHERE device_lease_id=? AND generation=?""",
+                    (did, gen),
+                )
+            return True
+
     def _confirm_release(self, d: sqlite3.Row, busy: bool) -> bool:
         did = d["device_lease_id"]
         started = monotonic()
         ids = {"device": did, "generation": d["generation"]}
         try:
             with self.diag.scope(**ids):
+                if d["save_image_pending"] and not self._settle_image(d):
+                    return False
                 proof = self.compute[d["provider_id"]].release(did, d["backend_ref"])
         except Exception:  # noqa: BLE001 - adapter failures leave release intent for retry
             self.diag.emit("release", "ERROR", error_code="IO", **ids)
@@ -2514,6 +2631,8 @@ class LocalMaster:
                     acquisition.expire(c, self.clock())
                 if changed and changed["release_reason"] == "BIND_FAILED":
                     acquisition.retry_binding(c, did, d["generation"], self.clock(), self.uniform)
+                if changed and changed["release_reason"] == "CREATE_EXPIRED":
+                    settle_expired_create(c, self.clock(), did)
                 if changed and changed["release_reason"] == "CAPACITY_UNAVAILABLE":
                     # Commit clearance and the durable cursor together. A successor
                     # can resume this round without repeating its rejected offers.
@@ -2684,121 +2803,89 @@ class LocalMaster:
     def finish(self, d: Json, state: str, now: float, *, heartbeat_cutoff: float | None = None) -> None:
         did, gen = d["device_lease_id"], d["generation"]
         health = None
-        save_img_name: str | None = None
-        last_task_row: Json | None = None
-        shielded = False
-        # A crash between the two transactions leaves the receipt in finalizing.
-        try:
-            while True:
-                with self.db.transaction() as c:
-                    t = c.execute(
-                        "SELECT * FROM task_leases WHERE device_lease_id=? AND generation=?",
-                        (did, gen),
-                    ).fetchone()
-                    d = dict(c.execute(DEV, (did,)).fetchone())
-                    if t["phase"] == "ended" or d["generation"] != gen or d["device_released"]:
+        while True:
+            with self.db.transaction() as c:
+                t = c.execute(
+                    "SELECT * FROM task_leases WHERE device_lease_id=? AND generation=?",
+                    (did, gen),
+                ).fetchone()
+                d = dict(c.execute(DEV, (did,)).fetchone())
+                if t["phase"] == "ended" or d["generation"] != gen or d["device_released"]:
+                    return
+                if (
+                    heartbeat_cutoff is not None
+                    and t["last_heartbeat_at"] is not None
+                    and t["last_heartbeat_at"] > heartbeat_cutoff
+                ):
+                    return
+                outputs = {
+                    (json.loads(a["meta_json"] or "{}").get("name") or artifact_name(a["uri"])): a[
+                        "artifact_ref"
+                    ]
+                    for a in c.execute(
+                        "SELECT * FROM artifacts WHERE producer_task_lease_id=? AND kind='output'",
+                        (t["task_lease_id"],),
+                    )
+                }
+                result, reason = classify(t, state, outputs)
+                grant = c.execute(GRANT, (d["grant_id"],)).fetchone()
+                spec_data = json.loads(t["spec_json"])
+                save_img_name = spec_data.get("save_image_name")
+                until = min(
+                    d["stop_by"],
+                    grant["expires_at"] or math.inf,
+                    d["keep_warm_until"] or now + spec_data["keep_warm_s"],
+                )
+                current = max(now, self.clock())
+                eligible = (
+                    result != "lost"
+                    and state == "finished"
+                    and not save_img_name
+                    and d["reusable"]
+                    and not d["release_requested"]
+                    and grant["status"] == "active"
+                    and policy(grant).allow_reuse
+                    and until > current
+                )
+                if eligible and health is None:
+                    c.execute(
+                        "UPDATE task_leases SET phase='finalizing' WHERE task_lease_id=?",
+                        (t["task_lease_id"],),
+                    )
+                else:
+                    retire_reason = retirement(health) if health and not health.healthy else None
+                    if health:
+                        self._record_health(c, did, health)
+                    if retire_reason == "DEVICE_UNHEALTHY" and reason == "EXIT_NONZERO":
+                        reason = retire_reason
+                    c.execute(
+                        """UPDATE task_leases SET phase='ended',task_result=?,reason_code=?,token_revoked=1,
+                        ended_at=?,log_gap=(receipt_ref IS NULL OR log_gap),outputs_json=? WHERE task_lease_id=?""",
+                        (result, reason, now, json.dumps(outputs), t["task_lease_id"]),
+                    )
+                    recovery.record(c, t, d, result, reason, current, retirement=retire_reason)
+                    if eligible and health and health.healthy:
+                        c.execute(
+                            "UPDATE device_leases SET phase='active',keep_warm_until=? WHERE device_lease_id=?",
+                            (until, did),
+                        )
+                        acquisition.wake_waiting(c, d["grant_id"], current)
                         return
+                    release_reason = retire_reason or reason or "COMPLETE"
                     if (
-                        heartbeat_cutoff is not None
-                        and t["last_heartbeat_at"] is not None
-                        and t["last_heartbeat_at"] > heartbeat_cutoff
+                        save_img_name
+                        and result == "succeeded"
+                        and callable(getattr(self.compute.get(d["provider_id"]), "save_image", None))
                     ):
-                        return
-                    outputs = {
-                        (json.loads(a["meta_json"] or "{}").get("name") or artifact_name(a["uri"])): a[
-                            "artifact_ref"
-                        ]
-                        for a in c.execute(
-                            "SELECT * FROM artifacts WHERE producer_task_lease_id=? AND kind='output'",
-                            (t["task_lease_id"],),
-                        )
-                    }
-                    result, reason = classify(t, state, outputs)
-                    grant = c.execute(GRANT, (d["grant_id"],)).fetchone()
-                    spec_data = json.loads(t["spec_json"])
-                    save_img_name = spec_data.get("save_image_name")
-                    last_task_row = dict(t)
-                    until = min(
-                        d["stop_by"],
-                        grant["expires_at"] or math.inf,
-                        d["keep_warm_until"] or now + spec_data["keep_warm_s"],
-                    )
-                    current = max(now, self.clock())
-                    eligible = (
-                        result != "lost"
-                        and state == "finished"
-                        and not save_img_name
-                        and d["reusable"]
-                        and not d["release_requested"]
-                        and grant["status"] == "active"
-                        and policy(grant).allow_reuse
-                        and until > current
-                    )
-                    if eligible and health is None:
+                        # Publish the disk protection and release intent together.
                         c.execute(
-                            "UPDATE task_leases SET phase='finalizing' WHERE task_lease_id=?",
-                            (t["task_lease_id"],),
+                            """UPDATE device_leases SET save_image_pending=1,save_image_name=?
+                            WHERE device_lease_id=? AND generation=?""",
+                            (save_img_name, did, gen),
                         )
-                    else:
-                        retire_reason = retirement(health) if health and not health.healthy else None
-                        if health:
-                            self._record_health(c, did, health)
-                        if retire_reason == "DEVICE_UNHEALTHY" and reason == "EXIT_NONZERO":
-                            reason = retire_reason
-                        c.execute(
-                            """UPDATE task_leases SET phase='ended',task_result=?,reason_code=?,token_revoked=1,
-                            ended_at=?,log_gap=(receipt_ref IS NULL OR log_gap),outputs_json=? WHERE task_lease_id=?""",
-                            (result, reason, now, json.dumps(outputs), t["task_lease_id"]),
-                        )
-                        recovery.record(c, t, d, result, reason, current, retirement=retire_reason)
-                        if eligible and health and health.healthy:
-                            c.execute(
-                                "UPDATE device_leases SET phase='active',keep_warm_until=? WHERE device_lease_id=?",
-                                (until, did),
-                            )
-                            acquisition.wake_waiting(c, d["grant_id"], current)
-                            return
-                        release_reason = retire_reason or reason or "COMPLETE"
-                        if (
-                            save_img_name
-                            and result == "succeeded"
-                            and callable(getattr(self.compute.get(d["provider_id"]), "save_image", None))
-                        ):
-                            with self._maintenance_lock:
-                                self._releasing[did] = self._releasing.get(did, 0) + 1
-                                shielded = True
-                        self._release_intent(c, c.execute(DEV, (did,)).fetchone(), release_reason)
-                        break
-                health = self._health(d, deep=result == "failed")
-            if (
-                save_img_name
-                and result == "succeeded"
-                and (saver := getattr(self.compute.get(d["provider_id"]), "save_image", None))
-                and callable(saver)
-            ):
-                event_row = last_task_row or d
-                try:
-                    saved_uuid = saver(did, str(save_img_name))
-                    self.db.event(
-                        "image_saved",
-                        event_row,
-                        image_uuid=str(saved_uuid),
-                        image_name=str(save_img_name),
-                    )
-                except Exception as exc:  # noqa: BLE001 - always proceed to release GPU
-                    self.db.event(
-                        "image_save_failed",
-                        event_row,
-                        image_name=str(save_img_name),
-                        error=redact(f"{type(exc).__name__}: {exc}")[:240],
-                    )
-        finally:
-            if shielded:
-                with self._maintenance_lock:
-                    if self._releasing.get(did, 0) <= 1:
-                        self._releasing.pop(did, None)
-                    else:
-                        self._releasing[did] -= 1
+                    self._release_intent(c, c.execute(DEV, (did,)).fetchone(), release_reason)
+                    break
+            health = self._health(d, deep=result == "failed")
         self.release(did, release_reason, gen)
 
     def _control(self, did: str, gen: int) -> None:
@@ -3002,18 +3089,17 @@ class LocalMaster:
                 verify_timeout = getattr(
                     self.compute.get(d["provider_id"]), "pending_verify_timeout_s", None
                 )
+                deadline = d["create_by"] + d["visibility_grace_s"]
                 if (
                     gen == 1
                     and d["creation_state"] == "UNKNOWN"
                     and verify_timeout is not None
-                    and now
-                    >= min(d["create_by"] + d["visibility_grace_s"], d["created_at"] + verify_timeout)
+                    and d["pending_verify_since"] is not None
                 ):
-                    reason = "CREATE_EXPIRED"
-                elif now < d["create_by"] + d["visibility_grace_s"]:
+                    deadline = min(deadline, d["pending_verify_since"] + verify_timeout)
+                if now < deadline:
                     return
-                else:
-                    reason = "CREATE_EXPIRED"
+                reason = "CREATE_EXPIRED"
             elif t["phase"] == "running":
                 if now - (t["last_heartbeat_at"] or t["started_at"] or t["created_at"]) < timeout:
                     return

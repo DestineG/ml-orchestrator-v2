@@ -100,7 +100,8 @@ class _FakeAutoDLAPI:
                 {"image_uuid": img_uuid, "name": (body or {}).get("image_name"), "status": "finished"}
             )
             return {"code": "Success", "data": {"image_uuid": img_uuid}, "msg": ""}
-        if path == "/api/v1/dev/image/private/list":
+        if path == "/api/v1/dev/instance/pro/image/private/list":
+            assert method == "POST"
             return {
                 "code": "Success",
                 "data": {"list": list(self.images), "page_index": 1, "max_page": 1},
@@ -214,15 +215,11 @@ def test_autodl_balance_offers_and_error_classification(tmp_path: Path) -> None:
 
 
 def test_autodl_create_tunnel_multigpu_image_override_and_two_stage_release(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     api = _FakeAutoDLAPI()
     tunnel_cmds: list[list[str]] = []
     terminated: list[int] = []
-    monkeypatch.setattr(
-        "ml_orch_v2.adapters.compute_autodl._terminate_pid",
-        lambda pid, birth=None: terminated.append(pid),
-    )
 
     def fake_runner(argv, *, input=None, timeout=None):
         return subprocess.CompletedProcess(argv, 0, "STARTED\n", "")
@@ -236,6 +233,8 @@ def test_autodl_create_tunnel_multigpu_image_override_and_two_stage_release(
         runner=fake_runner,
         api_client=api,
         tunnel_launcher=fake_tunnel,
+        process_birth=lambda pid: 123,
+        terminate_pid=lambda pid, birth: terminated.append(pid),
         shapes={"4090D-x4": ("4090D", 4, 240, 200, 8.8)},
         data_center_list=("westDC3",),
         release_mode="release",
@@ -310,7 +309,11 @@ def test_autodl_redteam_hardening_suite(
             uid = str((body or {}).get("instance_uuid") or "")
             api.instances[uid]["status"] = "shutdown"
             api.images.append(
-                {"image_uuid": "image-async01", "image_name": (body or {}).get("image_name")}
+                {
+                    "image_uuid": "image-async01",
+                    "image_name": (body or {}).get("image_name"),
+                    "status": "finished",
+                }
             )
             return {"code": "Success", "data": None, "msg": ""}
         return orig_call(method, path, body, timeout)
@@ -352,6 +355,8 @@ def test_autodl_redteam_hardening_suite(
         ),
         api_client=api_stop,
         tunnel_launcher=lambda cmd: _FakeProc(pid=51515),  # type: ignore[arg-type,return-value]
+        process_birth=lambda pid: 456,
+        terminate_pid=lambda pid, birth: None,
         release_mode="stop",
     )
     m = LocalMaster(tmp_path / "state_stop", compute={"autodl": ad_stop})
@@ -406,7 +411,7 @@ def test_autodl_redteam_hardening_suite(
     slot_dir = tmp_path / "s_iso" / "dtamper" / "1"
     slot_dir.mkdir(parents=True)
     (slot_dir / "instance_uuid").write_text("pro-manual999", encoding="utf-8")
-    assert ad_iso.release("dtamper").clean is True
+    assert ad_iso.release("dtamper").clean is False
     assert "pro-manual999" in api_iso.instances
     assert api_iso.instances["pro-manual999"]["status"] == "running"
 
@@ -469,6 +474,8 @@ def test_autodl_save_image_sequence_and_non_orch_isolation(tmp_path: Path) -> No
     img_uuid = ad.save_image("d9", "my-env-v1")
     assert img_uuid == "image-saved0001"
     assert ad.list_private_images()[0]["image_uuid"] == "image-saved0001"
+    assert api.calls[-1][:2] == ("POST", "/api/v1/dev/instance/pro/image/private/list")
+    assert not any(path == "/api/v1/dev/image/private/list" for _, path, _ in api.calls)
 
     # Releasing d9 destroys ONLY orch-d9 and leaves pro-manual001 untouched!
     assert ad.release("d9").clean is True

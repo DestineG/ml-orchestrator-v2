@@ -336,6 +336,9 @@ def test_auto_off_hash_matches_previous_default(tmp_path):
         "auto_extend_s",
         "auto_extend_max_s",
         "auto_extend_lead_s",
+        "image_uuid",
+        "save_image_name",
+        "cuda_v_from",
     ):
         fields.pop(name)
     fields["needs"].pop("fallback_stages", None)

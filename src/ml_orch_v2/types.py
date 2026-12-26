@@ -99,6 +99,12 @@ class HealthResult:
     checked_at: float | None = None
 
 
+class BootstrapFailed(OrchError):
+    """A known instance failed to start its supervisor and needs immediate teardown."""
+
+    code = "BOOTSTRAP_FAILED"
+
+
 class PendingVerify(OrchError):
     code = "PENDING_VERIFY"
 
@@ -152,6 +158,11 @@ class Budget:
 def check_timeout(seconds: float) -> None:
     if type(seconds) not in (int, float) or not 0 <= seconds < float("inf"):
         raise OrchError("invalid acquisition timeout")
+
+
+def _check_cuda(value: object) -> None:
+    if value is not None and (type(value) is not int or value <= 0):
+        raise OrchError("cuda_v_from must be a positive integer (e.g. 128 for CUDA 12.8)")
 
 
 type HardwareList = tuple[str, ...] | list[str]
@@ -325,8 +336,10 @@ class TaskSpec:
     auto_extend_lead_s: float = 300.0
     image_uuid: str | None = None
     save_image_name: str | None = None
+    cuda_v_from: int | None = None
 
     def __post_init__(self) -> None:
+        _check_cuda(self.cuda_v_from)
         if self.image_uuid is not None and (
             not isinstance(self.image_uuid, str) or not self.image_uuid.strip()
         ):
@@ -381,6 +394,7 @@ class TaskSpec:
 
     @staticmethod
     def validate_fields(data: Json) -> None:
+        _check_cuda(data.get("cuda_v_from"))
         for field_name in ("command", "inputs", "required_outputs", "input_roots", "deps"):
             args = data.get(field_name, ())
             if not isinstance(args, (list, tuple)) or not all(isinstance(a, str) for a in args):
@@ -435,6 +449,28 @@ class TaskSpec:
             raw_needs["fallback_stages"] = tuple(parsed_stages)
         values["needs"] = HardwareNeeds(**raw_needs)
         return cls(**values)
+
+
+_SPEED_TIERS = {
+    "CPU": 0,
+    "T4": 2,
+    "L4": 3,
+    "A100": 4,
+    "G4": 5,
+    "H100": 6,
+    "3090-48G": 2,
+    "4080S-32G": 3,
+    "4090D": 3,
+    "4090-48G": 4,
+    "5090-32G": 5,
+    "PRO6000": 6,
+    "H800": 7,
+}
+
+
+def default_speed_rank(hardware: str, ram_gb: float) -> float:
+    # Hardware tier dominates RAM, with stable ordering for equal offers.
+    return _SPEED_TIERS.get(hardware.upper(), 1) * 10000 + min(ram_gb, 9999)
 
 
 @dataclass(frozen=True)

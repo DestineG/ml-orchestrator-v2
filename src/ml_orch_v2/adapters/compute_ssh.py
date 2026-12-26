@@ -137,12 +137,10 @@ class SSHAdapter(DetachedLease):
                 if (slot.parent / "release").exists():
                     raise CapacityUnavailable("released")
                 write_marker(owner, spec.fence)
-            try:
-                self.start(slot, spec, stop_by, self.gpus, create_by=create_by)
-            finally:
-                with slot_lock(slot.parent):
-                    if not (slot.parent / "release").exists():
-                        mark(slot, did)
+            self.start(slot, spec, stop_by, self.gpus, create_by=create_by)
+            with slot_lock(slot.parent):
+                if not (slot.parent / "release").exists():
+                    mark(slot, did)
         return EnsureResult(did, self.offer)
 
     def inspect(self, device_lease_id: str | None = None) -> list[InspectResult]:
@@ -174,11 +172,19 @@ class SSHAdapter(DetachedLease):
                 return ReleaseResult(
                     True, never_created=not backend_ref and (d / "1" / "rejected").exists()
                 )
-        # Validate the group leader's cwd before signalling. Keep a tombstone
-        # outside the generation workspaces to fence a late bootstrap.
-        cleanup = f"""import os,signal,time,shutil
+        cleanup_lease(self.runner, self.ssh, self.host, self.remote, d.name)
+        with slot_lock(self.root):
+            (d / "released").touch()
+            if owner.exists() and owner.read_text() == epoch:
+                owner.unlink()
+        return ReleaseResult(True)
+
+
+def cleanup_lease(runner: Runner, ssh: list[str], host: str, remote: RemoteConfig, did: str) -> None:
+    """Fence a late bootstrap, validate process groups, and remove only this lease's slots."""
+    cleanup = f"""import os,signal,time,shutil
 from pathlib import Path
-root=Path({self.remote.remote_root!r}).expanduser().resolve()/{d.name!r}
+root=Path({remote.remote_root!r}).expanduser().resolve()/{did!r}
 root.mkdir(parents=True,exist_ok=True)
 (root/'release').touch()
 for slot in root.iterdir():
@@ -213,25 +219,12 @@ for slot in root.iterdir():
 cache=root/'_cache'
 if cache.is_dir() and not cache.is_symlink() and cache.resolve() == cache: shutil.rmtree(cache)
 """
-        checked(
-            invoke(
-                "ssh",
-                self.runner,
-                [
-                    *self.ssh,
-                    *self.remote.keepalive(),
-                    "--",
-                    self.host,
-                    shlex.quote(self.remote.python),
-                    "-I",
-                    "-",
-                ],
-                input=cleanup,
-                timeout=self.control_timeout_s,
-            )
+    checked(
+        invoke(
+            "ssh",
+            runner,
+            [*ssh, *remote.keepalive(), "--", host, shlex.quote(remote.python), "-I", "-"],
+            input=cleanup,
+            timeout=remote.control_timeout_s,
         )
-        with slot_lock(self.root):
-            (d / "released").touch()
-            if owner.exists() and owner.read_text() == epoch:
-                owner.unlink()
-        return ReleaseResult(True)
+    )

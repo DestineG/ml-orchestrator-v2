@@ -40,7 +40,8 @@ def test_10_cold_start_ssh_retries_past_47s_within_startup_timeout(tmp_path: Pat
                 now[0] += 10.0
                 return subprocess.CompletedProcess(cmd, 255, "", "Connection refused")
             return subprocess.CompletedProcess(cmd, 0, "OK\n", "")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
+        assert cmd[:2] == ["colab", "sessions"]
+        return subprocess.CompletedProcess(cmd, 0, "orch-d1", "")
 
     adapter = ColabAdapter(
         root=tmp_path,

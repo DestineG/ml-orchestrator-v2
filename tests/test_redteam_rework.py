@@ -4,7 +4,6 @@ import ctypes
 import hashlib
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -15,6 +14,7 @@ from threading import Barrier, Event
 from types import SimpleNamespace
 
 import pytest
+from remote_runtime import interpreter, remote_script
 from test_e2e_chaos_stress import publish, until
 from test_milestone_b import cache, item_for
 from test_milestone_c import SPEC, end, setup
@@ -382,14 +382,12 @@ def test_ssh_revoked_before_retry_without_cleanup_marker(tmp_path, monkeypatch):
 
 
 def test_real_flock_hides_incomplete_launch(tmp_path):
-    python = [sys.executable] if os.name != "nt" else ["wsl.exe", "-d", "Ubuntu", "--", "python3"]
-    if not shutil.which(python[0]):
-        pytest.skip("requires POSIX or WSL")
+    python = interpreter(tmp_path)
 
     def runner(argv, *, input, timeout):
         return subprocess.run(
             [*python, "-I", "-"],
-            input=input,
+            input=remote_script(python, input),
             text=True,
             cwd=tmp_path,
             timeout=timeout,
@@ -415,7 +413,7 @@ print('locked',flush=True)
 sys.stdin.readline()
 """
     with subprocess.Popen(
-        [*python, "-I", "-c", source],
+        [*python, "-I", "-c", remote_script(python, source)],
         cwd=tmp_path,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -578,19 +576,17 @@ def test_sparse_44gb_metadata_fast_path(tmp_path, monkeypatch):
 
 
 def test_posix_cache_pre_cleanup_rejects_restored_mode_and_mtime(tmp_path):
-    python = [sys.executable] if os.name != "nt" else ["wsl.exe", "-d", "Ubuntu", "--", "python3"]
-    if not shutil.which(python[0]):
-        pytest.skip("requires POSIX or WSL")
-    # Run the actual standalone module under Linux so that chmod and unlink update ctime.
+    python = interpreter(tmp_path)
+    # Run the standalone module with real POSIX ctime or NT ChangeTime.
     from pathlib import Path
 
     source = Path(agent.__file__).read_text(encoding="utf8")
     program = (
-        f"__name__='cache_test'\n{source}"
+        f"__name__='cache_test'\nexec(compile({source!r}, 'node_agent.py', 'exec'))\n"
         + """
 import tempfile
-with tempfile.TemporaryDirectory() as name:
-    root=Path(name)
+with tempfile.TemporaryDirectory(dir=".") as name:
+    root=Path(name).resolve()
     config={"task":{},"offer":{"reusable":True}}
     obj=InputCache(root/"1",config)
     data=b"original"
@@ -607,7 +603,7 @@ with tempfile.TemporaryDirectory() as name:
     os.utime(out,ns=(saved.st_atime_ns,saved.st_mtime_ns))
     out.chmod(0o444)
     obj.before_cleanup()
-    out.unlink()
+    discard(out)
     obj.prune(final=True)
     assert key not in json.loads(obj.sidecar.read_text())
     InputCache(root/"2",config).stage({"driver":"posix"},item,out,1)

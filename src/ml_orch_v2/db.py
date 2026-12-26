@@ -53,6 +53,10 @@ CREATE TABLE IF NOT EXISTS device_leases (
     create_by           REAL NOT NULL,
     stop_by             REAL NOT NULL,
     visibility_grace_s  REAL NOT NULL DEFAULT 120.0,
+    pending_verify_since REAL,
+    save_image_pending  INTEGER NOT NULL DEFAULT 0 CHECK(save_image_pending IN (0,1)),
+    save_image_name     TEXT,
+    save_image_started  INTEGER NOT NULL DEFAULT 0 CHECK(save_image_started IN (0,1)),
     keep_warm_until     REAL,
     last_seen_at        REAL,
     created_at          REAL NOT NULL,
@@ -171,12 +175,20 @@ CREATE TABLE IF NOT EXISTS recovery_claims (
 -- All terminal paths (including stop, release and receipt recovery) share this fence.
 DROP TRIGGER IF EXISTS acquisition_phase;
 DROP TRIGGER IF EXISTS acquisition_phase_v2;
-CREATE TRIGGER IF NOT EXISTS acquisition_phase_v3 AFTER UPDATE OF phase ON task_leases
+DROP TRIGGER IF EXISTS acquisition_phase_v3;
+CREATE TRIGGER acquisition_phase_v3 AFTER UPDATE OF phase ON task_leases
 WHEN NEW.phase IN ('running','ended') AND NEW.reason_code IS NOT 'HANDOFF_UNSTARTED'
 BEGIN
+    -- The attempt has ended. A cold create timeout is only final once
+    -- release proves whether the provider allocated a device.
+    UPDATE run_acquisitions SET last_reason='CLEARING'
+    WHERE NEW.reason_code='CREATE_EXPIRED' AND NEW.generation=1
+    AND state IN ('acquiring','pending_verify') AND NOT cancel_requested
+    AND active_task_lease_id=NEW.task_lease_id AND acquire_by>NEW.ended_at;
     UPDATE run_acquisitions SET state=NEW.phase, last_reason=NEW.reason_code
     WHERE active_task_lease_id=NEW.task_lease_id AND NOT cancel_requested
-    AND NOT ((NEW.reason_code IS 'CAPACITY_UNAVAILABLE' OR NEW.reason_code IS 'BIND_FAILED')
+    AND NOT ((NEW.reason_code IS 'CAPACITY_UNAVAILABLE' OR NEW.reason_code IS 'BIND_FAILED'
+              OR NEW.reason_code IS 'CREATE_EXPIRED')
              AND last_reason IS 'CLEARING');
 END;
 
@@ -269,6 +281,10 @@ class Database:
                 ("health_json", "TEXT"),
                 ("health_checked_at", "REAL"),
                 ("handoff_until", "REAL"),
+                ("pending_verify_since", "REAL"),
+                ("save_image_pending", "INTEGER NOT NULL DEFAULT 0 CHECK(save_image_pending IN (0,1))"),
+                ("save_image_name", "TEXT"),
+                ("save_image_started", "INTEGER NOT NULL DEFAULT 0 CHECK(save_image_started IN (0,1))"),
                 ("release_rev", "INTEGER NOT NULL DEFAULT 0"),
                 ("cleanup_pending", "INTEGER NOT NULL DEFAULT 0"),
             ):

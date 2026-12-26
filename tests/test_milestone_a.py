@@ -1,8 +1,6 @@
 """Device health, lost launch ACKs and generation fences."""
 
 import json
-import os
-import shutil
 import subprocess
 import sys
 import time
@@ -11,6 +9,7 @@ from dataclasses import replace
 from threading import Event
 
 import pytest
+from remote_runtime import interpreter, native_windows, remote_script
 from test_acquire_backoff import Clock
 from test_astra_regressions import CapturingCloud
 from test_e2e_chaos_stress import publish, until
@@ -192,10 +191,7 @@ def test_ssh_retry_gate(tmp_path, monkeypatch):
 
 
 def test_linux_bootstrap_replay_and_dead_fence(tmp_path, monkeypatch):
-    # Execute the actual POSIX program, including flock, supervisor and trainer.
-    python = [sys.executable] if os.name != "nt" else ["wsl.exe", "-d", "Ubuntu", "--", "python3"]
-    if not shutil.which(python[0]):
-        pytest.skip("requires POSIX or WSL")
+    python = interpreter(tmp_path)
 
     def linux(source):
         return subprocess.run(
@@ -203,15 +199,18 @@ def test_linux_bootstrap_replay_and_dead_fence(tmp_path, monkeypatch):
             cwd=tmp_path,
             check=False,
             errors="replace",
-            input=source,
+            input=remote_script(python, source),
             text=True,
             capture_output=True,
             timeout=30,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
 
-    root = linux("import os;print(os.getcwd())").stdout.strip()
-    assert root.startswith("/")
+    root = linux("from pathlib import Path;print(Path.cwd().as_posix())").stdout.strip()
+    if native_windows(python):
+        assert root == tmp_path.as_posix()
+    else:
+        assert root.startswith("/")
     calls = []
 
     def runner(argv, *, input, timeout):
@@ -235,7 +234,7 @@ def test_linux_bootstrap_replay_and_dead_fence(tmp_path, monkeypatch):
         fence="d1:2:t",
         task=TaskSpec(
             (
-                "python3",
+                sys.executable if native_windows(python) else "python3",
                 "-c",
                 f"from pathlib import Path; p=Path('{root}/calls'); p.write_text(p.read_text()+'x' if p.exists() else 'x')",
             )

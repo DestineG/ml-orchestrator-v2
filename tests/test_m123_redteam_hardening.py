@@ -192,6 +192,8 @@ def test_p1_3_cold_start_retries_timeout_error(tmp_path: Path, monkeypatch) -> N
 
     def runner(cmd: list[str], *, input: str | None = None, timeout: float | None = None):
         nonlocal calls
+        if cmd[:2] == ["colab", "sessions"]:
+            return subprocess.CompletedProcess(cmd, 0, "orch-d1", "")
         calls += 1
         if calls == 1:
             now[0] += 10.0

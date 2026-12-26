@@ -156,16 +156,16 @@ def test_p0_3_anon_baseline_diff_clean_503_fast_path_and_proxy_guard(tmp_path: P
     with pytest.raises(CapacityBusy):
         adapter.ensure("d1", _spec_for(offer), time.time() + 60, time.time() + 300)
 
-    # Clean 503 fast path: release() issues 0 subprocess calls (skips stop/sessions/usage)!
+    # Recheck inventory for late creation, but still skip stop/usage.
     calls_before_release = len(calls)
     rel = adapter.release("d1")
     assert rel.clean is True
     assert rel.never_created is True
     assert rel.balance == 120.5
-    assert len(calls) == calls_before_release
+    assert calls[calls_before_release:] == [["colab", "sessions"]]
 
     # ProxyCommand guard: send_control refuses SSH when session was recently seen absent.
-    with pytest.raises(OSError, match="refusing SSH proxy-mode"):
+    with pytest.raises(OSError, match="lease cancelled"):
         adapter.send_control("d1", 1, {"stop": True})
 
 
