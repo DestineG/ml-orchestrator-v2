@@ -155,13 +155,30 @@ def offers_for(
         return True
 
     offers: list[Offer] = []
+    wallet_bounds: dict[tuple[str, str], float | None] = {}
     for provider in providers:
         adapter = compute[provider]
         if isinstance(adapter, AutoDLAdapter):
-            choices = adapter.offers(needs, eligible=partial(eligible, provider))
+            raw_choices = adapter.offers(needs, eligible=partial(eligible, provider))
+            choices = raw_choices
         else:
-            choices = [o for o in adapter.offers(needs) if eligible(provider, o)]
+            raw_choices = adapter.offers(needs)
+            choices = [o for o in raw_choices if eligible(provider, o)]
+        for o in raw_choices:
+            wkey = (o.billing_unit, o.billing_account_id or o.provider_id)
+            cur = wallet_bounds.get(wkey, o.account_balance)
+            wallet_bounds[wkey] = (
+                None if cur is None or o.account_balance is None else min(cur, o.account_balance)
+            )
         offers.extend(ranked(o, needs) for o in choices)
+    if wallet_bounds:
+        offers = [
+            replace(
+                o,
+                account_balance=wallet_bounds[(o.billing_unit, o.billing_account_id or o.provider_id)],
+            )
+            for o in offers
+        ]
     if not offers and image_error:
         raise image_error
     offers.sort(key=lambda o: (prefs.index(o.hardware) if prefs else 0, -o.speed_rank))

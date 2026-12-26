@@ -1181,19 +1181,22 @@ class AutoDLAdapter(DetachedLease):
                     # running GPU endpoint is observed. Release may race this wait.
                     write_marker(slot / "external_boot", uid)
                     return installed
-                write_marker(slot / "instance_uuid", uid)
                 if status in STOPPED_STATUSES:
                     remaining = deadline - time.time()
                     if remaining <= 0:
                         raise CapacityUnavailable("deadline expired before AutoDL power_on")
-                    # Visibility of this POST can outlive the claim and even stop_by.
+                    # Persist powering_on BEFORE instance_uuid so a crash prior to
+                    # power_on never masquerades as an adopted GPU instance.
                     write_marker(slot / "powering_on", str(time.time() + self.pending_verify_timeout_s))
+                    write_marker(slot / "instance_uuid", uid)
                     self._api(
                         "POST",
                         "/api/v1/dev/instance/pro/power_on",
                         {"instance_uuid": uid, "payload": "gpu"},
                         timeout=min(self.control_timeout_s, remaining),
                     )
+                else:
+                    write_marker(slot / "instance_uuid", uid)
                 return installed
             except (OSError, OrchError) as exc:
                 if isinstance(exc, OSError) and (slot / "powering_on").exists():
@@ -1510,21 +1513,24 @@ class AutoDLAdapter(DetachedLease):
             STOPPED_STATUSES if self.release_mode == "stop" else frozenset()
         )
         # Bind unambiguous names before startup filters, wallet or SSH probes.
-        # Even a booting VM may disappear before the next controller runs.
+        # Even a booting or already-gone VM may disappear before the next controller runs.
         named: dict[str, list[str]] = {}
+        all_named: dict[str, list[str]] = {}
         incomplete = False
         for row in remote_rows:
             uid = _row_uuid(row)
-            if (
-                uid in self.ignore_instance_uuids
-                or str(row.get("status") or "").lower() in GONE_STATUSES
-            ):
+            if uid in self.ignore_instance_uuids:
                 continue
+            row_status = str(row.get("status") or "").lower()
             if not _row_name(row).strip():
-                incomplete = True
+                if row_status not in GONE_STATUSES:
+                    incomplete = True
             elif _is_managed_row(row, device_lease_id):
-                named.setdefault(_row_name(row)[5:], []).append(uid)
-        for did, refs in named.items():
+                did_key = _row_name(row)[5:]
+                all_named.setdefault(did_key, []).append(uid)
+                if row_status not in GONE_STATUSES:
+                    named.setdefault(did_key, []).append(uid)
+        for did, refs in all_named.items():
             if incomplete or len(refs) != 1:
                 continue
             d = lease(self.root, did)
@@ -1644,6 +1650,9 @@ class AutoDLAdapter(DetachedLease):
         claims = self._image_claims(directory)
         image_uuid = image_uuid or claims.get(did, {}).get("image_uuid", "")
         others = {claim.get("image_uuid", "") for owner, claim in claims.items() if owner != did}
+        other_unresolved = any(
+            not claim.get("image_uuid") for owner, claim in claims.items() if owner != did
+        )
         # With two unresolved requests a new name alone proves neither owner.
         if image_uuid in others:
             return None, None
@@ -1655,6 +1664,7 @@ class AutoDLAdapter(DetachedLease):
                 return uid, str(img.get("status") or "").lower()
             if (
                 not image_uuid
+                and not other_unresolved
                 and uid
                 and uid not in before_uuids
                 and uid not in others
@@ -1734,8 +1744,6 @@ class AutoDLAdapter(DetachedLease):
             directory = self._image_name_lock(clean_name)
             with slot_lock(directory, timeout=max(0.0, save_deadline - time.time())):
                 claims = self._image_claims(directory)
-                now = time.time()
-                claims = {k: v for k, v in claims.items() if v.get("image_uuid") or v["deadline"] > now}
                 intent: Json = {
                     "instance_uuid": instance_uuid,
                     "image_uuid": "",
@@ -2027,11 +2035,12 @@ class AutoDLAdapter(DetachedLease):
             rejected.unlink(missing_ok=True)
             (d / "released").unlink(missing_ok=True)
         proof = self._observe_instance(d, backend_ref, inventory=inventory)
-        if proof.state == "UNKNOWN":
-            return ReleaseResult(False, warning=proof.warning)
-        # Even a tombstone can be the only surviving proof of a late create.
+        # Persist unambiguous discovered UUIDs even if status is still UNKNOWN,
+        # so a later namesake cannot substitute if this instance disappears.
         if proof.uid and not recorded:
             self._remember_uuid(d, proof.uid)
+        if proof.state == "UNKNOWN":
+            return ReleaseResult(False, warning=proof.warning)
         if proof.state == "ABSENT":
             if self.pinned_instance_uuid:
                 return ReleaseResult(False, warning="AutoDL pinned instance missing")

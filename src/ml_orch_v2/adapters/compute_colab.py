@@ -746,15 +746,23 @@ class ColabAdapter(DetachedLease):
         )
         if confirmed:
             observed.touch()
-        # Even an in-flight new can have a visible VM before the creator has
-        # written any outcome marker. Stop may erase the only evidence.
-        before = self.sessions()
-        if did in before:
-            confirmed = True
-            observed.touch()
-            endpoints.update(p.read_text() for p in d.glob("*/endpoint"))
         uncertain = (first / "uncertain").exists()
         baseline = self._baseline(first)
+        # Even an in-flight new can have a visible VM before the creator has
+        # written any outcome marker. Stop may erase the only evidence.
+        # If pre-stop inventory fails, still attempt named stop before verifying.
+        before: set[str] | None = None
+        try:
+            before = self.sessions()
+        except (OSError, subprocess.SubprocessError):
+            before = None
+        if before is not None:
+            if did in before:
+                confirmed = True
+                observed.touch()
+                endpoints.update(p.read_text() for p in d.glob("*/endpoint"))
+            elif baseline is not None and ({s[1:] for s in before if s.startswith("?")} - baseline):
+                observed.touch()
         # A crash after preflight can leave a baseline without an uncertain marker.
         expired = (
             not starting
@@ -762,7 +770,8 @@ class ColabAdapter(DetachedLease):
             and (baseline is not None or (uncertain and (first / "pending").exists()))
         )
         if (
-            rejected.exists()
+            before is not None
+            and rejected.exists()
             and not uncertain
             and not starting
             and not any(pending(s) for s in known)

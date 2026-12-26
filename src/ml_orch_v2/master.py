@@ -603,6 +603,9 @@ class LocalMaster:
                                 self.release(did, reason, gen)
                             except StaleLease:
                                 pass
+                            cache = getattr(adapter, "_balance_cache", None)
+                            if isinstance(cache, tuple) and cache:
+                                observe_balance(offer, cache[0])
         if explicit and not result:
             raise StaleLease()
         if not explicit and spec.reuse_policy != "require":

@@ -156,7 +156,14 @@ class SSHAdapter(DetachedLease):
                 state = "unknown"
             else:
                 # A bootstrap ACK can be lost even though the agent started.
-                state = self.state(slot)
+                # If a concurrent release cancelled this slot mid-probe, skip it
+                # so sibling lost-ACK leases can still be adopted.
+                try:
+                    state = self.state(slot)
+                except OSError:
+                    if (slot.parent / "release").exists():
+                        continue
+                    raise
                 if not active and state in ("running", "finished"):
                     with slot_lock(slot.parent):
                         if not (slot.parent / "release").exists():
