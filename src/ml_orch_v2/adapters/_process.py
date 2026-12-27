@@ -7,7 +7,9 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from contextlib import suppress
+from functools import partial
 from pathlib import Path
 
 
@@ -101,7 +103,7 @@ def terminate_pid(pid: int, expected_birth: int | None = None, *, grace_s: float
             os.close(fd)
 
 
-def _start_control_job(proc: subprocess.Popen[bytes]) -> ctypes.c_void_p:
+def _start_control_job(proc: subprocess.Popen[bytes]) -> tuple[ctypes.c_void_p, Callable[[], int]]:
     """The Windows child is still suspended, so descendants cannot escape assignment."""
     if sys.platform != "win32":
         raise OSError("Windows only")
@@ -119,13 +121,12 @@ def _start_control_job(proc: subprocess.Popen[bytes]) -> ctypes.c_void_p:
             raise OSError("job configuration failed")
         if not kernel.AssignProcessToJobObject(job, handle):
             raise OSError("job assignment failed")
-        # Popen closes the initial thread handle, but retains the process handle.
-        if ctypes.WinDLL("ntdll").NtResumeProcess(handle) != 0:
-            raise OSError("job resume failed")
+        # Popen retains only the process handle. Resolve the resume API here,
+        # while even a missing DLL or entry point is a definite setup failure.
+        return job, partial(ctypes.WinDLL("ntdll").NtResumeProcess, handle)
     except BaseException:
         kernel.CloseHandle(job)
         raise
-    return job
 
 
 def _abort_control(proc: subprocess.Popen[bytes], job: ctypes.c_void_p | None) -> None:
@@ -144,7 +145,7 @@ def _abort_control(proc: subprocess.Popen[bytes], job: ctypes.c_void_p | None) -
 
 
 class ControlNotStarted(OSError):
-    """The OS rejected creation of the local command before it could issue a request."""
+    """The local command could not run and therefore could not issue a request."""
 
 
 def run_control(argv: list[str], *, timeout: float | None) -> subprocess.CompletedProcess[str]:
@@ -166,9 +167,14 @@ def run_control(argv: list[str], *, timeout: float | None) -> subprocess.Complet
     except (OSError, ValueError):
         raise ControlNotStarted("SSH lifecycle command could not start") from None
     job = None
+    suspended = sys.platform == "win32"
     try:
-        if sys.platform == "win32":
-            job = _start_control_job(proc)
+        if suspended:
+            job, resume = _start_control_job(proc)
+            # Once the call begins, even an exception cannot prove non-execution.
+            suspended = False
+            if resume() != 0:
+                raise OSError("job resume failed")
         remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
         stdout, _ = proc.communicate(timeout=remaining)
         if sys.platform != "win32" and proc.returncode:
@@ -176,11 +182,13 @@ def run_control(argv: list[str], *, timeout: float | None) -> subprocess.Complet
             with suppress(ProcessLookupError, PermissionError):
                 os.killpg(proc.pid, signal.SIGKILL)
         return subprocess.CompletedProcess(argv, proc.returncode, stdout.decode("utf-8", "replace"), "")
-    except BaseException:
+    except BaseException as exc:
         _abort_control(proc, job)
+        if suspended and isinstance(exc, Exception):
+            raise ControlNotStarted("SSH lifecycle command could not start") from None
         raise
     finally:
-        if job:
+        if sys.platform == "win32" and job:
             ctypes.windll.kernel32.CloseHandle(job)
             # Windows communicate() owns a pipe reader thread. Let it close
             # stdout itself rather than block indefinitely on its buffer lock.

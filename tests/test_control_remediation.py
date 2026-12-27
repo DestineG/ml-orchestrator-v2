@@ -127,10 +127,15 @@ def test_ssh_inspection_respects_pending_rejected_and_release(tmp_path: Path) ->
         (slot.parent / "policy.json").write_text(backend._policy)
         (slot / "pending").write_text(str(time.time() + 60 if did == "pending" else 0))
     (tmp_path / "rejected/1/rejected").touch()
-    assert not backend.inspect("pending") and not backend.inspect("rejected")
+    owner = tmp_path / "owner"
+    for did in ("pending", "rejected"):
+        owner.write_text(f"{did}:1:t")
+        assert not backend.inspect(did)
     assert not probes
+    owner.write_text("expired:1:t")
     assert backend.inspect("expired")[0].state == "finished"
     assert (tmp_path / "expired/1/active").read_text() == "expired"
+    owner.write_text("racing:1:t")
     backend.inspect("racing")
     assert len(probes) == 2 and not (tmp_path / "racing/1/active").exists()
 

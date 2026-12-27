@@ -34,6 +34,7 @@ from ..types import (
     ReleaseResult,
     TaskSpec,
     default_speed_rank,
+    validate_billing_account_id,
 )
 from . import _process, health
 from ._transport import (
@@ -186,6 +187,7 @@ class AutoDLAdapter(DetachedLease):
         self.ssh_args = tuple(ssh_args)
         self.provider_id = provider_id
         self.reusable = reusable
+        validate_billing_account_id(billing_account_id)
         self.billing_account_id = billing_account_id
         self.capabilities = ComputeCapabilities(
             frozenset(protocols),

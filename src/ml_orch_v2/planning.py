@@ -8,8 +8,10 @@ from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from functools import partial
+from string import whitespace
 
 from .adapters.compute_autodl import AutoDLAdapter
+from .adapters.remote import validate_number
 from .db import Database
 from .protocols import ComputeAdapter, StorageService
 from .types import (
@@ -35,11 +37,18 @@ WARM = """SELECT d.*, json_extract(t.spec_json,'$.image_uuid') AS previous_image
     AND t.task_result IN ('succeeded','stopped','failed')"""
 type Candidate = tuple[Offer, str | None, int | None]
 type Wallet = tuple[str, str]
-_ACCOUNT = "coalesce(nullif(json_extract(spec_requested_json,'$.billing_account_id'),''),provider_id)"
+# Legacy rows may contain a boolean or number. SQLite extracts JSON booleans
+# as integers, so check the original type before using the value as a key.
+_ACCOUNT = f"""CASE WHEN json_type(spec_requested_json,'$.billing_account_id') = 'text'
+    AND trim(json_extract(spec_requested_json,'$.billing_account_id'),'{whitespace}') != ''
+    THEN json_extract(spec_requested_json,'$.billing_account_id') ELSE provider_id END"""
 
 
 def wallet(offer: Offer) -> Wallet:
-    return offer.billing_unit, offer.billing_account_id or offer.provider_id
+    account = offer.billing_account_id
+    if not isinstance(account, str) or not account.strip(whitespace):
+        account = offer.provider_id
+    return offer.billing_unit, account
 
 
 def balance_bound(prior: float | None, observed: float | None) -> float | None:
@@ -250,6 +259,10 @@ def admit(
     now: float | None = None,
 ) -> float:
     unit = offer.billing_unit
+    try:
+        validate_number("rate_per_hour", offer.rate_per_hour, allow_zero=True)
+    except ValueError as exc:
+        raise BudgetExceeded("invalid rate_per_hour") from exc
     if unit == "NONE" and offer.rate_per_hour > 0:
         raise BudgetExceeded("positive rates require a billing unit")
     budget = json.loads(grant["budgets_json"]).get(unit)
@@ -262,9 +275,7 @@ def admit(
     if limit is not None and actual + upper + new > limit:
         raise BudgetExceeded(unit)
     if unit != "NONE" and floor is not None:
-        settled, reserved = costs(
-            conn, None, unit, offer.billing_account_id or offer.provider_id, now=now
-        )
+        settled, reserved = costs(conn, None, *wallet(offer), now=now)
         # Live observations already include settled charges. A static opening
         # balance needs all wallet debits, including siblings under other grants.
         balance = offer.account_balance
@@ -353,18 +364,40 @@ def offers_for(
         return True
 
     offers: list[Offer] = []
-    wallet_bounds: dict[Wallet, float | None] = {}
-    openings: dict[Wallet, float] = {}
-    live_sources: dict[Wallet, set[str]] = {}
+    catalogs: dict[str, list[Offer]] = {}
     for provider in providers:
         adapter = compute[provider]
         raw_choices = quotes.catalog(adapter, needs, revisions, partial(eligible, provider))
+        catalogs[provider] = raw_choices
         choices = (
             raw_choices
             if isinstance(adapter, AutoDLAdapter)
             else [o for o in raw_choices if eligible(provider, o)]
         )
-        for o in raw_choices:
+        offers.extend(ranked(o, needs) for o in choices)
+    if not offers and image_error:
+        raise image_error
+
+    # AutoDL filters before doing wallet I/O. After all candidates are known,
+    # fetch only matching siblings, without adding their hardware to the plan.
+    wallets = {wallet(o) for o in offers}
+    for provider in allowed:
+        sibling = compute.get(provider)
+        if isinstance(sibling, AutoDLAdapter) and not catalogs.get(provider) and wallets:
+            catalogs[provider] = quotes.catalog(
+                sibling, needs, revisions, lambda o: wallet(o) in wallets
+            )
+    offers = _merge_wallets(offers, catalogs)
+    offers.sort(key=lambda o: (prefs.index(o.hardware) if prefs else 0, -o.speed_rank))
+    return _by_cost(offers) if prefer == "cost" else offers
+
+
+def _merge_wallets(offers: list[Offer], catalogs: dict[str, list[Offer]]) -> list[Offer]:
+    wallet_bounds: dict[Wallet, float | None] = {}
+    openings: dict[Wallet, float] = {}
+    live_sources: dict[Wallet, set[str]] = {}
+    for provider, catalog in catalogs.items():
+        for o in catalog:
             key = wallet(o)
             prior = wallet_bounds.get(key, o.account_balance)
             wallet_bounds[key] = balance_bound(prior, o.account_balance)
@@ -372,8 +405,7 @@ def offers_for(
                 live_sources.setdefault(key, set()).add(provider)
             elif not o.balance_refreshable and o.account_balance is not None:
                 openings[key] = min(openings.get(key, math.inf), o.account_balance)
-        offers.extend(ranked(o, needs) for o in choices)
-    offers = [
+    return [
         replace(
             o,
             account_balance=wallet_bounds[wallet(o)],
@@ -382,10 +414,6 @@ def offers_for(
         )
         for o in offers
     ]
-    if not offers and image_error:
-        raise image_error
-    offers.sort(key=lambda o: (prefs.index(o.hardware) if prefs else 0, -o.speed_rank))
-    return _by_cost(offers) if prefer == "cost" else offers
 
 
 def _by_cost(offers: list[Offer]) -> list[Offer]:

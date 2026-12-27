@@ -1,9 +1,11 @@
 """Offline state-machine scenarios and compatibility checks for generated worker code."""
 
 import ast
+import inspect
 import json
 import random
 import subprocess
+import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -14,6 +16,7 @@ import pytest
 
 from ml_orch_v2.acquisition import RUN
 from ml_orch_v2.adapters import _transport, health, remote
+from ml_orch_v2.adapters.compute_slurm import SlurmAdapter
 from ml_orch_v2.agent import node_agent
 from ml_orch_v2.master import TASK, ProbeExpired, costs
 from ml_orch_v2.types import BalanceBelowFloor, EnsureSpec, LifecycleMode, Offer, StaleLease, TaskSpec
@@ -538,52 +541,68 @@ def _import_roots(node: ast.AST, imports: dict[str, str]) -> set[str]:
 
 
 def _scoped_nodes(
-    node: ast.AST,
-    postponed: bool,
-    imports: dict[str, str],
-    runtime: bool = True,
-    enclosing: dict[str, str] | None = None,
+    body: list[ast.stmt], postponed: bool, scope: dict[str, str], runtime: bool = True
 ) -> Iterator[tuple[ast.AST, dict[str, str], bool]]:
-    """Resolve imports in statement order, keeping type-only and nested bindings local."""
-    if isinstance(node, ast.Import):
-        for alias in node.names:
-            root = alias.name.partition(".")[0]
-            imports[alias.asname or root] = alias.name if alias.asname else root
-    elif isinstance(node, ast.ImportFrom):
-        for alias in node.names:
-            imports[alias.asname or alias.name] = f"{node.module}.{alias.name}"
-    yield node, imports, runtime
-    if isinstance(node, ast.If) and _qualified(node.test, imports) in {
-        "TYPE_CHECKING",
-        "typing.TYPE_CHECKING",
-    }:
-        type_imports = imports.copy()
-        for statement in node.body:
-            yield from _scoped_nodes(statement, postponed, type_imports, False, enclosing)
-        for statement in node.orelse:
-            yield from _scoped_nodes(statement, postponed, imports, runtime, enclosing)
-        return
+    """Visit definitions in order, then resolve function bodies against the completed scope."""
+    functions: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, bool]] = []
 
-    # Method bodies inherit the enclosing lexical scope, not the class namespace.
-    local, outer = imports, enclosing
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-        lexical = imports if enclosing is None else enclosing
-        local = lexical.copy()
-        outer = lexical if isinstance(node, ast.ClassDef) else None
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for arg in ast.iter_child_nodes(node.args):
-                if isinstance(arg, ast.arg):
-                    local.pop(arg.arg, None)
-    for child in ast.iter_child_nodes(node):
-        if isinstance(child, ast.stmt):
-            yield from _scoped_nodes(child, postponed, local, runtime, outer)
-        else:
-            # Defaults, decorators and bases still run when annotations are deferred.
+    def visit(
+        node: ast.AST, imports: dict[str, str], active: bool
+    ) -> Iterator[tuple[ast.AST, dict[str, str], bool]]:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.partition(".")[0]
+                imports[alias.asname or root] = alias.name if alias.asname else root
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                imports[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            imports[node.id] = "<local>"
+        yield node, imports, active
+        if isinstance(node, ast.If) and _qualified(node.test, imports) in {
+            "TYPE_CHECKING",
+            "typing.TYPE_CHECKING",
+        }:
+            yield from _scoped_nodes(node.body, postponed, imports.copy(), False)
+            for statement in node.orelse:
+                yield from visit(statement, imports, active)
+            return
+
+        # Evaluate Q = Q[int] before the target shadows Q. Comprehension targets stay local.
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            imports = imports.copy()
+        rhs = node.value if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) else None
+        if rhs is not None:
+            yield from visit(rhs, imports, active)
+        # Decorators, defaults, bases and eager annotations see the names at definition time.
+        definition = isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        for child in ast.iter_child_nodes(node):
+            if child is rhs or (definition and isinstance(child, ast.stmt)):
+                continue
             deferred = postponed and child in (
                 getattr(node, "annotation", None),
                 getattr(node, "returns", None),
             )
-            yield from _scoped_nodes(child, postponed, imports, runtime and not deferred, enclosing)
+            yield from visit(child, imports, active and not deferred)
+        if isinstance(node, ast.ClassDef):
+            # Class bodies run immediately. Their methods close over the enclosing lexical scope.
+            namespace = scope.copy()
+            for statement in node.body:
+                yield from visit(statement, namespace, active)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            functions.append((node, active))
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            imports[node.name] = "<local>"
+
+    for statement in body:
+        yield from visit(statement, scope, runtime)
+    for function, active in functions:
+        local = scope.copy()
+        for arg in ast.iter_child_nodes(function.args):
+            if isinstance(arg, ast.arg):
+                # A bare TYPE_CHECKING otherwise still looks like a type-only guard.
+                local[arg.arg] = "<local>"
+        yield from _scoped_nodes(function.body, postponed, local, active)
 
 
 def _legacy_or_operand(node: ast.expr) -> bool:
@@ -631,7 +650,7 @@ def _check_python38(name: str, source: str) -> None:
         for stmt in tree.body
     )
     errors = []
-    for node, imports, runtime in _scoped_nodes(tree, postponed, {}):
+    for node, imports, runtime in _scoped_nodes(tree.body, postponed, {}):
         if not isinstance(node, (ast.stmt, ast.expr)):
             continue
         roots = _import_roots(node, imports)
@@ -653,6 +672,46 @@ def test_remote_python38() -> None:
     _check_python38("health.CUDA", health.CUDA)
     _check_python38("remote.bootstrap", remote.bootstrap(Path("d/1"), spec, 100, (0,)))
     _check_python38("remote.control_source", remote.control_source("d/1", {"stop": True}))
+
+
+def _check_launch_python38(source: str) -> None:
+    """Reconstruct every POSIX -c program without spawning a process or requiring POSIX."""
+    watches: list[str] = []
+    setups: list[str] = []
+    wrappers: list[tuple[str, str]] = []
+    for node in ast.walk(ast.parse(source)):
+        match node:
+            case ast.Assign([ast.Name("watch")], ast.Constant(str(code))):
+                watches.append(code)
+            case ast.Assign([ast.Name("setup")], ast.Constant(str(code))) if code:
+                setups.append(code)
+            case ast.Assign([ast.Name("wrapper")], ast.JoinedStr(parts)):
+                match parts:
+                    case [
+                        ast.Constant(str(prefix)),
+                        ast.FormattedValue(ast.Name("setup")),
+                        ast.Constant(str(suffix)),
+                    ]:
+                        wrappers.append((prefix, suffix))
+
+    # Fail if a refactor stops exposing either watchdog or any wrapper variant to the guard.
+    assert len(watches) == 2 and len(setups) == 3 and len(wrappers) == 1
+    prefix, suffix = wrappers[0]
+    for i, watch in enumerate(watches):
+        _check_python38(f"node_agent.launch.watch[{i}]", watch)
+    for i, setup in enumerate(setups):
+        _check_python38(f"node_agent.launch.wrapper[{i}]", prefix + setup + suffix)
+
+
+def test_node_agent_launch_python38() -> None:
+    _check_launch_python38(inspect.getsource(node_agent.launch))
+
+
+def test_python38_rejects_incompatible_watchdog() -> None:
+    source = inspect.getsource(node_agent.launch)
+    broken = source.replace('watch = "', 'watch = "import zoneinfo; ', 1)
+    with pytest.raises(AssertionError, match=r"launch\.watch.*import zoneinfo"):
+        _check_launch_python38(broken)
 
 
 def test_inline_remote_python38(tmp_path: Path) -> None:
@@ -688,10 +747,25 @@ def test_inline_remote_python38(tmp_path: Path) -> None:
 
 
 def test_slurm_python38(tmp_path: Path) -> None:
-    spec = EnsureSpec(Offer("p", "gpu", 1, 1), TaskSpec(("true",)), "d:1:t")
-    script = remote.batch_script(tmp_path, spec, 100, remote.RemoteConfig(), reusable=True)
-    python = script.split("<<'ML_ORCH_AGENT'\n", 1)[1].rsplit("\nML_ORCH_AGENT", 1)[0]
+    sources: dict[str, str] = {}
+
+    def capture(
+        argv: list[str], *, input: str | None = None, timeout: float | None
+    ) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "squeue":
+            return subprocess.CompletedProcess(argv, 0, "42|orch-d|RUNNING\n", "")
+        assert input and argv[0] in {"sbatch", "srun"}
+        sources[argv[0]] = input
+        return subprocess.CompletedProcess(argv, 0, "42\n" if argv[0] == "sbatch" else "", "")
+
+    slurm = SlurmAdapter("gpu", 16, 32, root=tmp_path, runner=capture, reusable=True)
+    now = time.time()
+    slurm.ensure("d", EnsureSpec(slurm.offer, JOB, "d:1:t"), now + 30, now + 300)
+    (tmp_path / "d/1/clean").touch()
+    slurm.ensure("d", EnsureSpec(slurm.offer, JOB, "d:2:t"), now + 30, now + 300, reuse_device="d")
+    python = sources["sbatch"].split("<<'ML_ORCH_AGENT'\n", 1)[1].rsplit("\nML_ORCH_AGENT", 1)[0]
     _check_python38("remote.batch_script", python)
+    _check_python38("SlurmAdapter._reuse", sources["srun"])
 
 
 @pytest.mark.parametrize(
@@ -704,6 +778,16 @@ def test_slurm_python38(tmp_path: Path) -> None:
         "from collections import deque as Queue\nAlias = Queue[int]",
         "from collections import deque as Q\nif TYPE_CHECKING:\n    from typing import Deque as Q\nQ[int]",
         "from collections import deque as Q\nQ[int]\nfrom typing import Deque as Q",
+        "from collections import deque as Q\nQ = Q[int]",
+        "from collections import deque as Q\n[Q for Q in ()]\nQ[int]",
+        "def f(): return Q[int]\nfrom collections import deque as Q",
+        "def f(): load('zoneinfo')\nfrom importlib import import_module as load",
+        "from collections import deque as Q\ndef f(Q=Q[int]): pass\nfrom typing import Deque as Q",
+        "def f(TYPE_CHECKING):\n    if TYPE_CHECKING:\n        import zoneinfo",
+        (
+            "from typing import TYPE_CHECKING\ndef f():\n    TYPE_CHECKING = True\n"
+            "    if TYPE_CHECKING:\n        import zoneinfo"
+        ),
         "from collections import deque as Q\ndef f():\n    from typing import Deque as Q\nQ[int]",
         "from collections import deque as Q\nclass C:\n    from typing import Deque as Q\nQ[int]",
         (
@@ -744,6 +828,20 @@ def test_slurm_python38(tmp_path: Path) -> None:
 def test_python38_rejects_runtime_regressions(source: str) -> None:
     with pytest.raises(AssertionError):
         _check_python38("node_agent.py", source)
+
+
+def test_python38_definition_time_and_late_globals() -> None:
+    _check_python38(
+        "probe",
+        """from typing import Deque as Q
+from collections import deque as Late
+@wrap(Q[int])
+def f(Q: Q[int] = Q[int]) -> Q[int]:
+    return Q[int], Late[int]
+from collections import deque as Q
+from typing import Deque as Late
+""",
+    )
 
 
 def test_python38_syntax_and_deferred_types() -> None:

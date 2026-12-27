@@ -1,6 +1,5 @@
 """Read optional per-state-directory targets. Importing never contacts a provider."""
 
-import getopt
 import hashlib
 import ipaddress
 import tomllib
@@ -18,6 +17,7 @@ from ..protocols import (
     within,
 )
 from ..types import Json, ObjectMeta, ReadOnlyViolationError
+from ._transport import ssh_options
 from .compute_autodl import AutoDLAdapter
 from .compute_colab import ColabAdapter
 from .compute_local import LocalProcessCompute
@@ -89,36 +89,55 @@ def targets(
     return result
 
 
+def _ssh_destination(destination: str) -> tuple[str, int]:
+    if "://" not in destination:
+        return destination.rsplit("@", 1)[-1], 22
+    try:
+        uri = urlsplit(destination)
+        host, port = uri.hostname, uri.port
+    except ValueError:
+        raise ValueError("invalid SSH destination URI") from None
+    if (
+        not destination.startswith("ssh://")
+        or not host
+        or "%" in host
+        or uri.password is not None
+        or uri.netloc.count("@") > 1
+        or uri.path not in ("", "/")
+        or uri.query
+        or uri.fragment
+        or port == 0
+    ):
+        raise ValueError("invalid SSH destination URI")
+    return host, port or 22
+
+
 def _ssh_endpoint(target: SSHAdapter) -> tuple[str, int]:
     """Compare endpoints without resolving aliases or contacting an SSH client."""
-    # Keep clustered switches (-vp2203) and arguments that look like switches
-    # (-i -p2222) in their correct positions.
-    flags = "1246AaCfGgKkMNnqsTtVvXxYy"
-    values = "B:b:c:D:E:e:F:I:i:J:L:l:m:O:o:P:p:Q:R:S:W:w:"
-    try:
-        options, positional = getopt.getopt(target.ssh[1:], flags + values)
-    except getopt.GetoptError:
-        raise ValueError("invalid SSH arguments") from None
-    if positional:
-        raise ValueError("unexpected SSH destination in ssh_args")
+    destination, default_port = _ssh_destination(target.host)
     # Match OpenSSH's first value wins rule. The generated -p for target.port
-    # follows ssh_args, which can already have supplied either option.
+    # follows ssh_args. Both take precedence over the destination URI's port.
     settings: dict[str, str] = {}
-    for key, value in options:
+    for key, value in ssh_options(target.ssh[1:]):
         if key == "-p":
             settings.setdefault("port", value)
         elif key == "-o":
             fields = value.replace("=", " ", 1).split(maxsplit=1)
             if len(fields) == 2:
                 settings.setdefault(fields[0].casefold(), fields[1].strip().strip('"'))
-    host = settings.get("hostname", target.host.rsplit("@", 1)[-1])
+    template = settings.get("hostname", "%h")
+    if "%" in template.replace("%h", ""):
+        raise ValueError("unsupported SSH HostName token")
+    host = template.replace("%h", destination)
     host = host.casefold().rstrip(".").removeprefix("[").removesuffix("]")
+    if not host:
+        raise ValueError("invalid SSH HostName")
     try:
         host = str(ipaddress.ip_address(host))
     except ValueError:
         pass
     try:
-        port = int(settings.get("port", "22"))
+        port = int(settings.get("port", default_port))
     except ValueError:
         raise ValueError("invalid SSH port") from None
     if not 1 <= port <= 65535:

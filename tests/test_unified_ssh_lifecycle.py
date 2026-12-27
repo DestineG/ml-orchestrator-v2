@@ -246,13 +246,26 @@ usage_cache_ttl_s = 2
 @pytest.mark.parametrize(
     "control,other",
     [
-        (MANAGED, {}),
+        (MANAGED, {"port": 22}),
         (MANAGED, MANAGED),
         (MANAGED, {"billing_unit": "USD", "release_mode": "cleanup"}),
         ({"billing_unit": "USD", "stop_command": ("stop",)}, {}),
         ({"billing_unit": "USD", "stop_command": ("stop",), "release_mode": "cleanup"}, {}),
         (MANAGED | {"port": 2203}, {"ssh_args": ["-p", "2203"]}),
         (MANAGED | {"port": 2203}, {"ssh_args": ["-oPort=2203"]}),
+        (
+            MANAGED | {"host": "alice@LAB.invalid.", "port": 2203},
+            {"host": "ssh://bob@lab.invalid:2203"},
+        ),
+        (
+            MANAGED | {"host": "alice@LAB.invalid.", "port": 2203},
+            {"host": "bob@lab.invalid", "ssh_args": ["-oHostName=%h", "-p2203"]},
+        ),
+        (
+            MANAGED | {"host": "lab.invalid", "port": 2203},
+            {"host": "ssh://lab:2222", "ssh_args": ["-oHostName=%h.invalid", "-p2203"]},
+        ),
+        (MANAGED | {"host": "2001:db8::1"}, {"host": "ssh://bob@[2001:0db8::1]"}),
         (MANAGED | {"physical_host_id": "A"}, {"physical_host_id": "B"}),
         (
             MANAGED | {"physical_host_id": "node-1"},
@@ -263,12 +276,32 @@ usage_cache_ttl_s = 2
 def test_power_controls_require_exclusive_ssh_host(tmp_path, reverse, control, other):
     options = {"type": "ssh", "hardware": "L4", "ram_gb": 16, "disk_gb": 100}
     first = options | {"host": "alice@LAB.", "gpus": [0]} | control
-    second = options | {"host": "bob@lab", "gpus": [1], "port": 22} | other
-    if "ssh_args" in other:
-        second.pop("port")
+    second = options | {"host": "bob@lab", "gpus": [1]} | other
     pair = (first, second) if not reverse else (second, first)
     with pytest.raises(ValueError, match="physical host"):
         targets(tmp_path, {"targets": {"first": pair[0], "second": pair[1]}})
+
+
+@pytest.mark.parametrize(
+    "host,args",
+    [
+        ("ssh://lab.invalid:99999", []),
+        ("ssh://lab.invalid/path", []),
+        ("ssh://bob@:2203", []),
+        ("lab.invalid", ["-oHostName=%n"]),
+    ],
+)
+def test_uncomparable_ssh_destination_fails_at_registration(tmp_path, host, args):
+    options = {
+        "host": host,
+        "ssh_args": args,
+        "gpus": [0],
+        "hardware": "L4",
+        "ram_gb": 16,
+        "disk_gb": 100,
+    }
+    with pytest.raises(ValueError, match="SSH"):
+        targets(tmp_path, {"ssh": options})
 
 
 def test_injected_ssh_targets_protect_power_hosts_and_allow_unmanaged_sharing(tmp_path):
@@ -281,7 +314,8 @@ def test_injected_ssh_targets_protect_power_hosts_and_allow_unmanaged_sharing(tm
     with pytest.raises(ValueError, match="physical host"):
         LocalMaster(tmp_path, {"first": first, "managed": managed})
     distinct = adapter(tmp_path / "distinct", runner, port=2202)
-    with closing(LocalMaster(tmp_path, {"managed": managed, "distinct": distinct})):
+    uri = adapter(tmp_path / "uri", runner, host="ssh://bob@545server4:2203")
+    with closing(LocalMaster(tmp_path, {"managed": managed, "distinct": distinct, "uri": uri})):
         pass
     assert not runner.calls
 
@@ -523,6 +557,40 @@ def test_unowned_expired_contender_does_not_poison_paid_inspection(tmp_path, own
     assert runner.calls == before + (["state", "inspect"] if owner else [])
     if owner:
         assert ssh.release("real").clean
+
+
+@pytest.mark.parametrize("owner", [None, "real:1:t"])
+def test_crash_writing_owner_skips_policy_only_contender(tmp_path, monkeypatch, owner):
+    def fail_owner_write(path, value):
+        if path == tmp_path / "owner":
+            raise OSError("owner write failed")
+        remote.write_marker(path, value)
+
+    runner = Host()
+    runner.fail.add("state")
+    ssh = adapter(tmp_path, runner, **MANAGED)
+    monkeypatch.setattr(compute_ssh, "write_marker", fail_owner_write)
+    with pytest.raises(OSError, match="owner write failed"):
+        launch(ssh, "stale")
+    assert (tmp_path / "stale/policy.json").is_file()
+    assert not (tmp_path / "stale/1/powering_on").exists()
+    (tmp_path / "stale/1/pending").write_text("0")
+    if owner:
+        (tmp_path / "owner").write_text(owner)
+    peer = adapter(tmp_path, runner, **MANAGED)
+    assert not peer.inspect("stale") and not peer.inspect()
+    assert not runner.calls
+
+
+def test_power_intent_remains_visible_without_owner(tmp_path):
+    runner = Host()
+    runner.fail.add("start")
+    ssh = adapter(tmp_path, runner, **MANAGED)
+    with pytest.raises(PendingVerify):
+        launch(ssh)
+    (tmp_path / "owner").unlink()
+    assert ssh.inspect("d")[0].state == "unknown"
+    assert runner.calls == ["start", "state"]
 
 
 @pytest.mark.parametrize("phase", ["ready", "bind", "tunnel"])

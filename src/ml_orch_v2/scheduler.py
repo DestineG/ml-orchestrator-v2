@@ -149,9 +149,6 @@ class _Round:
     preflighted_caps: set[ComputeCapabilities] = field(default_factory=set)
 
 
-type _WarmRollback = tuple[float, float, float, float | None, float | None]
-
-
 @dataclass(frozen=True, slots=True)
 class _Window:
     now: float
@@ -166,7 +163,7 @@ class _Device:
     stop: float
     deadline: float
     offer: Offer
-    rollback: _WarmRollback | None = None
+    rollback: sqlite3.Row | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,7 +176,7 @@ class _Reservation:
     deadline: float
     created_at: float
     create_window: float
-    warm_rollback: _WarmRollback | None
+    warm_rollback: sqlite3.Row | None
     ids: Json
 
 
@@ -973,20 +970,14 @@ class SchedulerMixin(MasterContext):
                 raise
             state.rejected = exc
             return "skip"
-        warm_rollback = (
-            old["create_by"],
-            old["stop_by"],
-            old["worst_case_cost"],
-            old["keep_warm_until"],
-            old["handoff_until"],
-        )
         gen, stop = old["generation"] + 1, old["stop_by"] + delta
         deadline = min(deadline, stop)
         c.execute(
             """UPDATE device_leases SET generation=?,handoff_until=keep_warm_until,keep_warm_until=NULL,
                   health_checked_at=NULL,health_json=NULL,stop_by=?,worst_case_cost=worst_case_cost+?,
-                  phase='acquiring',pending_verify_since=NULL,create_by=? WHERE device_lease_id=?""",
-            (gen, stop, extra, deadline, did),
+                  phase='acquiring',pending_verify_since=NULL,create_by=?,spec_requested_json=?
+                  WHERE device_lease_id=?""",
+            (gen, stop, extra, deadline, json.dumps(asdict(contracted)), did),
         )
         if delta > 0:
             c.execute(
@@ -1000,7 +991,7 @@ class SchedulerMixin(MasterContext):
                     json.dumps({"reason": "warm_handoff", "seconds": delta, "stop_by": stop}),
                 ),
             )
-        return _Device(did, gen, stop, deadline, contracted, warm_rollback)
+        return _Device(did, gen, stop, deadline, contracted, old)
 
     def _reserve_cold(
         self,
@@ -1103,31 +1094,31 @@ class SchedulerMixin(MasterContext):
         """Return True when a retry or concurrent release has taken over the failed bind."""
         run = q["run_id"]
         did, gen, tid = reservation.did, reservation.gen, reservation.tid
-        warm_rollback = reservation.warm_rollback
+        old = reservation.warm_rollback
         retry_bind = (q["round_no"] > 1 or q["acquire_by"] > q["started_at"]) and acquisition.transient(
             exc
         )
-        if gen >= 2 and warm_rollback is not None:
-            old_create_by, old_stop_by, old_worst, old_warm_until, old_handoff_until = warm_rollback
+        if gen >= 2 and old is not None:
+            old_warm_until = old["keep_warm_until"]
             now_fail = self.clock()
             release_idle = old_warm_until is None or old_warm_until <= now_fail
-            restored_warm = (
-                None if old_warm_until is None or release_idle else min(old_warm_until, old_stop_by)
-            )
+            restored_warm = None if release_idle else min(old_warm_until, old["stop_by"])
             with self.db.transaction() as c:
                 # An earlier aborted generation still needs its handoff fence for reuse.
                 rolled = c.execute(
                     """UPDATE device_leases SET generation=?,phase='active',
-                    create_by=?,stop_by=?,worst_case_cost=?,keep_warm_until=?,handoff_until=?
+                    create_by=?,stop_by=?,worst_case_cost=?,keep_warm_until=?,handoff_until=?,
+                    spec_requested_json=?
                     WHERE device_lease_id=? AND generation=?
                     AND phase='acquiring' AND NOT release_requested""",
                     (
                         gen - 1,
-                        old_create_by,
-                        old_stop_by,
-                        old_worst,
+                        old["create_by"],
+                        old["stop_by"],
+                        old["worst_case_cost"],
                         restored_warm,
-                        old_handoff_until,
+                        old["handoff_until"],
+                        old["spec_requested_json"],
                         did,
                         gen,
                     ),
@@ -1324,6 +1315,8 @@ class SchedulerMixin(MasterContext):
         current = replace(
             Offer(**json.loads(lease["spec_actual_json"])),
             rate_per_hour=lease["rate_per_hour"],
+            billing_account_id=requested.billing_account_id,
+            balance_refreshable=requested.balance_refreshable,
             wallet_opening_balance=requested.wallet_opening_balance,
             wallet_live_providers=requested.wallet_live_providers,
         )

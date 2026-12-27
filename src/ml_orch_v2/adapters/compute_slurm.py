@@ -19,6 +19,7 @@ from ..types import (
     Offer,
     PendingVerify,
     ReleaseResult,
+    validate_billing_account_id,
 )
 from . import health
 from .compute_local import clear_cache
@@ -35,6 +36,7 @@ from .remote import (
     pending,
     run,
     slot_lock,
+    validate_number,
     write_marker,
 )
 
@@ -82,6 +84,12 @@ class SlurmAdapter:
             control_timeout_s,
         )
         self.control_timeout_s = control_timeout_s
+        validate_billing_account_id(billing_account_id)
+        validate_number("ram_gb", ram_gb, allow_zero=True)
+        validate_number("disk_gb", disk_gb, allow_zero=True)
+        validate_number("rate_per_hour", rate_per_hour, allow_zero=True)
+        if account_balance is not None:
+            validate_number("account_balance", account_balance, allow_zero=True)
         if type(gpu_count) is not int or gpu_count < 0:
             raise ValueError("gpu_count must be non-negative")
         self.bootstrap_output = bootstrap_output

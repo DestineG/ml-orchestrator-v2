@@ -27,6 +27,7 @@ from ..types import (
     Json,
     Offer,
     ReleaseResult,
+    validate_billing_account_id,
 )
 from . import _process, health
 
@@ -155,6 +156,7 @@ class LocalProcessCompute:
         self.provider_id, self.hardware = provider_id, hardware
         self.ram_gb, self.disk_gb = ram_gb, disk_gb
         self.reusable, self.billing_unit, self.rate_per_hour = reusable, billing_unit, rate_per_hour
+        validate_billing_account_id(billing_account_id)
         self.billing_account_id, self.account_balance = billing_account_id, account_balance
         self.root = root.resolve()
         self.root.mkdir(parents=True, exist_ok=True)

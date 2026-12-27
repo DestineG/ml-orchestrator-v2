@@ -23,6 +23,7 @@ from ..types import (
     Offer,
     PendingVerify,
     ReleaseResult,
+    validate_billing_account_id,
 )
 from ._process import ControlNotStarted
 from ._transport import (
@@ -158,6 +159,7 @@ class SSHAdapter(DetachedLease):
         terminate_pid: Callable[[int, int], None] | None = None,
     ):
         _validate_target(host, physical_host_id, gpus, ssh_identity, reverse_tunnel)
+        validate_billing_account_id(billing_account_id)
         validate_number("ram_gb", ram_gb, allow_zero=True)
         validate_number("disk_gb", disk_gb, allow_zero=True)
         validate_number("ready_timeout_s", ready_timeout_s)
@@ -440,10 +442,10 @@ class SSHAdapter(DetachedLease):
         return EnsureResult(did, self.offer)
 
     def _owns_claim(self, slot: Path) -> bool:
-        # claim() publishes a generation before the device acquires the host.
-        # Never probe a contender merely because its pending marker expired.
+        # Both the generation and its policy are published before ownership.
+        # A recorded power-on attempt remains relevant even if the owner is lost.
         d = slot.parent
-        if (d / "policy.json").exists() or (slot / "powering_on").exists():
+        if (slot / "powering_on").exists():
             return True
         try:
             return (self.root / "owner").read_text().partition(":")[0] == d.name

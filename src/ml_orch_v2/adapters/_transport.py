@@ -1,5 +1,6 @@
 """Shared SSH command construction, lease cleanup and durable reverse tunnels."""
 
+import getopt
 import json
 import logging
 import os
@@ -62,6 +63,19 @@ def extract_loopback_endpoints(access_plan: Json) -> tuple[Endpoint, ...]:
 def extract_loopback_ports(access_plan: Json) -> tuple[int, ...]:
     """Compatibility view for callers that need only the distinct port numbers."""
     return tuple(sorted({port for _, port in extract_loopback_endpoints(access_plan)}))
+
+
+def ssh_options(argv: list[str]) -> list[tuple[str, str]]:
+    """Parse clustered switches and preserve option values that look like switches."""
+    flags = "1246AaCfGgKkMNnqsTtVvXxYy"
+    values = "B:b:c:D:E:e:F:I:i:J:L:l:m:O:o:P:p:Q:R:S:W:w:"
+    try:
+        options, positional = getopt.getopt(argv, flags + values)
+    except getopt.GetoptError:
+        raise ValueError("invalid SSH arguments") from None
+    if positional:
+        raise ValueError("unexpected SSH destination in ssh_args")
+    return options
 
 
 def build_ssh_args(
@@ -230,6 +244,7 @@ class ReverseTunnelManager:
         )
         self._terminate_pid = _process.terminate_pid if terminate_pid is None else terminate_pid
         self._procs: dict[str, subprocess.Popen[bytes]] = {}
+        self._terminating: dict[str, threading.Thread] = {}
 
     def _read_meta(self, d: Path, filename: str = "tunnel.json") -> Json | None:
         try:
@@ -281,12 +296,36 @@ class ReverseTunnelManager:
             raise OSError("invalid SSH reverse tunnel process identity")
         return (pid, birth) if current == birth else None
 
+    def _terminate_bounded(self, did: str, identity: tuple[int, int]) -> None:
+        # Retries under the same lease lock must not stack up wedged callbacks.
+        pending = self._terminating.get(did)
+        if pending is not None and pending.is_alive():
+            raise TimeoutError("SSH reverse tunnel termination pending")
+        errors: list[BaseException] = []
+
+        def terminate() -> None:
+            try:
+                self._terminate_pid(*identity)
+            except BaseException as exc:  # noqa: BLE001 - re-raise on the calling thread
+                errors.append(exc)
+
+        # Executor workers are joined at interpreter exit. Only this caller
+        # may confirm death or remove the marker, even if the callback returns late.
+        worker = threading.Thread(target=terminate, name="ssh-tunnel-stop", daemon=True)
+        worker.start()
+        worker.join(timeout=min(0.25, self.remote.control_timeout_s))
+        if worker.is_alive():
+            self._terminating[did] = worker
+            raise TimeoutError("SSH reverse tunnel termination timed out")
+        if errors:
+            raise errors[0]
+
     def stop_locked(self, d: Path) -> None:
         proc = self._procs.get(d.name)
         reaped = proc is None or self._reap(proc)
         meta = self._read_meta(d)
         if identity := self._live_identity(meta):
-            self._terminate_pid(*identity)
+            self._terminate_bounded(d.name, identity)
             deadline = time.monotonic() + 0.5
             while self._live_identity(meta) == identity:
                 if time.monotonic() >= deadline:
@@ -295,6 +334,7 @@ class ReverseTunnelManager:
         elif not reaped and not meta:
             raise OSError("SSH reverse tunnel termination not confirmed")
         self._procs.pop(d.name, None)
+        self._terminating.pop(d.name, None)
         (d / "tunnel.json").unlink(missing_ok=True)
 
     def _ensure_locked(
@@ -398,8 +438,11 @@ class ReverseTunnelManager:
         self, d: Path, host: str, port: int, endpoints: list[Endpoint]
     ) -> subprocess.Popen[bytes]:
         cmd = self._ssh_base_args(d, host, port).copy()
-        # OpenSSH uses the first value of each option. The recorded PID must
-        # own the forwards even if user or system config enables multiplexing.
+        # Unlike -o settings, -S and -M can override earlier multiplexing options.
+        if any(key in ("-S", "-M") for key, _ in ssh_options(cmd[1:])):
+            raise ValueError("SSH reverse tunnels do not support -S or -M")
+        # The recorded PID must own every requested forward. Put our settings
+        # first, ahead of the caller's -o options and the client's config files.
         cmd[1:1] = [
             "-o",
             "ControlMaster=no",
@@ -409,6 +452,8 @@ class ReverseTunnelManager:
             "ControlPersist=no",
             "-o",
             "ExitOnForwardFailure=yes",
+            "-o",
+            "ClearAllForwardings=no",
         ]
         cmd.extend(self.remote.keepalive())
         for addr, lp in endpoints:

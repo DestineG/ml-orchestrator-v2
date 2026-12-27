@@ -250,14 +250,16 @@ def test_p1_7_ssh_inspect_skips_mid_probe_cancelled_slot_without_aborting_siblin
     abandoned = tmp_path / "slots" / "d_abandoned" / "1"
     abandoned.mkdir(parents=True)
     (abandoned.parent / "policy.json").write_text(ad._policy)
-    (abandoned / "pending").write_text("0")
+    (abandoned / "active").write_text("d_abandoned")
 
     healthy = tmp_path / "slots" / "d_healthy" / "1"
     healthy.mkdir(parents=True)
     (healthy.parent / "policy.json").write_text(ad._policy)
     (healthy / "uncertain").touch()
+    (ad.root / "owner").write_text("d_healthy:1:t")
 
     found = ad.inspect()
+    assert sorted(calls) == ["d_abandoned", "d_healthy"]
     assert [r.device_lease_id for r in found] == ["d_healthy"]
     assert found[0].state == "running"
     assert (healthy / "active").exists()

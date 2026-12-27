@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from ..agent.node_agent import redact
 from ..types import (
@@ -28,6 +29,7 @@ from ..types import (
     ProviderAuthError,
     ProviderRateLimited,
     ReleaseResult,
+    validate_billing_account_id,
 )
 from ._transport import build_ssh_args
 from .health import TPU_PREFIXES
@@ -116,6 +118,7 @@ class ColabAdapter(DetachedLease):
         if transport not in ("auto", "cli"):
             raise ValueError("transport must be 'auto' or 'cli'")
         self.root, self.runner, self.timeout = root, runner, timeout
+        validate_billing_account_id(billing_account_id)
         self.reusable, self.billing_account_id = reusable, billing_account_id
         # Named targets under one registry can share a billing account. A digest
         # is path-safe on all platforms and avoids putting account IDs in paths.
@@ -647,6 +650,9 @@ class ColabAdapter(DetachedLease):
             name,
             detail=redact(f"colab new rc={result.returncode}: {excerpt}")[:512],
         )
+
+    def send_control(self, device_lease_id: str, generation: int, payload: dict[str, Any]) -> None:
+        super().send_control(device_lease_id, generation, payload)
 
     def connection(self, did: str) -> tuple[list[str], str]:
         name = "orch-" + did

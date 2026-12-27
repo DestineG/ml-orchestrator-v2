@@ -491,6 +491,11 @@ def default_speed_rank(hardware: str, ram_gb: float) -> float:
     return _SPEED_TIERS.get(hardware.upper(), 1) * 10000 + min(ram_gb, 9999)
 
 
+def validate_billing_account_id(value: object) -> None:
+    if value is not None and (not isinstance(value, str) or not value.strip()):
+        raise ValueError("invalid billing_account_id")
+
+
 @dataclass(frozen=True)
 class Offer:
     provider_id: str
