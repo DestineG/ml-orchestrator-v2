@@ -233,7 +233,7 @@ def test_autodl_create_tunnel_multigpu_image_override_and_two_stage_release(
         runner=fake_runner,
         api_client=api,
         tunnel_launcher=fake_tunnel,
-        process_birth=lambda pid: 123,
+        process_birth=lambda pid: None if pid in terminated else 123,
         terminate_pid=lambda pid, birth: terminated.append(pid),
         shapes={"4090D-x4": ("4090D", 4, 240, 200, 8.8)},
         data_center_list=("westDC3",),
@@ -348,6 +348,7 @@ def test_autodl_redteam_hardening_suite(
 
     # 3. release_mode="stop" + LocalMaster.reconcile() does NOT trigger LATE_CREATE!
     api_stop = _FakeAutoDLAPI()
+    live = {51515: 456}
     ad_stop = AutoDLAdapter(
         root=tmp_path / "s_stop",
         runner=lambda argv, *, input=None, timeout=None: subprocess.CompletedProcess(
@@ -355,8 +356,8 @@ def test_autodl_redteam_hardening_suite(
         ),
         api_client=api_stop,
         tunnel_launcher=lambda cmd: _FakeProc(pid=51515),  # type: ignore[arg-type,return-value]
-        process_birth=lambda pid: 456,
-        terminate_pid=lambda pid, birth: None,
+        process_birth=live.get,
+        terminate_pid=lambda pid, birth: live.pop(pid),
         release_mode="stop",
     )
     m = LocalMaster(tmp_path / "state_stop", compute={"autodl": ad_stop})

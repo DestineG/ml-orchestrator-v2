@@ -57,13 +57,19 @@ def test_local_peer_and_tunnel_verify_birth_on_a_pidfd(
 def test_tunnel_extends_ports_but_respects_release(tmp_path: Path) -> None:
     proc = Mock(pid=25, stdout=None, stderr=None)
     proc.poll.return_value = None
-    launch, stop = Mock(return_value=proc), Mock()
+    live: dict[int, int] = {}
+
+    def spawn(cmd: list[str]) -> Mock:
+        live[proc.pid] = 101
+        return proc
+
+    launch, stop = Mock(side_effect=spawn), Mock(side_effect=lambda pid, birth: live.pop(pid))
     manager = ReverseTunnelManager(
         RemoteConfig(),
         lambda *args: ["ssh"],
         "IGNORED",
         launcher=launch,
-        process_birth=lambda pid: 101,
+        process_birth=live.get,
         terminate_pid=stop,
     )
     manager.ensure(tmp_path, "example.org", 22, (9001,))
@@ -74,6 +80,7 @@ def test_tunnel_extends_ports_but_respects_release(tmp_path: Path) -> None:
     (tmp_path / "release").touch()
     manager.stop_locked(tmp_path)
     manager.maybe_heal(tmp_path)
+    assert not live
     assert launch.call_count == 2 and not (tmp_path / "tunnel.json").exists()
 
 

@@ -72,12 +72,18 @@ def _requote(
         ):
             if extension:
                 # The lease keeps its contracted rate.
-                return replace(offer, account_balance=fresh.account_balance)
+                return replace(
+                    offer,
+                    account_balance=fresh.account_balance,
+                    balance_refreshable=fresh.balance_refreshable,
+                    wallet_opening_balance=None,
+                )
             # Never raise a lower bound from a sibling target or warm inspection.
             return replace(
                 offer,
                 account_balance=balance_bound(offer.account_balance, fresh.account_balance),
                 rate_per_hour=fresh.rate_per_hour,
+                balance_refreshable=fresh.balance_refreshable,
             )
     raise CapacityUnavailable("assigned offer unavailable" if extension else "offer withdrawn")
 
@@ -111,7 +117,7 @@ class WalletQuotes:
         return revisions
 
     def _stale_cache(self, provider: ComputeAdapter, offer: Offer, revision: int) -> bool:
-        if not revision or not hasattr(provider, "fresh_offers"):
+        if not offer.balance_refreshable or not revision or not hasattr(provider, "fresh_offers"):
             return False
         # Adapters stamp the start of a fetch. An older in-flight fetch can
         # overwrite the cache even after another controller has settled.
@@ -191,6 +197,8 @@ def admit(
     now: float | None = None,
 ) -> float:
     unit = offer.billing_unit
+    if unit == "NONE" and offer.rate_per_hour > 0:
+        raise BudgetExceeded("positive rates require a billing unit")
     budget = json.loads(grant["budgets_json"]).get(unit)
     if budget is None and unit != "NONE":
         raise BudgetExceeded(unit)
@@ -201,8 +209,17 @@ def admit(
     if limit is not None and actual + upper + new > limit:
         raise BudgetExceeded(unit)
     if unit != "NONE" and floor is not None:
-        _, reserved = costs(conn, None, unit, offer.billing_account_id or offer.provider_id, now=now)
+        settled, reserved = costs(
+            conn, None, unit, offer.billing_account_id or offer.provider_id, now=now
+        )
+        # Live observations already include settled charges. A static opening
+        # balance needs all wallet debits, including siblings under other grants.
         balance = offer.account_balance
+        opening = offer.wallet_opening_balance
+        if opening is None and not offer.balance_refreshable:
+            opening = balance
+        if opening is not None:
+            balance = balance_bound(balance, opening - settled)
         if balance is None or not math.isfinite(balance) or balance - reserved - new < floor:
             raise BalanceBelowFloor(unit)
     return new
@@ -282,6 +299,7 @@ def offers_for(
 
     offers: list[Offer] = []
     wallet_bounds: dict[Wallet, float | None] = {}
+    openings: dict[Wallet, float] = {}
     for provider in providers:
         adapter = compute[provider]
         if isinstance(adapter, AutoDLAdapter):
@@ -294,8 +312,15 @@ def offers_for(
             key = wallet(o)
             prior = wallet_bounds.get(key, o.account_balance)
             wallet_bounds[key] = balance_bound(prior, o.account_balance)
+            if not o.balance_refreshable and o.account_balance is not None:
+                openings[key] = min(openings.get(key, math.inf), o.account_balance)
         offers.extend(ranked(o, needs) for o in choices)
-    offers = [replace(o, account_balance=wallet_bounds[wallet(o)]) for o in offers]
+    offers = [
+        replace(
+            o, account_balance=wallet_bounds[wallet(o)], wallet_opening_balance=openings.get(wallet(o))
+        )
+        for o in offers
+    ]
     if not offers and image_error:
         raise image_error
     offers.sort(key=lambda o: (prefs.index(o.hardware) if prefs else 0, -o.speed_rank))

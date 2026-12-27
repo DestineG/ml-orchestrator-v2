@@ -124,6 +124,7 @@ def test_ssh_inspection_respects_pending_rejected_and_release(tmp_path: Path) ->
     for did in ("pending", "rejected", "expired", "racing"):
         slot = tmp_path / did / "1"
         slot.mkdir(parents=True)
+        (slot.parent / "policy.json").write_text(backend._policy)
         (slot / "pending").write_text(str(time.time() + 60 if did == "pending" else 0))
     (tmp_path / "rejected/1/rejected").touch()
     assert not backend.inspect("pending") and not backend.inspect("rejected")

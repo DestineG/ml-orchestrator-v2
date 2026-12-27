@@ -20,6 +20,7 @@ from ml_orch_v2.master import DEV, LocalMaster, costs
 from ml_orch_v2.types import (
     STRICT_DEADLINE_SQL,
     BalanceBelowFloor,
+    BootstrapFailed,
     Budget,
     CapacityUnavailable,
     EnsureSpec,
@@ -79,7 +80,7 @@ def launch(ssh, did="d", **kwargs):
     return ssh.ensure(did, spec, time.time() + 10, time.time() + 100)
 
 
-@pytest.mark.parametrize("unit,rate,strict", [("NONE", 0, False), ("CU", 0, True), ("NONE", 1, True)])
+@pytest.mark.parametrize("unit,rate,strict", [("NONE", 0, False), ("CU", 0, True), ("CU", 1, True)])
 def test_lifecycle_and_sql_agree_at_stop_by(tmp_path, unit, rate, strict):
     runner = Host()
     ssh = adapter(
@@ -87,10 +88,12 @@ def test_lifecycle_and_sql_agree_at_stop_by(tmp_path, unit, rate, strict):
         runner,
         billing_unit=unit,
         rate_per_hour=rate,
+        release_mode="cleanup",
         mounted_volumes=("local",),
         network_zones=("local",),
     )
     assert "lifecycle" not in asdict(ssh.offer)
+    assert not ssh.offer.balance_refreshable
     assert ssh.offer.lifecycle == ("paid_attached" if strict else "free_attached")
     assert classify_lifecycle("ephemeral", unit, rate) == "paid_ephemeral"
     with closing(LocalMaster(tmp_path, {"ssh": ssh})) as master:
@@ -117,6 +120,14 @@ def test_lifecycle_and_sql_agree_at_stop_by(tmp_path, unit, rate, strict):
         {"lifecycle": "free_attached", "power_on_command": ("start",)},
         {"lifecycle": "paid_attached"},
         {"lifecycle": "paid_attached", "rate_per_hour": 2},
+        {"rate_per_hour": 1, "release_mode": "cleanup"},
+        {"billing_unit": "NONE", "rate_per_hour": 1, "stop_command": ("stop",)},
+        {"billing_unit": "USD"},
+        {"billing_unit": "USD", "lifecycle": "paid_attached"},
+        {"billing_unit": "USD", "power_on_command": ("start",)},
+        MANAGED | {"release_mode": "cleanup"},
+        MANAGED | {"billing_unit": "NONE"},
+        MANAGED | {"physical_host_id": " "},
         {"power_on_command": ("start",)},
         {"stop_command": ("stop",)},
         {"release_mode": "stop"},
@@ -138,6 +149,33 @@ def test_lifecycle_and_sql_agree_at_stop_by(tmp_path, unit, rate, strict):
 def test_invalid_settings_fail_before_io(tmp_path, options):
     with pytest.raises(ValueError):
         adapter(tmp_path, Host(), **options)
+
+
+@pytest.mark.parametrize("value", [True, False, float("nan"), float("inf"), -float("inf")])
+@pytest.mark.parametrize(
+    "field",
+    [
+        "ram_gb",
+        "disk_gb",
+        "rate_per_hour",
+        "account_balance",
+        "ready_timeout_s",
+        "startup_timeout_s",
+        "control_timeout_s",
+        "usage_cache_ttl_s",
+    ],
+)
+def test_ssh_rejects_nonfinite_and_boolean_numbers(tmp_path, field, value):
+    runner = Mock()
+    opts = {"ram_gb": 16, "disk_gb": 100, **MANAGED, field: value}
+    with pytest.raises(ValueError, match=field):
+        SSHAdapter("lab", (), "cpu", root=tmp_path, runner=runner, **opts)
+    runner.assert_not_called()
+
+
+def test_legacy_positive_rate_remains_strict_even_without_billing_unit():
+    row = {"ownership": "attached", "billing_unit": "NONE", "rate_per_hour": 1.0}
+    assert classify_lifecycle(**row) == "paid_attached" and is_strict_deadline(row)
 
 
 @pytest.mark.parametrize(
@@ -180,7 +218,7 @@ port = 2222
 {common}
 [compute.rental]
 type = "ssh"
-{common}
+{common.replace('host = "lab"', 'host = "rental"')}
 billing_unit = "USD"
 network_zones = ["vpn"]
 power_on_command = ["on", "rental"]
@@ -202,6 +240,50 @@ usage_cache_ttl_s = 2
     config["compute"]["rental"]["stop_command"] = "shutdown"
     with pytest.raises(ValueError, match="stop_command"):
         targets(tmp_path / "slots", config, state_root=tmp_path)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "control,other",
+    [
+        (MANAGED, {}),
+        (MANAGED, MANAGED),
+        (MANAGED, {"billing_unit": "USD", "release_mode": "cleanup"}),
+        ({"billing_unit": "USD", "stop_command": ("stop",)}, {}),
+        ({"billing_unit": "USD", "stop_command": ("stop",), "release_mode": "cleanup"}, {}),
+        (MANAGED | {"port": 2203}, {"ssh_args": ["-p", "2203"]}),
+        (MANAGED | {"port": 2203}, {"ssh_args": ["-oPort=2203"]}),
+        (MANAGED | {"physical_host_id": "A"}, {"physical_host_id": "B"}),
+        (
+            MANAGED | {"physical_host_id": "node-1"},
+            {"host": "other", "port": 2222, "physical_host_id": "NODE-1"},
+        ),
+    ],
+)
+def test_power_controls_require_exclusive_ssh_host(tmp_path, reverse, control, other):
+    options = {"type": "ssh", "hardware": "L4", "ram_gb": 16, "disk_gb": 100}
+    first = options | {"host": "alice@LAB.", "gpus": [0]} | control
+    second = options | {"host": "bob@lab", "gpus": [1], "port": 22} | other
+    if "ssh_args" in other:
+        second.pop("port")
+    pair = (first, second) if not reverse else (second, first)
+    with pytest.raises(ValueError, match="physical host"):
+        targets(tmp_path, {"targets": {"first": pair[0], "second": pair[1]}})
+
+
+def test_injected_ssh_targets_protect_power_hosts_and_allow_unmanaged_sharing(tmp_path):
+    runner = Host()
+    first = adapter(tmp_path / "first", runner)
+    other = adapter(tmp_path / "second", runner, billing_unit="CU", release_mode="cleanup")
+    with closing(LocalMaster(tmp_path, {"first": first, "second": other})):
+        pass
+    managed = adapter(tmp_path / "managed", runner, **MANAGED)
+    with pytest.raises(ValueError, match="physical host"):
+        LocalMaster(tmp_path, {"first": first, "managed": managed})
+    distinct = adapter(tmp_path / "distinct", runner, port=2202)
+    with closing(LocalMaster(tmp_path, {"managed": managed, "distinct": distinct})):
+        pass
+    assert not runner.calls
 
 
 def test_transport_exports_and_python_deadline():
@@ -233,7 +315,7 @@ def test_forward_heal_and_release_without_os_signals(tmp_path, host):
         assert argv[argv.index("--") + 1] == host
         assert argv[argv.index("-p") + 1] == "2200"
         assert [argv[i + 1] for i, arg in enumerate(argv) if arg == "-R"] == [
-            "127.0.0.1:7100:127.0.0.1:7100",
+            "[::1]:7100:[::1]:7100",
             "127.0.0.1:7200:127.0.0.1:7200",
         ]
         proc = Mock(pid=99 + len(processes), stdout=io.BytesIO(b"TUNNEL_READY\n"), stderr=io.BytesIO())
@@ -311,10 +393,12 @@ def test_power_on_uncertainty_recovers_from_policy(tmp_path, failure):
         return {}
 
     ssh = adapter(tmp_path, checked_run, startup_timeout_s=0, **MANAGED)
-    with pytest.raises(PendingVerify) as error:
+    ambiguous = failure in {"start", "launch"}
+    with pytest.raises(PendingVerify if ambiguous else BootstrapFailed) as error:
         launch(ssh, bind_access=bind)
-    assert "private-argument" not in error.value.detail
-    assert (tmp_path / "d/1/uncertain").exists() and not (tmp_path / "d/1/active").exists()
+    assert "private-argument" not in getattr(error.value, "detail", str(error.value))
+    assert (tmp_path / "d/1/uncertain").exists() is ambiguous
+    assert not (tmp_path / "d/1/active").exists()
     with pytest.raises(PendingVerify):
         launch(ssh)
     assert runner.calls.count("start") == 1
@@ -323,7 +407,7 @@ def test_power_on_uncertainty_recovers_from_policy(tmp_path, failure):
         {"host": "lab"},
         {"port": 2222},
         {"stop_command": ("stop", "other")},
-        {"release_mode": "cleanup"},
+        {"physical_host_id": "other-host"},
     ):
         assert not adapter(tmp_path, runner, **(MANAGED | drift)).release("d").clean
     assert "stop" not in runner.calls
@@ -348,6 +432,241 @@ def test_crash_after_power_intent_does_not_release_on_stale_stopped(tmp_path):
     assert peer.release("d").clean and not (tmp_path / "owner").exists()
 
 
+def test_async_stop_retries_confirm_status_even_after_boot_intent_removed(tmp_path):
+    runner = Host()
+    marker = tmp_path / "d/1/powering_on"
+
+    def slow_stop(argv, **kwargs):
+        if argv[0] == "start":
+            runner(argv, **kwargs)
+            raise TimeoutError("start ACK lost")
+        if argv[0] == "stop":
+            runner.calls.append("stop")
+            return subprocess.CompletedProcess(argv, 0, "")
+        if argv[0] == "state" and "stop" in runner.calls:
+            assert not marker.exists()
+        return runner(argv, **kwargs)
+
+    ssh = adapter(tmp_path, slow_stop, **MANAGED)
+    with pytest.raises(PendingVerify):
+        launch(ssh)
+    assert marker.exists()
+    assert not ssh.release("d").clean
+    assert not marker.exists() and (tmp_path / "owner").is_file()
+    assert not (tmp_path / "d/released").exists()
+    runner.state = "stopped"
+    result = adapter(tmp_path, slow_stop, **MANAGED).release("d")
+    assert result.clean and not result.never_created
+    assert runner.calls[-1] == "state" and runner.calls.count("stop") == 1
+    assert not (tmp_path / "owner").exists()
+
+
+@pytest.mark.parametrize("state", ["stopped", "running"])
+def test_uncertain_start_requires_stop_ack_even_after_ready_deadline(tmp_path, state):
+    runner = Host()
+    runner.fail.update({"start", "stop"})
+    runner.state = state
+    ssh = adapter(tmp_path, runner, **MANAGED)
+    with pytest.raises(PendingVerify):
+        launch(ssh)
+    marker = tmp_path / "d/1/powering_on"
+    marker.write_text("0")
+    assert not ssh.release("d").clean
+    assert marker.exists() and (tmp_path / "owner").is_file()
+    runner.state = "stopped"
+    assert not adapter(tmp_path, runner, **MANAGED).release("d").clean
+    assert not (tmp_path / "d/released").exists()
+    runner.fail.clear()
+    assert ssh.release("d").clean
+    assert runner.calls[-2:] == ["stop", "state"]
+    assert not (tmp_path / "owner").exists()
+
+
+@pytest.mark.parametrize("phase", ["start", "bind", "active"])
+def test_without_status_only_confirmed_start_can_trust_a_successful_stop(tmp_path, phase):
+    runner = Host()
+    config = MANAGED | {"status_command": ()}
+    ssh = adapter(tmp_path, runner, **config)
+    if phase == "start":
+        runner.fail.add("start")
+        with pytest.raises(PendingVerify):
+            launch(ssh)
+        (tmp_path / "d/1/powering_on").write_text("0")
+    elif phase == "bind":
+        with pytest.raises(BootstrapFailed):
+            launch(ssh, bind_access=Mock(side_effect=RuntimeError))
+    else:
+        launch(ssh)
+    peer = adapter(tmp_path, runner, **config)
+    runner.fail.add("stop")
+    assert not peer.release("d").clean
+    runner.fail.clear()
+    assert peer.release("d").clean is (phase != "start")
+    assert (tmp_path / "owner").exists() is (phase == "start")
+    assert runner.calls.count("stop") == 2
+
+
+@pytest.mark.parametrize("owner", [None, "real:1:t"])
+def test_unowned_expired_contender_does_not_poison_paid_inspection(tmp_path, owner):
+    runner = Host()
+    ssh = adapter(tmp_path, runner, **MANAGED)
+    contender = tmp_path / "stale/1"
+    contender.mkdir(parents=True)
+    (contender / "pending").write_text("0")
+    if owner:
+        launch(ssh, "real")
+        assert (tmp_path / "owner").read_text() == owner
+    before = list(runner.calls)
+    assert not ssh.inspect("stale") and runner.calls == before
+    found = ssh.inspect()
+    assert [r.device_lease_id for r in found] == (["real"] if owner else [])
+    assert runner.calls == before + (["state", "inspect"] if owner else [])
+    if owner:
+        assert ssh.release("real").clean
+
+
+@pytest.mark.parametrize("phase", ["ready", "bind", "tunnel"])
+@pytest.mark.parametrize("fence", ["release", "cancel"])
+def test_cancelled_ssh_setup_does_no_later_work(tmp_path, phase, fence):
+    runner = Host()
+    cancelled = threading.Event()
+
+    def cancel():
+        if fence == "release":
+            (tmp_path / "d/release").touch()
+        else:
+            cancelled.set()
+
+    def with_probe(argv, **kwargs):
+        reply = runner(argv, **kwargs)
+        if runner.calls[-1] == "probe" and phase == "ready":
+            cancel()
+        return reply
+
+    def bind():
+        runner.calls.append("bind")
+        if phase == "bind":
+            cancel()
+        return {"stores": [{"driver": "http", "namespace": "http://localhost:7100"}]}
+
+    def tunnel(*args, deadline):
+        assert time.time() < deadline <= time.time() + 10
+        runner.calls.append("tunnel")
+        cancel()
+
+    ssh = adapter(tmp_path, with_probe, reverse_tunnel=True, **MANAGED)
+    ssh._tunnels.ensure = tunnel
+    with remote.transport_guard(cancelled.is_set), pytest.raises(BootstrapFailed):
+        launch(ssh, bind_access=bind)
+    extra = {"ready": [], "bind": ["bind"], "tunnel": ["bind", "tunnel"]}
+    assert runner.calls == ["start", "state", "probe", *extra[phase]]
+    assert ssh.release("d").clean and runner.state == "stopped"
+
+
+@pytest.mark.parametrize("failure", ["python", "bind", "tunnel"])
+def test_master_releases_paid_host_immediately_on_prelaunch_failure(tmp_path, failure):
+    runner = Host()
+
+    def probe(argv, **kwargs):
+        reply = runner(argv, **kwargs)
+        if runner.calls[-1] == "probe" and failure == "python":
+            reply.stdout = "3.7"
+        return reply
+
+    ssh = adapter(
+        tmp_path / "ssh",
+        probe,
+        network_zones=("local",),
+        mounted_volumes=("local",),
+        reverse_tunnel=True,
+        **MANAGED,
+    )
+    if failure == "tunnel":
+        ssh._tunnels.ensure = Mock(side_effect=OSError("private-argument"))
+    with closing(LocalMaster(tmp_path, {"ssh": ssh})) as master:
+        master.create_grant(Grant("g", ("ssh",), budgets={"CU": Budget()}))
+        if failure == "bind":
+            master._bind_and_record_expiries = Mock(side_effect=RuntimeError("private-argument"))
+        with pytest.raises(BootstrapFailed) as err:
+            master.submit("g", TaskSpec(("train",), duration_s=120))
+        assert "private-argument" not in str(err.value)
+        assert not master.leases() and not (ssh.root / "owner").exists()
+    assert runner.state == "stopped" and "launch" not in runner.calls
+    assert "cleanup" in runner.calls and runner.calls[-2:] == ["stop", "state"]
+
+
+def test_power_cli_cannot_start_is_definitive(tmp_path, monkeypatch):
+    spawn = Mock(side_effect=FileNotFoundError("private-argument"))
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    ssh = adapter(tmp_path, remote.run, **MANAGED)
+    with pytest.raises(BootstrapFailed, match="could not start"):
+        launch(ssh)
+    assert not (tmp_path / "d/1/powering_on").exists()
+    proof = ssh.release("d")
+    assert proof.clean and proof.never_created and not (tmp_path / "owner").exists()
+    spawn.assert_called_once()
+
+
+def test_stubborn_tunnel_does_not_block_cleanup_or_paid_shutdown(tmp_path):
+    runner = Host()
+    live = {55: 80}
+
+    def terminate(pid, birth):
+        assert (pid, birth) == (55, 80)
+        raise RuntimeError("private-argument")
+
+    ssh = adapter(tmp_path, runner, process_birth=live.get, terminate_pid=terminate, **MANAGED)
+    launch(ssh)
+    tunnel = tmp_path / "d/tunnel.json"
+    tunnel.write_text(json.dumps({"pid": 55, "birth": 80}))
+    result = ssh.release("d")
+    assert not result.clean and "tunnel" in result.warning and "private-argument" not in result.warning
+    assert runner.calls[-3:] == ["cleanup", "stop", "state"] and runner.state == "stopped"
+    assert tunnel.exists() and (tmp_path / "owner").exists()
+    live.clear()
+    assert ssh.release("d").clean
+    assert not tunnel.exists() and not (tmp_path / "owner").exists()
+    assert runner.calls.count("stop") == 1
+
+
+def test_release_interrupts_an_inflight_tunnel_holding_the_device_lock(tmp_path):
+    runner = Host()
+    reading, unblock = threading.Event(), threading.Event()
+
+    def delayed_read(size):
+        reading.set()
+        unblock.wait(6)
+        return b""
+
+    proc = Mock(pid=77, stderr=io.BytesIO())
+    proc.poll.return_value = None
+    proc.stdout.readline.side_effect = delayed_read
+    proc.terminate.side_effect = unblock.set
+    ssh = adapter(
+        tmp_path,
+        runner,
+        reverse_tunnel=True,
+        tunnel_launcher=lambda argv: proc,
+        process_birth=lambda pid: 33,
+        terminate_pid=Mock(),
+        **MANAGED,
+    )
+    plan = {"stores": [{"driver": "http", "namespace": "http://localhost:7100"}]}
+    with ThreadPoolExecutor(2) as pool:
+        started = pool.submit(launch, ssh, access_plan=plan)
+        try:
+            assert reading.wait(3)
+            released = pool.submit(ssh.release, "d")
+            assert released.result(timeout=3).clean
+            with pytest.raises(BootstrapFailed):
+                started.result(timeout=3)
+        finally:
+            unblock.set()
+    proc.terminate.assert_called_once()
+    assert runner.state == "stopped" and "launch" not in runner.calls
+    assert not (tmp_path / "d/tunnel.json").exists() and not (tmp_path / "owner").exists()
+
+
 def test_stop_must_be_verified_and_retry_accepts_lost_ack(tmp_path):
     runner = Host()
     ssh = adapter(tmp_path, runner, **MANAGED)
@@ -362,7 +681,9 @@ def test_stop_must_be_verified_and_retry_accepts_lost_ack(tmp_path):
 
 def test_paid_cleanup_warns_and_never_stops_host(tmp_path):
     runner = Host()
-    ssh = adapter(tmp_path, runner, billing_unit="USD", lifecycle="paid_attached")
+    ssh = adapter(
+        tmp_path, runner, billing_unit="USD", lifecycle="paid_attached", release_mode="cleanup"
+    )
     assert ssh.release_mode == "cleanup" and not ssh.capabilities.lazy_storage_bind
     launch(ssh)
     proof = ssh.release("d")
@@ -417,6 +738,7 @@ def test_balance_ttl_does_not_fall_back_to_old_or_static_quote(tmp_path, monkeyp
         return subprocess.CompletedProcess(argv, 0, reply)
 
     ssh = adapter(tmp_path, balance, account_balance=99, balance_command=("wallet", "name with spaces"))
+    assert ssh.offer.balance_refreshable
     monkeypatch.setattr(time, "monotonic", lambda: now)
     assert ssh.offers(HardwareNeeds())[0].account_balance == 10.5
     now += 19
@@ -498,6 +820,7 @@ def test_a2_counterexample_7_refresh_after_shared_wallet_settlement(tmp_path, op
         billing_unit="CU",
         billing_account_id="shared",
         rate_per_hour=3,
+        release_mode="cleanup",
         balance_command=("balance",),
         usage_cache_ttl_s=600,
         network_zones=("local",),

@@ -24,6 +24,7 @@ class Cloud:
         self.api = _FakeAutoDLAPI()
         self.sessions = set()
         self.stops = []
+        self.tunnels = {}
         self.on_create = lambda: None
         self.reject = False
 
@@ -58,14 +59,20 @@ class Cloud:
     def controller(self):
         slots = self.root / "slots" / self.provider
         if self.provider == "autodl":
+
+            def launch_tunnel(cmd):
+                proc = _FakeProc()
+                self.tunnels[proc.pid] = 100
+                return proc
+
             adapter = compute_autodl.AutoDLAdapter(
                 root=slots,
                 runner=self.runner,
                 api_client=self.request,
                 shapes={"4090D": ("4090D", 1, 60, 50, 2.2)},
-                tunnel_launcher=lambda cmd: _FakeProc(),
-                process_birth=lambda pid: 100,
-                terminate_pid=lambda pid, birth: None,
+                tunnel_launcher=launch_tunnel,
+                process_birth=self.tunnels.get,
+                terminate_pid=lambda pid, birth: self.tunnels.pop(pid),
             )
         else:
             adapter = compute_colab.ColabAdapter(

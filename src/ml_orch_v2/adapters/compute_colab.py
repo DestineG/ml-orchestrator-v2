@@ -23,7 +23,6 @@ from ..types import (
     HardwareIneligible,
     HardwareNeeds,
     InspectResult,
-    Json,
     Offer,
     PendingVerify,
     ProviderAuthError,
@@ -45,6 +44,7 @@ from .remote import (
     run,
     slot_lock,
     slots,
+    validate_number,
     write_marker,
 )
 
@@ -137,31 +137,42 @@ class ColabAdapter(DetachedLease):
             control_timeout_s,
             startup_timeout_s,
         )
+        if not command:
+            raise ValueError("invalid Colab command")
+        validate_number("timeout", timeout)
+        validate_number("absence_grace_s", absence_grace_s, allow_zero=True)
+        validate_number("usage_cache_ttl_s", usage_cache_ttl_s, allow_zero=True)
+        validate_number("breaker_cooldown_s", breaker_cooldown_s, allow_zero=True)
+        validate_number("assign_request_timeout_s", assign_request_timeout_s)
         self.create_timeout_s = self.timeout + self.remote.startup_timeout_s
+        validate_number("create_timeout_s", self.create_timeout_s)
         self.control_timeout_s = control_timeout_s
-        if not command or absence_grace_s < 0 or not 0 < timeout < float("inf"):
-            raise ValueError("invalid Colab command, timeout or absence grace")
         self.provider_id, self.command = provider_id, tuple(command)
         self.absence_grace_s = absence_grace_s
         self.shapes = dict(SHAPES if shapes is None else shapes)
         self.fixed_ram = set(FIXED) if fixed_ram is None else {s.lower() for s in fixed_ram}
         self.high_mem = high_mem
-        self.usage_cache_ttl_s = max(0.0, float(usage_cache_ttl_s))
+        self.usage_cache_ttl_s = float(usage_cache_ttl_s)
         self.assign_request_timeout_s = max(10, int(assign_request_timeout_s))
-        self.breaker_cooldown_s = max(0.0, float(breaker_cooldown_s))
+        self.breaker_cooldown_s = float(breaker_cooldown_s)
         self._balance_cache: tuple[float | None, float] | None = None
         self._breaker_until: float = 0.0
         self._fast_503_streak: int = 0
         self._last_sessions: tuple[set[str], float] | None = None
         self.transport = transport
-        if high_mem:
-            for model, (ram, disk, rate) in self.shapes.items():
-                if model.lower() in self.fixed_ram:
-                    continue
-                if model.upper() == "A100":
-                    self.shapes[model] = (max(ram, 167.1), disk, rate)
-                elif model.upper() == "T4":
-                    self.shapes[model] = (max(ram, 51), disk, 1.27 if rate == SHAPES["T4"][2] else rate)
+        self._configure_shapes()
+
+    def _configure_shapes(self) -> None:
+        for model, (ram, disk, rate) in self.shapes.items():
+            validate_number(f"Colab {model} ram_gb", ram)
+            validate_number(f"Colab {model} disk_gb", disk)
+            validate_number(f"Colab {model} rate_per_hour", rate, allow_zero=True)
+            if not self.high_mem or model.lower() in self.fixed_ram:
+                continue
+            if model.upper() == "A100":
+                self.shapes[model] = (max(ram, 167.1), disk, rate)
+            elif model.upper() == "T4":
+                self.shapes[model] = (max(ram, 51), disk, 1.27 if rate == SHAPES["T4"][2] else rate)
 
     @property
     def active_transport(self) -> str:
@@ -636,9 +647,6 @@ class ColabAdapter(DetachedLease):
             name,
             detail=redact(f"colab new rc={result.returncode}: {excerpt}")[:512],
         )
-
-    def send_control(self, device_lease_id: str, generation: int, payload: Json) -> None:
-        super().send_control(device_lease_id, generation, payload)
 
     def connection(self, did: str) -> tuple[list[str], str]:
         name = "orch-" + did

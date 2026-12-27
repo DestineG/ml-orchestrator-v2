@@ -4,7 +4,9 @@ import json
 import math
 import sqlite3
 import subprocess
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from http.client import HTTPException
 from time import monotonic
 from urllib.parse import urlsplit
@@ -28,6 +30,29 @@ from .types import (
     TaskSpec,
     is_strict_deadline,
 )
+
+
+@dataclass(slots=True)
+class _Scan:
+    """Observations are shared only within one pass, including provider failures."""
+
+    clock: Callable[[], float]
+    sync: SyncFn
+    inventories: dict[str, dict[str, InspectResult]] = field(default_factory=dict)
+    failures: dict[str, Exception] = field(default_factory=dict)
+    frozen: set[tuple[str, int]] = field(default_factory=set)
+
+    @staticmethod
+    def paid_deadline(row: Json, now: float) -> bool:
+        return now >= row["stop_by"] and is_strict_deadline(row)
+
+
+@dataclass(frozen=True, slots=True)
+class _StorageEvidence:
+    verifying: bool
+    terminal: bool
+    failed: bool = False
+    transient: bool = False
 
 
 class ReconcilerMixin(MasterContext):
@@ -305,28 +330,44 @@ class ReconcilerMixin(MasterContext):
                 self.db.event("refresh_error", d, error=type(exc).__name__)
                 return None
 
-        if len(groups) > 1:
-            with ThreadPoolExecutor(max_workers=min(16, len(groups))) as pool:
-                results = list(pool.map(isolated, groups))
+        self._renew_stores(d, tid, now, expiries, list(groups), isolated)
+
+    def _renew_stores(
+        self,
+        d: Json,
+        tid: str,
+        now: float,
+        expiries: dict[str, float],
+        keys: list[str],
+        renew: Callable[[str], tuple[str, float] | None],
+    ) -> None:
+        if len(keys) > 1:
+            with ThreadPoolExecutor(max_workers=min(16, len(keys))) as pool:
+                results = list(pool.map(renew, keys))
         else:
-            results = [isolated(target_id)]
-        if any(results):
-            for result in results:
-                if result and result[1]:
-                    expiries[result[0]] = result[1]
-            with self.db.transaction() as c:
-                # A slower concurrent refresh must never move the stored expiry backwards.
-                prior = c.execute(
-                    "SELECT token_expiries_json FROM task_leases WHERE task_lease_id=?", (tid,)
-                ).fetchone()
-                for key, previous in json.loads(prior[0] or "{}").items():
-                    expiries[key] = max(previous, expiries.get(key, 0))
-                c.execute(
-                    """UPDATE task_leases SET refreshed_at=?,token_expiries_json=? WHERE task_lease_id=?
-                    AND phase='running' AND EXISTS(SELECT 1 FROM device_leases WHERE device_lease_id=?
-                    AND generation=? AND NOT release_requested AND stop_by>?)""",
-                    (now, json.dumps(expiries), tid, did, gen, self.clock()),
-                )
+            results = [renew(keys[0])]
+        if not any(results):
+            return
+        for result in results:
+            if result and result[1]:
+                expiries[result[0]] = result[1]
+        with self.db.transaction() as c:
+            # A slower concurrent refresh must never move the stored expiry backwards.
+            prior = c.execute(
+                "SELECT token_expiries_json FROM task_leases WHERE task_lease_id=?", (tid,)
+            ).fetchone()
+            if not prior:
+                return
+            for key, previous in json.loads(prior[0] or "{}").items():
+                expiries[key] = max(previous, expiries.get(key, 0))
+            c.execute(
+                """UPDATE task_leases SET refreshed_at=?1,token_expiries_json=?2
+                WHERE task_lease_id=?3 AND device_lease_id=?4 AND generation=?5
+                AND phase='running' AND NOT token_revoked AND NOT stop_requested
+                AND EXISTS(SELECT 1 FROM device_leases WHERE device_lease_id=?4 AND generation=?5
+                    AND phase='active' AND NOT release_requested AND NOT device_released AND stop_by>?6)""",
+                (now, json.dumps(expiries), tid, d["device_lease_id"], d["generation"], self.clock()),
+            )
 
     @scoped
     def reconcile(self, now: float | None = None, *, dispatch_due: bool = False) -> None:
@@ -431,7 +472,9 @@ class ReconcilerMixin(MasterContext):
         # cannot hide late devices or turn delayed observations into fresh ones.
         provider = self.compute[provider_id]
         rev = self.db.one("SELECT coalesce(max(release_rev),0) AS rev FROM device_leases")["rev"]
-        rows = bounded_probe(lambda: provider.inspect(did), timeout)
+        rows = bounded_probe(
+            lambda: provider.inspect(did), timeout, key=(self.root, provider_id, "inventory", did)
+        )
         inventory = {item.device_lease_id: item for item in rows if did in (None, item.device_lease_id)}
         affected: set[tuple[str, int]] = set()
         with self.db.transaction() as c:
@@ -477,310 +520,20 @@ class ReconcilerMixin(MasterContext):
         def observation_time() -> float:
             return self.clock() if fixed is None else fixed
 
-        now = observation_time()
-        inventories: dict[str, dict[str, InspectResult]] = {}
-        failures: dict[str, Exception] = {}
-        frozen: set[tuple[str, int]] = set()
-
-        def inventory(provider_id: str, verify_until: float | None = None) -> dict[str, InspectResult]:
-            if provider_id in failures:
-                raise failures[provider_id]
-            if provider_id not in inventories:
-                try:
-                    timeout = (
-                        20.0
-                        if verify_until is None
-                        else verify_until - (fixed if fixed is not None else self.clock())
-                    )
-                    inventories[provider_id], affected = self._inventory(provider_id, timeout=timeout)
-                    frozen.update(affected)
-                except Exception as exc:
-                    failures[provider_id] = exc
-                    raise
-            return inventories[provider_id]
-
-        def paid_deadline(row: Json) -> bool:
-            return now >= row["stop_by"] and is_strict_deadline(row)
-
-        def release_if_due(row: Json) -> bool:
-            # Provider and storage calls can take longer than a sibling's remaining lease.
-            nonlocal now
-            if fixed is None:
-                now = self.clock()
-            if not paid_deadline(row):
-                return False
-            self.release(row["device_lease_id"], "DEADLINE", row["generation"], deadline_at=now)
-            return True
-
+        scan = _Scan(observation_time, sync_fn)
+        started_at = scan.clock()
         for d in sorted(
             self.leases(),
-            key=lambda row: (not row["release_requested"], not paid_deadline(row), row["stop_by"]),
+            key=lambda row: (
+                not row["release_requested"],
+                not scan.paid_deadline(row, started_at),
+                row["stop_by"],
+            ),
         ):
             did, gen = d["device_lease_id"], d["generation"]
             started = monotonic()
             try:
-                if d["release_requested"]:
-                    self.release(did, d["release_reason"] or "RELEASE", gen)
-                    continue
-                if release_if_due(d):
-                    continue
-                if now < d["stop_by"]:
-                    self._control(did, gen)
-                    if release_if_due(d):
-                        continue
-                    try:
-                        with self.diag.scope(device=did, generation=gen):
-                            self.refresh(d, now)
-                    except (
-                        OSError,
-                        HTTPException,
-                        ValueError,
-                        KeyError,
-                        subprocess.SubprocessError,
-                    ) as exc:
-                        self.db.event("refresh_error", d, error=type(exc).__name__)
-                    if release_if_due(d):
-                        continue
-                verification = self.db.rows(
-                    """SELECT receipt_ref FROM task_leases WHERE device_lease_id=?
-                    AND generation=? AND (receipt_ref IS NOT NULL OR verify_until IS NOT NULL)
-                    AND phase!='ended'""",
-                    did,
-                    gen,
-                )
-                storage_failed = False
-                storage_transient = False
-                try:
-                    with self.diag.scope(device=did, generation=gen):
-                        terminal = bool(verification and verification[0]["receipt_ref"]) or sync_fn(
-                            self.db, self.storage, d, self.diag, clock=observation_time
-                        )
-                except (
-                    OSError,
-                    HTTPException,
-                    ValueError,
-                    KeyError,
-                    TypeError,
-                    OrchError,
-                    sqlite3.Error,
-                ) as exc:
-                    self.diag.emit("reconcile", "WARN", device=did, generation=gen, error_code="IO")
-                    self.db.event("storage_error", d, error=type(exc).__name__)
-                    storage_failed = True
-                    storage_transient = (
-                        acquisition.transient(exc)
-                        or isinstance(exc, (TimeoutError, subprocess.SubprocessError))
-                        or (
-                            isinstance(exc, OSError)
-                            and not isinstance(exc, (FileNotFoundError, PermissionError))
-                            and getattr(exc, "errno", None) not in (401, 403, 404)
-                        )
-                    )
-                    terminal = False
-                if not storage_failed:
-                    self._outage_devices.discard((did, gen))
-                if not terminal and not storage_failed and now < d["stop_by"]:
-                    self._check_deadline_warning(d, now, auto_extend=dispatch_due)
-                    d = self.db.one(DEV, did) or d
-                if release_if_due(d):
-                    continue
-                if verification and not terminal:
-                    # Confirmed termination survives restart and later inventory outages.
-                    self._expire_unknown(did, gen, now)
-                    continue
-                if terminal:
-                    # A receipt proves the task exited. Confirm cleanup before offering a warm slot.
-                    if d["reusable"] and now < d["stop_by"]:
-                        current = self.db.one(
-                            "SELECT spec_json FROM task_leases WHERE device_lease_id=? AND generation=?",
-                            did,
-                            gen,
-                        )
-                        if json.loads(current["spec_json"])["keep_warm_s"] > 0:
-                            with self.db.transaction() as c:
-                                verdict = c.execute(
-                                    """UPDATE task_leases SET verify_until=coalesce(verify_until,?)
-                                WHERE device_lease_id=? AND generation=? AND phase!='ended' RETURNING verify_until""",
-                                    (min(now + 20, d["stop_by"]), did, gen),
-                                ).fetchone()
-                            if not verdict:
-                                continue
-                            if now >= verdict[0]:
-                                self.finish(d, "unavailable", now)
-                                continue
-                            try:
-                                instance = inventory(d["provider_id"], verdict[0]).get(did)
-                            except Exception as exc:
-                                if (
-                                    isinstance(exc, ProbeExpired)
-                                    or (self.clock() if fixed is None else now) >= verdict[0]
-                                ):
-                                    self.finish(d, "unavailable", now)
-                                raise
-                            if release_if_due(d):
-                                continue
-                            if instance and instance.state in ("running", "unknown"):
-                                if now >= verdict[0]:
-                                    self.finish(d, "unavailable", now)
-                                continue
-                            if (
-                                not instance
-                                or instance.state != "finished"
-                                or instance.generation not in (None, gen)
-                            ):
-                                self.finish(d, "unavailable", now)
-                                continue
-                    self.finish(d, "finished", now)
-                    continue
-                if d["keep_warm_until"] or now >= d["stop_by"]:
-                    task = self.db.one(
-                        "SELECT * FROM task_leases WHERE device_lease_id=? AND generation=?", did, gen
-                    )
-                    if task["phase"] == "ended":
-                        if now >= d["stop_by"]:
-                            self.release(did, "DEADLINE", gen, deadline_at=now)
-                        elif now >= (d["keep_warm_until"] or 0):
-                            self.release(did, "DEADLINE", gen)
-                        continue
-                    # An unbilled attached supervisor may drain a receipt after
-                    # its independent child-kill deadline. Paid leases stop immediately.
-                    grace = (
-                        min(
-                            MAX_RECEIPT_GRACE_S, json.loads(task["spec_json"]).get("receipt_grace_s", 15)
-                        )
-                        if not is_strict_deadline(d) and d["phase"] == "active"
-                        else 0
-                    )
-                    if task["stop_requested"] and now >= (d["keep_warm_until"] or 0):
-                        self.release(did, "DEADLINE", gen)
-                        continue
-                    if now >= d["stop_by"] + grace:
-                        self.release(did, "DEADLINE", gen, deadline_at=now - grace)
-                        continue
-                try:
-                    # Consume this device so an old snapshot cannot trigger a second release.
-                    item = inventory(d["provider_id"]).pop(did, None)
-                except Exception as inv_exc:
-                    if release_if_due(d):
-                        continue
-                    inv_transient = acquisition.transient(inv_exc) or isinstance(
-                        inv_exc, (TimeoutError, subprocess.SubprocessError, OSError)
-                    )
-                    if (
-                        storage_transient
-                        and inv_transient
-                        and self.db.rows(
-                            "SELECT 1 FROM task_leases WHERE device_lease_id=? AND generation=? AND phase='running'",
-                            did,
-                            gen,
-                        )
-                    ):
-                        if (did, gen) not in self._outage_devices:
-                            self._outage_devices.add((did, gen))
-                            self.db.event("controller_outage", d, reason="LOCAL_IO_OUTAGE")
-                        raise
-                    self._expire_unknown(did, gen, now)
-                    raise
-                if release_if_due(d):
-                    continue
-                if item is None:
-                    # A missing session is inconclusive for a warm trainer even
-                    # after adoption. Keep using its fenced heartbeat deadline.
-                    if gen >= 2 or storage_failed or d["phase"] == "acquiring":
-                        self._expire_unknown(did, gen, now)
-                    else:
-                        self.finish(d, "lost", now)
-                    continue
-                if item.generation is not None and item.generation != gen:
-                    self._expire_unknown(did, gen, now)
-                    continue
-                if item.state == "unstarted":
-                    if gen >= 2 and d["phase"] == "acquiring":
-                        if now < d["create_by"] and not self.db.rows(
-                            """SELECT 1 FROM run_acquisitions q JOIN task_leases t ON t.task_lease_id=q.active_task_lease_id WHERE t.device_lease_id=? AND t.generation=? AND q.state='pending_verify'""",
-                            did,
-                            gen,
-                        ):
-                            continue
-                        if self._unstarted(did, gen):
-                            continue
-                    self._expire_unknown(did, gen, now)
-                    continue
-                if item.state == "unknown" or (
-                    storage_failed and item.state not in ("queued", "running")
-                ):
-                    if (
-                        item.state == "unknown"
-                        and storage_transient
-                        and self.db.rows(
-                            "SELECT 1 FROM task_leases WHERE device_lease_id=? AND generation=? AND phase='running'",
-                            did,
-                            gen,
-                        )
-                    ):
-                        if (did, gen) not in self._outage_devices:
-                            self._outage_devices.add((did, gen))
-                            self.db.event("controller_outage", d, reason="LOCAL_IO_OUTAGE")
-                        continue
-                    self._expire_unknown(did, gen, now, terminated=item.state in ("finished", "lost"))
-                    continue
-                if d["phase"] == "acquiring" and not self.activate(
-                    did,
-                    gen,
-                    item.backend_ref,
-                    json.loads(d["spec_requested_json"]),
-                    ack=False,
-                ):
-                    continue
-                with self.db.transaction() as c:
-                    c.execute(
-                        """UPDATE device_leases SET last_seen_at=max(coalesce(last_seen_at,0),?),
-                              balance_after=coalesce(?,balance_after) WHERE device_lease_id=? AND generation=? AND NOT release_requested""",
-                        (0 if item.state == "lost" else now, item.balance, did, gen),
-                    )
-                    if item.state == "queued":
-                        c.execute(
-                            "UPDATE task_leases SET started_at=NULL,phase='queued' WHERE device_lease_id=? AND generation=? AND phase='running'",
-                            (did, gen),
-                        )
-                    if item.state == "running":
-                        c.execute(
-                            """UPDATE task_leases SET started_at=?,phase='running',
-                                last_heartbeat_at=CASE WHEN last_heartbeat_at>=? THEN last_heartbeat_at END
-                                WHERE device_lease_id=? AND generation=? AND phase='queued'""",
-                            (now, now, did, gen),
-                        )
-                        active = c.execute(
-                            """SELECT coalesce(last_heartbeat_at,started_at,created_at),spec_json
-                            FROM task_leases t WHERE device_lease_id=? AND generation=? AND phase!='ended'
-                            """,
-                            (did, gen),
-                        ).fetchone()
-                        if not active:
-                            continue
-                        timeout = (
-                            json.loads(active[1]).get("heartbeat_timeout_s") or self.heartbeat_timeout_s
-                        )
-                        if now - active[0] <= timeout:
-                            continue
-                if item.state == "queued":
-                    continue
-                if storage_failed:
-                    if storage_transient and item.state == "running" and item.agent_alive:
-                        if (did, gen) not in self._outage_devices:
-                            self._outage_devices.add((did, gen))
-                            self.db.event("storage_outage", d, reason="LOCAL_STORAGE_OUTAGE")
-                        continue
-                    # Apply heartbeat expiry only after the scheduler has
-                    # established whether the job is queued or executing.
-                    self._expire_unknown(did, gen, now)
-                elif item.state == "running":
-                    self.finish(d, "lost", now, heartbeat_cutoff=now - timeout)
-                else:
-                    # A very fast agent can exit between the storage and inventory reads.
-                    terminal = sync_fn(self.db, self.storage, d, self.diag, clock=observation_time)
-                    if not release_if_due(d):
-                        self.finish(d, "finished" if terminal else item.state, now)
+                self._reconcile_device(scan, d, dispatch_due)
             except Exception as exc:  # noqa: BLE001 - isolate each provider failure
                 self.diag.emit("reconcile", "ERROR", device=did, generation=gen, error_code="IO")
                 self.db.event("reconcile_error", d, error=redact(str(exc)))
@@ -793,7 +546,7 @@ class ReconcilerMixin(MasterContext):
                     duration_ms=round((monotonic() - started) * 1000),
                 )
                 # No cached observation predating this decision is evidence of a late create.
-                inventories.get(d["provider_id"], {}).pop(did, None)
+                scan.inventories.get(d["provider_id"], {}).pop(did, None)
 
         # A create can become visible after an earlier absence proof. Only act on
         # leases owned by this database with an irreversible release decision.
@@ -805,20 +558,21 @@ class ReconcilerMixin(MasterContext):
             if provider_id not in self.compute:
                 continue
             try:
-                inventory(provider_id)
+                self._scan_inventory(scan, provider_id)
             except Exception as exc:  # noqa: BLE001 - isolate inventory failures
                 self.db.event("inventory_error", {}, provider=provider_id, error=redact(str(exc)))
-        self._release_frozen(frozen)
+        self._release_frozen(scan.frozen)
 
         # Evidence probes may block on storage. Confirm outstanding paid releases first.
-        if fixed is None:
-            now = self.clock()
-        allow_io = not any(d["release_requested"] and paid_deadline(d) for d in self.leases())
+        now = scan.clock()
+        allow_io = not any(d["release_requested"] and scan.paid_deadline(d, now) for d in self.leases())
         recover_deadlines(self.db, self.storage, self.diag, allow_io=allow_io)
         if allow_io:
             prune_checkpoints(self.db, self.storage)
 
-        dispatch_time = fixed if fixed is not None else self.clock()
+        self._dispatch_due(scan.clock(), dispatch_due)
+
+    def _dispatch_due(self, dispatch_time: float, dispatch_due: bool) -> None:
         with self.db.transaction() as c:
             acquisition.expire(c, dispatch_time)
         if dispatch_due:
@@ -832,6 +586,309 @@ class ReconcilerMixin(MasterContext):
                 dispatch_time,
             ):
                 self.advance_acquisition(q["run_id"])
+
+    def _scan_inventory(
+        self, scan: _Scan, provider_id: str, verify_until: float | None = None
+    ) -> dict[str, InspectResult]:
+        if provider_id in scan.failures:
+            raise scan.failures[provider_id]
+        if provider_id not in scan.inventories:
+            timeout = 20.0 if verify_until is None else verify_until - scan.clock()
+            try:
+                items, affected = self._inventory(provider_id, timeout=timeout)
+            except Exception as exc:
+                scan.failures[provider_id] = exc
+                raise
+            scan.inventories[provider_id] = items
+            scan.frozen.update(affected)
+        return scan.inventories[provider_id]
+
+    def _release_if_due(self, scan: _Scan, row: Json) -> bool:
+        # Recheck after each blocking operation, including calls for sibling leases.
+        now = scan.clock()
+        if not scan.paid_deadline(row, now):
+            return False
+        self.release(row["device_lease_id"], "DEADLINE", row["generation"], deadline_at=now)
+        return True
+
+    def _reconcile_device(self, scan: _Scan, d: Json, dispatch_due: bool) -> None:
+        did, gen = d["device_lease_id"], d["generation"]
+        if d["release_requested"]:
+            self.release(did, d["release_reason"] or "RELEASE", gen)
+            return
+        if self._release_if_due(scan, d):
+            return
+        if scan.clock() < d["stop_by"]:
+            self._control(did, gen)
+            if self._release_if_due(scan, d):
+                return
+            try:
+                with self.diag.scope(device=did, generation=gen):
+                    self.refresh(d, scan.clock())
+            except (
+                OSError,
+                HTTPException,
+                ValueError,
+                KeyError,
+                subprocess.SubprocessError,
+            ) as exc:
+                self.db.event("refresh_error", d, error=type(exc).__name__)
+            if self._release_if_due(scan, d):
+                return
+        evidence = self._storage_evidence(scan, d)
+        now = scan.clock()
+        if not evidence.terminal and not evidence.failed and now < d["stop_by"]:
+            self._check_deadline_warning(d, now, auto_extend=dispatch_due)
+            d = self.db.one(DEV, did) or d
+            # A concurrent handoff invalidates both the storage read and any
+            # generation-less provider snapshot obtained earlier in this scan.
+            if d["generation"] != gen or d["release_requested"] or d["device_released"]:
+                return
+        if self._release_if_due(scan, d):
+            return
+        if evidence.verifying and not evidence.terminal:
+            # Confirmed termination survives restart and later inventory outages.
+            self._expire_unknown(did, gen, scan.clock())
+        elif evidence.terminal:
+            self._finish_receipt(scan, d)
+        elif not self._retire_idle(d, scan.clock()):
+            self._check_inventory(scan, d, evidence)
+
+    def _storage_evidence(self, scan: _Scan, d: Json) -> _StorageEvidence:
+        did, gen = d["device_lease_id"], d["generation"]
+        verification = self.db.rows(
+            """SELECT receipt_ref FROM task_leases WHERE device_lease_id=?
+            AND generation=? AND (receipt_ref IS NOT NULL OR verify_until IS NOT NULL)
+            AND phase!='ended'""",
+            did,
+            gen,
+        )
+        try:
+            with self.diag.scope(device=did, generation=gen):
+                terminal = bool(verification and verification[0]["receipt_ref"]) or scan.sync(
+                    self.db, self.storage, d, self.diag, clock=scan.clock
+                )
+        except (
+            OSError,
+            HTTPException,
+            ValueError,
+            KeyError,
+            TypeError,
+            OrchError,
+            sqlite3.Error,
+        ) as exc:
+            self.diag.emit("reconcile", "WARN", device=did, generation=gen, error_code="IO")
+            self.db.event("storage_error", d, error=type(exc).__name__)
+            storage_transient = (
+                acquisition.transient(exc)
+                or isinstance(exc, (TimeoutError, subprocess.SubprocessError))
+                or (
+                    isinstance(exc, OSError)
+                    and not isinstance(exc, (FileNotFoundError, PermissionError))
+                    and getattr(exc, "errno", None) not in (401, 403, 404)
+                )
+            )
+            return _StorageEvidence(bool(verification), False, failed=True, transient=storage_transient)
+        self._outage_devices.discard((did, gen))
+        return _StorageEvidence(bool(verification), terminal)
+
+    def _finish_receipt(self, scan: _Scan, d: Json) -> None:
+        # A receipt proves exit. Verify cleanup before offering a warm slot.
+        did, gen = d["device_lease_id"], d["generation"]
+        now = scan.clock()
+        if not d["reusable"] or now >= d["stop_by"]:
+            self.finish(d, "finished", now)
+            return
+        current = self.db.one(
+            "SELECT spec_json FROM task_leases WHERE device_lease_id=? AND generation=?",
+            did,
+            gen,
+        )
+        if json.loads(current["spec_json"])["keep_warm_s"] <= 0:
+            self.finish(d, "finished", now)
+            return
+        with self.db.transaction() as c:
+            verdict = c.execute(
+                """UPDATE task_leases SET verify_until=coalesce(verify_until,?)
+            WHERE device_lease_id=? AND generation=? AND phase!='ended' RETURNING verify_until""",
+                (min(now + 20, d["stop_by"]), did, gen),
+            ).fetchone()
+        if not verdict:
+            return
+        if now >= verdict[0]:
+            self.finish(d, "unavailable", now)
+            return
+        try:
+            instance = self._scan_inventory(scan, d["provider_id"], verdict[0]).get(did)
+        except Exception as exc:
+            if isinstance(exc, ProbeExpired) or scan.clock() >= verdict[0]:
+                self.finish(d, "unavailable", now)
+            raise
+        if self._release_if_due(scan, d):
+            return
+        now = scan.clock()
+        if instance and instance.state in ("running", "unknown"):
+            if now >= verdict[0]:
+                self.finish(d, "unavailable", now)
+            return
+        if not instance or instance.state != "finished" or instance.generation not in (None, gen):
+            self.finish(d, "unavailable", now)
+            return
+        self.finish(d, "finished", now)
+
+    def _retire_idle(self, d: Json, now: float) -> bool:
+        if not d["keep_warm_until"] and now < d["stop_by"]:
+            return False
+        did, gen = d["device_lease_id"], d["generation"]
+        task = self.db.one(
+            "SELECT * FROM task_leases WHERE device_lease_id=? AND generation=?", did, gen
+        )
+        if task["phase"] == "ended":
+            if now >= d["stop_by"]:
+                self.release(did, "DEADLINE", gen, deadline_at=now)
+            elif now >= (d["keep_warm_until"] or 0):
+                self.release(did, "DEADLINE", gen)
+            return True
+        # An unbilled attached supervisor may drain a receipt after
+        # its independent child-kill deadline. Paid leases stop immediately.
+        grace = (
+            min(MAX_RECEIPT_GRACE_S, json.loads(task["spec_json"]).get("receipt_grace_s", 15))
+            if not is_strict_deadline(d) and d["phase"] == "active"
+            else 0
+        )
+        if task["stop_requested"] and now >= (d["keep_warm_until"] or 0):
+            self.release(did, "DEADLINE", gen)
+            return True
+        if now >= d["stop_by"] + grace:
+            self.release(did, "DEADLINE", gen, deadline_at=now - grace)
+            return True
+        return False
+
+    def _controller_outage(self, d: Json) -> bool:
+        did, gen = d["device_lease_id"], d["generation"]
+        if not self.db.rows(
+            "SELECT 1 FROM task_leases WHERE device_lease_id=? AND generation=? AND phase='running'",
+            did,
+            gen,
+        ):
+            return False
+        if (did, gen) not in self._outage_devices:
+            self._outage_devices.add((did, gen))
+            self.db.event("controller_outage", d, reason="LOCAL_IO_OUTAGE")
+        return True
+
+    def _check_inventory(self, scan: _Scan, d: Json, evidence: _StorageEvidence) -> None:
+        did, gen = d["device_lease_id"], d["generation"]
+        try:
+            # Consume this device so an old snapshot cannot trigger a second release.
+            item = self._scan_inventory(scan, d["provider_id"]).pop(did, None)
+        except Exception as inv_exc:
+            if self._release_if_due(scan, d):
+                return
+            inv_transient = acquisition.transient(inv_exc) or isinstance(
+                inv_exc, (TimeoutError, subprocess.SubprocessError, OSError)
+            )
+            if evidence.transient and inv_transient and self._controller_outage(d):
+                raise
+            self._expire_unknown(did, gen, scan.clock())
+            raise
+        if self._release_if_due(scan, d):
+            return
+        now = scan.clock()
+        if item is None:
+            # A missing session is inconclusive for a warm trainer even
+            # after adoption. Keep using its fenced heartbeat deadline.
+            if gen >= 2 or evidence.failed or d["phase"] == "acquiring":
+                self._expire_unknown(did, gen, now)
+            else:
+                self.finish(d, "lost", now)
+            return
+        if item.generation is not None and item.generation != gen:
+            self._expire_unknown(did, gen, now)
+            return
+        if item.state == "unstarted":
+            if gen >= 2 and d["phase"] == "acquiring":
+                if now < d["create_by"] and not self.db.rows(
+                    """SELECT 1 FROM run_acquisitions q JOIN task_leases t ON t.task_lease_id=q.active_task_lease_id WHERE t.device_lease_id=? AND t.generation=? AND q.state='pending_verify'""",
+                    did,
+                    gen,
+                ):
+                    return
+                if self._unstarted(did, gen):
+                    return
+            self._expire_unknown(did, gen, now)
+            return
+        if item.state == "unknown" or (evidence.failed and item.state not in ("queued", "running")):
+            if item.state == "unknown" and evidence.transient and self._controller_outage(d):
+                return
+            self._expire_unknown(did, gen, now, terminated=item.state in ("finished", "lost"))
+            return
+        if d["phase"] == "acquiring" and not self.activate(
+            did,
+            gen,
+            item.backend_ref,
+            json.loads(d["spec_requested_json"]),
+            ack=False,
+        ):
+            return
+        self._apply_inventory(scan, d, item, evidence, now)
+
+    def _apply_inventory(
+        self,
+        scan: _Scan,
+        d: Json,
+        item: InspectResult,
+        evidence: _StorageEvidence,
+        now: float,
+    ) -> None:
+        did, gen = d["device_lease_id"], d["generation"]
+        with self.db.transaction() as c:
+            c.execute(
+                """UPDATE device_leases SET last_seen_at=max(coalesce(last_seen_at,0),?),
+                      balance_after=coalesce(?,balance_after) WHERE device_lease_id=? AND generation=? AND NOT release_requested""",
+                (0 if item.state == "lost" else now, item.balance, did, gen),
+            )
+            if item.state == "queued":
+                c.execute(
+                    "UPDATE task_leases SET started_at=NULL,phase='queued' WHERE device_lease_id=? AND generation=? AND phase='running'",
+                    (did, gen),
+                )
+            if item.state == "running":
+                c.execute(
+                    """UPDATE task_leases SET started_at=?,phase='running',
+                        last_heartbeat_at=CASE WHEN last_heartbeat_at>=? THEN last_heartbeat_at END
+                        WHERE device_lease_id=? AND generation=? AND phase='queued'""",
+                    (now, now, did, gen),
+                )
+                active = c.execute(
+                    """SELECT coalesce(last_heartbeat_at,started_at,created_at),spec_json
+                    FROM task_leases t WHERE device_lease_id=? AND generation=? AND phase!='ended'
+                    """,
+                    (did, gen),
+                ).fetchone()
+                if not active:
+                    return
+                timeout = json.loads(active[1]).get("heartbeat_timeout_s") or self.heartbeat_timeout_s
+                if now - active[0] <= timeout:
+                    return
+        if item.state == "queued":
+            return
+        if evidence.failed:
+            if evidence.transient and item.state == "running" and item.agent_alive:
+                if (did, gen) not in self._outage_devices:
+                    self._outage_devices.add((did, gen))
+                    self.db.event("storage_outage", d, reason="LOCAL_STORAGE_OUTAGE")
+                return
+            # Apply heartbeat expiry only after the scheduler has
+            # established whether the job is queued or executing.
+            self._expire_unknown(did, gen, now)
+        elif item.state == "running":
+            self.finish(d, "lost", now, heartbeat_cutoff=now - timeout)
+        else:
+            # A very fast agent can exit between the storage and inventory reads.
+            terminal = scan.sync(self.db, self.storage, d, self.diag, clock=scan.clock)
+            if not self._release_if_due(scan, d):
+                self.finish(d, "finished" if terminal else item.state, scan.clock())
 
     def poll_delay(self, interval: float | None = None, *, runs: tuple[str, ...] | None = None) -> float:
         if interval is not None and (interval < 0 or not math.isfinite(interval)):

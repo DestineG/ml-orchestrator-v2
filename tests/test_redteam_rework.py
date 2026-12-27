@@ -435,6 +435,7 @@ def test_pending_marker_masks_incomplete_generation(tmp_path):
     commands.sessions.add("orch-d")
     slot = tmp_path / "d" / "2"
     slot.mkdir(parents=True)
+    (tmp_path / "owner").write_text("d:1:previous")
     (slot / "pending").write_text(str(time.time() + 60))
     for backend in (
         SSHAdapter("node", (), "cpu", 8, 20, root=tmp_path, runner=commands),

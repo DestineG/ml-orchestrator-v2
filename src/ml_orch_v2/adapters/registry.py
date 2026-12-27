@@ -1,6 +1,7 @@
 """Read optional per-state-directory targets. Importing never contacts a provider."""
 
 import hashlib
+import ipaddress
 import tomllib
 from dataclasses import replace
 from pathlib import Path
@@ -86,9 +87,56 @@ def targets(
     return result
 
 
+def _ssh_endpoint(target: SSHAdapter) -> tuple[str, int]:
+    """Compare endpoints without resolving aliases or contacting an SSH client."""
+    host = target.host.rsplit("@", 1)[-1]
+    port = target.port
+    # Preserve the legacy ssh_args forms of the explicit port and HostName settings.
+    args = iter(target.ssh[1:])
+    for arg in args:
+        if arg.startswith("-p"):
+            port = int(arg[2:] or next(args, ""))
+            continue
+        if not arg.startswith("-o"):
+            continue
+        option = arg[2:] or next(args, "")
+        fields = option.replace("=", " ", 1).split(maxsplit=1)
+        if len(fields) == 2 and fields[0].casefold() == "port":
+            port = int(fields[1])
+        elif len(fields) == 2 and fields[0].casefold() == "hostname":
+            host = fields[1]
+    host = host.casefold().rstrip(".").removeprefix("[").removesuffix("]")
+    try:
+        host = str(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("invalid SSH port")
+    return host, port or 22
+
+
+def _protect_ssh_hosts(compute: dict[str, ComputeAdapter]) -> None:
+    seen: dict[tuple[str, int] | str, tuple[str, bool]] = {}
+    for name, target in compute.items():
+        if not isinstance(target, SSHAdapter):
+            continue
+        managed = bool(target.power_on_command or target.stop_command or target.release_mode == "stop")
+        keys: list[tuple[str, int] | str] = [_ssh_endpoint(target)]
+        if target.physical_host_id:
+            keys.append(target.physical_host_id)
+        for key in keys:
+            other = seen.get(key)
+            if other and (managed or other[1]):
+                raise ValueError(
+                    f"SSH targets {name} and {other[0]} share a physical host with power controls"
+                )
+            seen[key] = name, managed
+
+
 def protect_pinned_instances(
     compute: dict[str, ComputeAdapter], *, autodl_root: Path | None = None
 ) -> None:
+    _protect_ssh_hosts(compute)
     # A retained instance can still be named orch-<old lease>. Protect it across
     # targets, irrespective of configuration order or the provider's display name.
     autodl = [adapter for adapter in compute.values() if isinstance(adapter, AutoDLAdapter)]

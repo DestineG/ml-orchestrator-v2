@@ -112,6 +112,7 @@ class GateScheduler:
 
 @dataclass
 class Instance:
+    did: str
     ref: str
     generation: int
     started: float
@@ -128,6 +129,10 @@ class CloudLedger:
         self.gates = GateScheduler()
         self.faults: set[str] = set()
         self.calls: Counter[str] = Counter()
+        self.violations: list[str] = []
+        # Physical allocations survive even when a controller loses an acknowledgement.
+        # The DID indexes below must never hide an extra provider handle.
+        self.allocations: dict[str, Instance] = {}
         self.instances: dict[str, Instance] = {}
         self.pending: dict[str, Instance] = {}
         self.settled: dict[str, float] = {}
@@ -136,6 +141,32 @@ class CloudLedger:
         self.saving: set[str] = set()
         self.controls: list[tuple[str, Json]] = []
         self.renewed = Event()
+
+    def require(self, condition: bool, detail: str) -> None:
+        if not condition:
+            with self.lock:
+                self.violations.append(detail)
+            raise AssertionError(detail)
+
+    def allocate(self, did: str, gen: int, stop_by: float, *, late: bool = False) -> Instance:
+        with self.lock:
+            self.calls["create"] += 1
+            ref = f"vm-{self.calls['create']}" if self.mode == "paid_ephemeral" else "host"
+            self.require(ref not in self.allocations, f"duplicate provider ref {ref}")
+            vm = Instance(did, ref, gen, self.clock.time(), stop_by)
+            self.allocations[ref] = vm
+            self.require(
+                did not in self.instances and did not in self.pending and did not in self.settled,
+                f"duplicate cold allocation for {did} ({ref})",
+            )
+            self.require(gen == 1, f"cold generation {gen} for {did}")
+            index = self.pending if late else self.instances
+            index[did] = vm
+            return vm
+
+    def instance(self, did: str) -> Instance:
+        self.require(did in self.instances, f"no live allocation for {did}")
+        return self.instances[did]
 
     def check(self, operation: str) -> None:
         with self.lock:
@@ -147,13 +178,17 @@ class CloudLedger:
 
     def complete_create(self, did: str) -> None:
         with self.lock:
+            self.require(did in self.pending and did not in self.instances, f"invalid completion {did}")
             vm = self.pending.pop(did)
             vm.started = self.clock.time()
             self.instances[did] = vm
 
     def settle(self, did: str) -> None:
         with self.lock:
-            vm = self.instances.pop(did)
+            vm = self.instance(did)
+            self.require(self.allocations.get(vm.ref) is vm, f"unknown provider ref {vm.ref}")
+            self.require(did not in self.settled, f"duplicate settlement for {did}")
+            del self.instances[did], self.allocations[vm.ref]
             cost = 0.0 if self.mode == "free_attached" else self.clock.time() - vm.started
             self.settled[did] = cost
             self.balance -= cost
@@ -182,7 +217,7 @@ class EvidenceStore(HTTPStorageAdapter):
     def call(
         self, method: str, uri: str, data: bytes | None = None, query: str = ""
     ) -> tuple[Json, bytes]:
-        assert method == "GET" and not query
+        self.cloud.require(method == "GET" and not query, "unexpected storage request")
         self.cloud.check("storage")
         if uri not in self.receipts:
             raise FileNotFoundError(uri)
@@ -219,23 +254,30 @@ class ChaosComputeAdapter:
         reuse_device: str | None = None,
     ) -> EnsureResult:
         c, did = self.cloud, device_lease_id
-        gen = int(spec.fence.split(":")[1])
+        parts = spec.fence.split(":")
+        c.require(
+            len(parts) == 3 and parts[0] == did and parts[1].isdecimal() and bool(parts[2]),
+            f"invalid create fence for {did}",
+        )
+        gen = int(parts[1])
         with c.lock:
-            if reuse_device:
-                vm = c.instances[did]
-                assert vm.state in ("finished", "unstarted") and gen == vm.generation + 1
+            if reuse_device is not None:
+                vm = c.instance(did)
+                c.require(
+                    reuse_device == did
+                    and vm.state in ("finished", "unstarted")
+                    and gen == vm.generation + 1,
+                    f"invalid warm handoff for {did} generation {gen}",
+                )
                 vm.generation, vm.stop_by = gen, stop_by
                 if "handoff" in c.faults:
                     vm.state = "unstarted"
                     raise PendingVerify(did)
                 vm.state = "running"
             else:
-                c.calls["create"] += 1
-                vm = Instance(f"vm-{c.calls['create']}", gen, c.clock.time(), stop_by)
+                vm = c.allocate(did, gen, stop_by, late="late" in c.faults)
                 if "late" in c.faults:
-                    c.pending[did] = vm
                     raise TimeoutError("create ACK lost")
-                c.instances[did] = vm
         c.check("launch")
         return EnsureResult(vm.ref, spec.offer)
 
@@ -259,7 +301,7 @@ class ChaosComputeAdapter:
     def abort_unstarted(self, device_lease_id: str, generation: int) -> bool:
         self.cloud.gates.hit("abort")
         with self.cloud.lock:
-            vm = self.cloud.instances[device_lease_id]
+            vm = self.cloud.instance(device_lease_id)
             return vm.generation == generation and vm.state == "unstarted"
 
     def health_check(
@@ -280,8 +322,8 @@ class ChaosComputeAdapter:
         if "expires_at" in payload:
             c.gates.hit("renew")
         with c.lock:
-            vm = c.instances[did]
-            assert vm.generation == gen
+            vm = c.instance(did)
+            c.require(vm.generation == gen, f"wrong control generation {gen} for {did}")
             c.controls.append((did, payload))
             if "stop_by" in payload:
                 vm.stop_by = payload["stop_by"]
@@ -291,14 +333,22 @@ class ChaosComputeAdapter:
     def save_image(self, did: str, name: str, *, backend_ref: str) -> str:
         c = self.cloud
         c.check("save")
-        c.saving.add(did)
+        with c.lock:
+            c.require(c.instance(did).ref == backend_ref, f"wrong save ref for {did}")
+            c.require(did not in c.saving, f"duplicate image save for {did}")
+            c.saving.add(did)
         c.gates.hit("saving")
         c.check("save_ack")
         return self.resume_image_save(did, name, backend_ref=backend_ref)
 
     def resume_image_save(self, did: str, name: str, *, backend_ref: str) -> str:
         self.cloud.check("resume")
-        self.cloud.saving.remove(did)
+        with self.cloud.lock:
+            self.cloud.require(
+                self.cloud.instance(did).ref == backend_ref, f"wrong resume ref for {did}"
+            )
+            self.cloud.require(did in self.cloud.saving, f"no image save for {did}")
+            self.cloud.saving.remove(did)
         return f"image-{backend_ref}"
 
     def release(self, device_lease_id: str, backend_ref: str | None = None) -> ReleaseResult:
@@ -310,7 +360,7 @@ class ChaosComputeAdapter:
                 c.calls["image_locked"] += 1
                 return ReleaseResult(False, warning="saving_image")
             if did in c.instances:
-                assert backend_ref in (None, c.instances[did].ref)
+                c.require(backend_ref in (None, c.instances[did].ref), f"wrong release ref for {did}")
                 c.settle(did)
             return ReleaseResult(
                 True, c.settled.get(did, 0), c.balance, never_created=did not in c.settled
@@ -324,11 +374,12 @@ def attached_host(root: Path, cloud: CloudLedger) -> compute_ssh.SSHAdapter:
     def run(
         argv: list[str], *, input: str | None = None, timeout: float | None
     ) -> subprocess.CompletedProcess[str]:
-        assert timeout and timeout > 0
+        cloud.require(timeout is not None and 0 < timeout < math.inf, "invalid command timeout")
         output = ""
         action = argv[0]
         if action == "ssh":
-            assert input
+            cloud.require(bool(input), "missing SSH input")
+            input = input or ""
             if "start_new_session=True" in input:
                 action = "boot"
             elif "sys.version_info" in input:
@@ -336,29 +387,34 @@ def attached_host(root: Path, cloud: CloudLedger) -> compute_ssh.SSHAdapter:
             elif "killpg" in input:
                 action = "cleanup"
             else:
-                assert "print('running')" in input
+                cloud.require("print('running')" in input, "unexpected SSH input")
                 action = "inspect"
         cloud.check(action)
         if action == "version":
-            output = "3.8"
-        elif action == "status":
-            output = "running" if cloud.powered else "stopped"
-        else:
-            did, gen, _ = (root / "owner").read_text().split(":")
-            if action == "power_on":
+            return subprocess.CompletedProcess(argv, 0, "3.8")
+        if action == "status":
+            return subprocess.CompletedProcess(argv, 0, "running" if cloud.powered else "stopped")
+        did, gen, _ = (root / "owner").read_text().split(":")
+        match action:
+            case "power_on":
+                cloud.require(paid, "power_on on free host")
                 cloud.powered = True
-            elif action == "boot":
-                assert cloud.powered
-                cloud.instances[did] = Instance("host", int(gen), cloud.clock.time(), math.inf)
+            case "boot":
+                cloud.require(cloud.powered, "boot on unpowered host")
+                cloud.allocate(did, int(gen), math.inf)
                 cloud.check("launch")
-            elif action == "inspect":
-                output = cloud.instances[did].state
-            elif action == "stop":
+            case "inspect":
+                output = cloud.instance(did).state
+            case "stop":
+                cloud.require(paid, "stop on free host")
                 cloud.powered = False
                 if did in cloud.instances:
                     cloud.settle(did)
-            elif action == "cleanup" and not paid:
-                cloud.settle(did)
+            case "cleanup":
+                if not paid:
+                    cloud.settle(did)
+            case _:
+                cloud.require(False, f"unexpected command {action}")
         return subprocess.CompletedProcess(argv, 0, output)
 
     return compute_ssh.SSHAdapter(
@@ -393,6 +449,7 @@ class ChaosCluster:
         assert peers in (2, 3)
         self.clock = FakeClock(patch)
         self.cloud = CloudLedger(self.clock, mode)
+        self.ledger = self.cloud
         self.storage = EvidenceStore(self.cloud)
         self.peers: list[LocalMaster] = []
         for _ in range(peers):
@@ -441,7 +498,9 @@ class ChaosCluster:
 
     def finish(self, status: Json, exit_code: int = 0) -> None:
         did, gen, tid = status["device_lease"], status["generation"], status["task_lease"]
-        assert self.cloud.instances[did].generation == gen
+        self.cloud.require(
+            self.cloud.instance(did).generation == gen, f"wrong finish generation for {did}"
+        )
         self.cloud.instances[did].state = "finished"
         self.storage.receipts[f"{self.storage.root}/jobs/{tid}/terminal.json"] = json.dumps(
             {"fence": f"{did}:{gen}:{tid}", "ts": self.clock.time(), "exit_code": exit_code}
@@ -487,6 +546,14 @@ class ChaosCluster:
         c, sql = self.cloud, self.reader
         assert not c.gates.timeouts
         with c.lock, sql:
+            assert not self.ledger.violations, self.ledger.violations
+            indexed = [*c.instances.values(), *c.pending.values()]
+            assert len(indexed) == len(c.allocations)
+            assert all(c.allocations[vm.ref] is vm for vm in indexed)
+            assert all(
+                c.instances.get(vm.did) is vm or c.pending.get(vm.did) is vm
+                for vm in c.allocations.values()
+            )
             sql.execute("BEGIN")
             assert sql.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
             assert [r[0] for r in sql.execute("PRAGMA integrity_check")] == ["ok"]
@@ -534,7 +601,13 @@ class ChaosCluster:
                 assert ref not in owners, (ref, did)
                 owners.add(ref)
             if drained:
-                assert not owners and not c.instances and not c.pending and not c.saving
+                assert (
+                    not owners
+                    and not c.allocations
+                    and not c.instances
+                    and not c.pending
+                    and not c.saving
+                )
                 assert c.powered == (c.mode == "free_attached")
                 assert all(
                     d["device_released"] and not d["save_image_pending"] for d in devices.values()
@@ -543,6 +616,7 @@ class ChaosCluster:
 
     def drain(self) -> None:
         """Resolve ambiguous creates in the cloud. Only the controllers may release them."""
+        assert not self.ledger.violations, self.ledger.violations
         self.cloud.faults.clear()
         for did in list(self.cloud.pending):
             self.step(self.cloud.complete_create, did)

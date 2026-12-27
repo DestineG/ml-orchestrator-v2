@@ -12,6 +12,7 @@ from typing import Literal
 
 from ..agent.node_agent import redact
 from ..types import (
+    BootstrapFailed,
     CapacityBusy,
     CapacityUnavailable,
     ComputeCapabilities,
@@ -23,11 +24,12 @@ from ..types import (
     PendingVerify,
     ReleaseResult,
 )
+from ._process import ControlNotStarted
 from ._transport import (
     ReverseTunnelManager,
     build_ssh_args,
     cleanup_lease,
-    extract_loopback_ports,
+    extract_loopback_endpoints,
     probe_python,
 )
 from .remote import (
@@ -42,6 +44,7 @@ from .remote import (
     run,
     slot_lock,
     slots,
+    validate_number,
     write_marker,
 )
 
@@ -58,24 +61,54 @@ def _argv(name: str, args: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(args)
 
 
-def _release_mode(offer: Offer, lifecycle: str, mode: str, power: bool, stop: bool) -> str:
+def _validate_target(
+    host: str,
+    physical_host_id: str | None,
+    gpus: tuple[int, ...],
+    ssh_identity: str | None,
+    reverse_tunnel: bool,
+) -> None:
     if (
-        not isinstance(offer.billing_unit, str)
-        or not offer.billing_unit.strip()
-        or type(offer.rate_per_hour) not in (int, float)
-        or not 0 <= offer.rate_per_hour < math.inf
+        not isinstance(host, str)
+        or not host.rsplit("@", 1)[-1].rstrip(".")
+        or host.startswith("-")
+        or any(c.isspace() or c == "\x00" for c in host)
+        or not isinstance(gpus, (list, tuple))
+        or any(type(g) is not int or g < 0 for g in gpus)
+        or len(set(gpus)) != len(gpus)
+        or type(reverse_tunnel) is not bool
+        or (ssh_identity is not None and (not isinstance(ssh_identity, str) or not ssh_identity.strip()))
     ):
-        raise ValueError("invalid SSH billing_unit or rate_per_hour")
-    if lifecycle not in ("auto", offer.lifecycle) or (
-        lifecycle == "paid_attached" and offer.billing_unit == "NONE"
+        raise ValueError("invalid SSH target")
+    if physical_host_id is not None and (
+        not isinstance(physical_host_id, str)
+        or not physical_host_id.strip()
+        or "\x00" in physical_host_id
     ):
+        raise ValueError("invalid SSH physical_host_id")
+
+
+def _release_mode(offer: Offer, lifecycle: str, mode: str, power: bool, stop: bool) -> str:
+    unit, balance = offer.billing_unit, offer.account_balance
+    validate_number("rate_per_hour", offer.rate_per_hour, allow_zero=True)
+    if balance is not None and (type(balance) not in (int, float) or not -math.inf < balance < math.inf):
+        raise ValueError("invalid SSH account_balance")
+    if not isinstance(unit, str) or not unit or unit != unit.strip():
+        raise ValueError("invalid SSH billing_unit")
+    if lifecycle not in ("auto", offer.lifecycle):
         raise ValueError("SSH lifecycle conflicts with billing settings")
-    if offer.lifecycle == "free_attached" and (power or stop or mode == "stop"):
-        raise ValueError("free_attached cannot manage power or stop the host")
+    if unit.upper() == "NONE" and (
+        offer.lifecycle == "paid_attached" or power or stop or mode == "stop"
+    ):
+        raise ValueError("paid or power-managed SSH requires a non-NONE billing_unit")
+    if mode not in ("auto", "cleanup", "stop") or (mode == "stop" and not stop):
+        raise ValueError("invalid SSH release_mode or missing stop_command")
+    if power and (not stop or mode == "cleanup"):
+        raise ValueError("power_on_command requires stop_command and release_mode auto or stop")
+    if offer.lifecycle == "paid_attached" and not stop and mode != "cleanup":
+        raise ValueError("externally managed paid SSH requires explicit release_mode='cleanup'")
     if mode == "auto":
         return "stop" if stop else "cleanup"
-    if mode not in ("cleanup", "stop") or (mode == "stop" and not stop):
-        raise ValueError("invalid SSH release_mode or missing stop_command")
     return mode
 
 
@@ -110,6 +143,7 @@ class SSHAdapter(DetachedLease):
         lifecycle: Literal["auto", "free_attached", "paid_attached"] = "auto",
         release_mode: Literal["auto", "cleanup", "stop"] = "auto",
         port: int | None = None,
+        physical_host_id: str | None = None,
         ssh_identity: str | None = None,
         reverse_tunnel: bool = False,
         power_on_command: tuple[str, ...] = (),
@@ -122,25 +156,13 @@ class SSHAdapter(DetachedLease):
         process_birth: Callable[[int], int | None] | None = None,
         terminate_pid: Callable[[int, int], None] | None = None,
     ):
-        if (
-            not isinstance(host, str)
-            or not host
-            or host.startswith("-")
-            or any(c.isspace() or c == "\x00" for c in host)
-            or len(set(gpus)) != len(gpus)
-            or any(type(g) is not int or g < 0 for g in gpus)
-            or type(reverse_tunnel) is not bool
-            or (
-                ssh_identity is not None
-                and (not isinstance(ssh_identity, str) or not ssh_identity.strip())
-            )
-            or type(ready_timeout_s) not in (int, float)
-            or not 0 < ready_timeout_s < math.inf
-            or type(usage_cache_ttl_s) not in (int, float)
-            or not 0 <= usage_cache_ttl_s < math.inf
-        ):
-            raise ValueError("invalid SSH target or timeouts")
+        _validate_target(host, physical_host_id, gpus, ssh_identity, reverse_tunnel)
+        validate_number("ram_gb", ram_gb, allow_zero=True)
+        validate_number("disk_gb", disk_gb, allow_zero=True)
+        validate_number("ready_timeout_s", ready_timeout_s)
+        validate_number("usage_cache_ttl_s", usage_cache_ttl_s, allow_zero=True)
         self.host, self.gpus, self.root, self.runner = host, tuple(gpus), root, runner
+        self.physical_host_id = physical_host_id.strip().casefold() if physical_host_id else None
         self.port, self.ssh_identity, self.reverse_tunnel = port, ssh_identity, reverse_tunnel
         self.power_on_command = _argv("power_on_command", power_on_command)
         self.stop_command = _argv("stop_command", stop_command)
@@ -156,6 +178,7 @@ class SSHAdapter(DetachedLease):
             account_balance,
             reusable=reusable,
             billing_account_id=billing_account_id,
+            balance_refreshable=bool(self.balance_command),
         )
         self.release_mode = _release_mode(
             self.offer, lifecycle, release_mode, bool(self.power_on_command), bool(self.stop_command)
@@ -164,16 +187,6 @@ class SSHAdapter(DetachedLease):
         self.ready_timeout_s, self.usage_cache_ttl_s = ready_timeout_s, usage_cache_ttl_s
         self._balance_cache: tuple[float | None, float] | None = None
         self.lazy_storage_bind = bool(self.power_on_command)
-        if self.lazy_storage_bind:
-            self.create_timeout_s = ready_timeout_s + startup_timeout_s
-        if network_zones is None:
-            network_zones = ("internet", "ssh_tunnel") if reverse_tunnel else ("internet",)
-        self.capabilities = ComputeCapabilities(
-            frozenset(protocols),
-            frozenset(network_zones),
-            frozenset(mounted_volumes),
-            lazy_storage_bind=self.lazy_storage_bind,
-        )
         self.remote = RemoteConfig(
             remote_root,
             python,
@@ -183,9 +196,39 @@ class SSHAdapter(DetachedLease):
             control_timeout_s,
             startup_timeout_s,
         )
-        self.control_timeout_s = control_timeout_s
+        self._configure_transport(
+            _argv("ssh_args", ssh_args), tunnel_launcher, process_birth, terminate_pid
+        )
+        self.capabilities = self._capabilities(protocols, network_zones, mounted_volumes)
+
+    def _capabilities(
+        self,
+        protocols: tuple[str, ...],
+        network_zones: tuple[str, ...] | None,
+        mounted_volumes: tuple[str, ...],
+    ) -> ComputeCapabilities:
+        if network_zones is None:
+            network_zones = ("internet", "ssh_tunnel") if self.reverse_tunnel else ("internet",)
+        return ComputeCapabilities(
+            frozenset(protocols),
+            frozenset(network_zones),
+            frozenset(mounted_volumes),
+            lazy_storage_bind=self.lazy_storage_bind,
+        )
+
+    def _configure_transport(
+        self,
+        ssh_args: tuple[str, ...],
+        tunnel_launcher: Callable[[list[str]], subprocess.Popen[bytes]] | None,
+        process_birth: Callable[[int], int | None] | None,
+        terminate_pid: Callable[[int, int], None] | None,
+    ) -> None:
+        self.control_timeout_s = self.remote.control_timeout_s
+        if self.lazy_storage_bind:
+            self.create_timeout_s = self.ready_timeout_s + self.remote.startup_timeout_s
+            validate_number("create_timeout_s", self.create_timeout_s)
         self.ssh = build_ssh_args(
-            self.remote, ssh_args=_argv("ssh_args", ssh_args), port=port, identity=ssh_identity
+            self.remote, ssh_args=ssh_args, port=self.port, identity=self.ssh_identity
         )
         self._tunnels = ReverseTunnelManager(
             self.remote,
@@ -199,9 +242,16 @@ class SSHAdapter(DetachedLease):
 
     def _lease_policy(self, ssh_args: tuple[str, ...]) -> str:
         # Never persist the commands, key path or arbitrary SSH arguments in a lease.
-        controls = json.dumps(
-            [ssh_args, self.ssh_identity, self.power_on_command, self.stop_command, self.status_command]
-        )
+        config: list[object] = [
+            ssh_args,
+            self.ssh_identity,
+            self.power_on_command,
+            self.stop_command,
+            self.status_command,
+        ]
+        if self.physical_host_id:
+            config.append(self.physical_host_id)
+        controls = json.dumps(config)
         return json.dumps(
             {
                 "host": self.host,
@@ -263,6 +313,7 @@ class SSHAdapter(DetachedLease):
             timeout = self.transport_timeout(did, 0, deadline)
             try:
                 if not self.status_command or self._status(timeout) == "running":
+                    self.transport_timeout(did, 0, deadline)
                     probe_python(self.runner, self.ssh, self.host, self.remote, deadline=deadline)
                     return
             except (ConnectionError, TimeoutError, subprocess.TimeoutExpired):
@@ -300,6 +351,52 @@ class SSHAdapter(DetachedLease):
                 write_marker(d / "policy.json", self._policy)
             write_marker(owner, spec.fence)
 
+    def _power_on(self, slot: Path, deadline: float) -> float:
+        did = slot.parent.name
+        ready_until = time.time() + self.ready_timeout_s
+        ready_by = min(deadline, ready_until)
+        try:
+            timeout = self.transport_timeout(did, 0, ready_by)
+            write_marker(slot / "powering_on", str(ready_until))
+        except OSError as exc:
+            raise BootstrapFailed(f"SSH power-on preflight failed ({type(exc).__name__})") from None
+        try:
+            self._command(self.power_on_command, timeout)
+        except ControlNotStarted:
+            (slot / "powering_on").unlink(missing_ok=True)
+            raise BootstrapFailed("SSH power command could not start") from None
+        except (OSError, subprocess.SubprocessError) as exc:
+            (slot / "uncertain").touch()
+            raise PendingVerify(did, detail=f"SSH power-on uncertain ({type(exc).__name__})") from None
+        return ready_by
+
+    def _prepare(self, d: Path, spec: EnsureSpec, deadline: float, ready_by: float | None) -> EnsureSpec:
+        # No supervisor has been launched yet. A failure here can immediately
+        # enter teardown even if the provider has already powered the host on.
+        step = "Python readiness check"
+        try:
+            if ready_by is not None:
+                self._await_ready(d.name, ready_by)
+                if not self.status_command:
+                    # The successful probe proves the start happened even if
+                    # binding fails before the supervisor can become active.
+                    (d / "1/ready").touch()
+                self.transport_timeout(d.name, 0, ready_by)
+            if spec.bind_access is not None:
+                step = "storage binding"
+                self.transport_timeout(d.name, 0, deadline)
+                spec = replace(spec, access_plan=spec.bind_access(), bind_access=None)
+            if self.reverse_tunnel:
+                step = "reverse tunnel"
+                endpoints = extract_loopback_endpoints(spec.access_plan)
+                self.transport_timeout(d.name, 0, deadline)
+                self._tunnels.ensure(d, self.host, self.port or 22, endpoints, deadline=deadline)
+            step = "bootstrap preflight"
+            self.transport_timeout(d.name, 0, deadline)
+            return spec
+        except Exception as exc:  # noqa: BLE001 - callbacks can fail with credential-bearing errors
+            raise BootstrapFailed(f"SSH {step} failed ({type(exc).__name__})") from None
+
     def ensure(
         self,
         device_lease_id: str,
@@ -318,34 +415,34 @@ class SSHAdapter(DetachedLease):
                 raise CapacityUnavailable("SSH lease policy or physical target changed")
             return EnsureResult(did, self.offer)
         deadline = min(create_by, stop_by)
-        powering_on = False
+        with slot_lock(d):
+            self._claim_owner(slot, spec, reuse_device, deadline)
+            ready_by = (
+                self._power_on(slot, deadline) if self.power_on_command and slot.name == "1" else None
+            )
+        spec = self._prepare(d, spec, deadline, ready_by)
         try:
-            with slot_lock(d):
-                self._claim_owner(slot, spec, reuse_device, deadline)
-                if self.power_on_command and slot.name == "1":
-                    ready_by = min(deadline, time.time() + self.ready_timeout_s)
-                    timeout = self.transport_timeout(did, 0, ready_by)
-                    write_marker(slot / "powering_on", str(time.time() + self.ready_timeout_s))
-                    powering_on = True
-                    self._command(self.power_on_command, timeout)
-            if powering_on:
-                self._await_ready(did, ready_by)
-            if spec.bind_access is not None:
-                spec = replace(spec, access_plan=spec.bind_access(), bind_access=None)
-            if self.reverse_tunnel:
-                self._tunnels.ensure(
-                    d, self.host, self.port or 22, extract_loopback_ports(spec.access_plan)
-                )
             self.start(slot, spec, stop_by, self.gpus, create_by=create_by)
             with slot_lock(d):
                 if not (d / "release").exists():
                     mark(slot, did)
-        except Exception as exc:
-            if not powering_on and not (slot / "powering_on").exists():
+        except (OSError, subprocess.SubprocessError) as exc:
+            if ready_by is None:
                 raise
             (slot / "uncertain").touch()
-            raise PendingVerify(did, detail=f"SSH startup uncertain ({type(exc).__name__})") from exc
+            raise PendingVerify(did, detail=f"SSH startup uncertain ({type(exc).__name__})") from None
         return EnsureResult(did, self.offer)
+
+    def _owns_claim(self, slot: Path) -> bool:
+        # claim() publishes a generation before the device acquires the host.
+        # Never probe a contender merely because its pending marker expired.
+        d = slot.parent
+        if (d / "policy.json").exists() or (slot / "powering_on").exists():
+            return True
+        try:
+            return (self.root / "owner").read_text().partition(":")[0] == d.name
+        except FileNotFoundError:
+            return False
 
     def inspect(self, device_lease_id: str | None = None) -> list[InspectResult]:
         results = []
@@ -354,24 +451,32 @@ class SSHAdapter(DetachedLease):
             if (d / "release").exists() or (slot / "rejected").exists():
                 continue
             active = (slot / "active").exists()
+            if not active and not self._owns_claim(slot):
+                continue
             if not active and not (slot / "uncertain").exists() and pending(slot):
                 if gen == 1 and not (slot / "powering_on").exists():
                     continue
                 state = "unknown"
             else:
-                try:
-                    state = self._inspect_slot(slot, active)
-                except OSError:
-                    # A cancellation during a probe must not hide sibling lost ACKs.
-                    if (d / "release").exists():
-                        continue
-                    raise
+                observed = self._inspect_slot(slot, active)
+                if observed is None:
+                    continue
+                state = observed
             results.append(
                 InspectResult(d.name, d.name, state, generation=gen, agent_alive=state == "running")
             )
         return results
 
-    def _inspect_slot(self, slot: Path, active: bool) -> str:
+    def _inspect_slot(self, slot: Path, active: bool) -> str | None:
+        try:
+            return self._observe(slot, active)
+        except OSError:
+            # A cancellation during a probe must not hide sibling lost ACKs.
+            if (slot.parent / "release").exists():
+                return None
+            raise
+
+    def _observe(self, slot: Path, active: bool) -> str:
         d = slot.parent
         if not self._matches_policy(d):
             raise OSError("SSH lease policy or physical target changed")
@@ -380,7 +485,7 @@ class SSHAdapter(DetachedLease):
             if status != "running":
                 return (
                     "unknown"
-                    if status == "booting" or (not active and pending(slot, "powering_on"))
+                    if status == "booting" or (not active and (slot / "powering_on").exists())
                     else "lost"
                 )
         if self.reverse_tunnel:
@@ -392,80 +497,105 @@ class SSHAdapter(DetachedLease):
                     mark(slot, d.name)
         return state
 
+    @staticmethod
+    def _has_started(first: Path) -> bool:
+        # Acknowledged shutdown can precede both supervisor activation and
+        # provider STOPPED. Keep this distinct from a never-powered claim.
+        return any((first / name).exists() for name in ("powering_on", "active", "stop_sent"))
+
+    def _release_unowned(self, d: Path, backend_ref: str | None) -> ReleaseResult:
+        # Release can win between claim() and acquisition of the GPU slot.
+        first = d / "1"
+        if not (d / "released").exists() and self._has_started(first):
+            return ReleaseResult(False, warning="SSH lease owner mismatch")
+        if first.exists():
+            (d / "released").touch()
+        return ReleaseResult(True, never_created=not backend_ref and (first / "rejected").exists())
+
     def release(self, device_lease_id: str, backend_ref: str | None = None) -> ReleaseResult:
         d = lease(self.root, device_lease_id)
         owner = self.root / "owner"
         first = d / "1"
+        # Signal a tunnel bind while it is still holding the device lock.
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "release").touch()
+        warnings = []
         with slot_lock(d):
-            (d / "release").touch()
             with slot_lock(self.root):
                 epoch = owner.read_text() if owner.exists() else ""
                 if epoch.split(":")[0] != d.name:
-                    # Release can win between claim() and acquisition of the GPU slot.
-                    if not (d / "released").exists() and (
-                        (first / "powering_on").exists() or (first / "active").exists()
-                    ):
-                        return ReleaseResult(False, warning="SSH lease owner mismatch")
-                    if first.exists():
-                        (d / "released").touch()
-                    return ReleaseResult(
-                        True, never_created=not backend_ref and (first / "rejected").exists()
-                    )
+                    return self._release_unowned(d, backend_ref)
             if backend_ref not in (None, d.name) or not self._matches_policy(d):
                 return ReleaseResult(False, warning="SSH lease policy or physical target changed")
-            self._tunnels.stop_locked(d)
-            never_powered = bool(self.power_on_command) and not (
-                (first / "powering_on").exists() or (first / "active").exists()
-            )
+            try:
+                self._tunnels.stop_locked(d)
+            except Exception as exc:  # noqa: BLE001 - custom termination must not block paid shutdown
+                warnings.append(f"SSH tunnel cleanup failed ({type(exc).__name__})")
+            tunnel_pending = bool(warnings)
+            never_powered = bool(self.power_on_command) and not self._has_started(first)
         # SSH cleanup is fenced by the lease ID. It may overlap a peer's retry.
-        warning = None
-        if not never_powered:
+        if not never_powered and not (first / "stop_sent").exists():
             try:
                 cleanup_lease(self.runner, self.ssh, self.host, self.remote, d.name)
-            except Exception as exc:  # noqa: BLE001 - a failed SSH cleanup must not prevent a paid stop
-                warning = f"SSH remote cleanup failed ({type(exc).__name__})"
+            except Exception as exc:  # noqa: BLE001 - failed cleanup must not block paid shutdown
+                warnings.append(f"SSH remote cleanup failed ({type(exc).__name__})")
                 if self.release_mode != "stop":
-                    return ReleaseResult(False, warning=warning)
+                    return ReleaseResult(False, warning=". ".join(warnings))
         with slot_lock(d):
             # A host stop, unlike remote cleanup, could affect a successor.
             with slot_lock(self.root):
                 if not owner.exists() or owner.read_text() != epoch:
-                    return ReleaseResult((d / "released").exists(), warning=warning)
+                    return ReleaseResult((d / "released").exists(), warning=". ".join(warnings) or None)
             if self.release_mode == "stop" and not never_powered:
                 failure = self._stop(first)
                 if failure:
-                    return ReleaseResult(False, warning=f"{warning}. {failure}" if warning else failure)
+                    warnings.append(failure)
+                    return ReleaseResult(False, warning=". ".join(warnings))
             elif self.lifecycle == "paid_attached" and not never_powered:
-                warning = "SSH lease cleaned up. External billing stop is unmanaged."
+                warnings.append("SSH lease cleaned up. External billing stop is unmanaged.")
+            if tunnel_pending:
+                return ReleaseResult(False, warning=". ".join(warnings))
             with slot_lock(self.root):
                 (d / "released").touch()
                 (first / "powering_on").unlink(missing_ok=True)
                 owner.unlink()
             self._balance_cache = None
-            return ReleaseResult(True, warning=warning, never_created=never_powered)
+            return ReleaseResult(True, warning=". ".join(warnings) or None, never_created=never_powered)
 
     def _stop(self, first: Path) -> str | None:
-        # A crash during power-on can leave a delayed start in flight. An old
-        # stopped snapshot alone is insufficient proof during this window.
-        uncertain = not (first / "active").exists() and pending(first, "powering_on")
-        if uncertain and self.status_command:
+        # Readiness is a launch deadline, never a substitute for a shutdown ACK.
+        intent = first / "powering_on"
+        sent = first / "stop_sent"
+        uncertain = intent.exists() and not ((first / "active").exists() or (first / "ready").exists())
+        if sent.exists() and not self.status_command and not uncertain:
+            return None
+        observed_running = False
+        if (uncertain or sent.exists()) and self.status_command:
             try:
-                uncertain = self._status(self.control_timeout_s) != "running"
+                status = self._status(self.control_timeout_s)
+                if status == "stopped" and sent.exists() and not uncertain:
+                    return None
+                observed_running = status == "running"
             except (OSError, subprocess.SubprocessError):
-                uncertain = True
+                pass
         try:
             self._command(self.stop_command, self.control_timeout_s)
         except (OSError, subprocess.SubprocessError) as exc:
-            if not self.status_command:
+            # Only an already established lease can recover a lost stop ACK
+            # from the stopped state alone. A delayed boot may still be in flight.
+            if uncertain or not self.status_command:
                 return f"SSH host stop not confirmed ({type(exc).__name__})"
-        # A lost acknowledgement or an already-stopped machine may give a
-        # nonzero exit code. The provider's observed state is authoritative.
+        else:
+            if observed_running or not uncertain:
+                sent.touch()
+                intent.unlink(missing_ok=True)
+                uncertain = False
         if self.status_command:
             try:
                 if self._status(self.control_timeout_s) != "stopped":
                     return "SSH host stop not confirmed"
             except (OSError, subprocess.SubprocessError) as exc:
                 return f"SSH host status unavailable ({type(exc).__name__})"
-        if uncertain:
+        if uncertain and (not self.status_command or pending(first, "powering_on")):
             return "SSH power-on still pending"
         return None

@@ -62,12 +62,13 @@ The controller tries compatible hardware in preference order. HTTP 412 defers th
 
 ### SSH targets
 
-Use `[ssh]` for a single target named `ssh` or `[compute.<name>]` with `type = "ssh"` for a named target. Both accept the same options. The default `lifecycle = "auto"` preserves existing configurations.
+Use `[ssh]` for a single target named `ssh` or `[compute.<name>]` with `type = "ssh"` for a named target. Both accept the same options. The default `lifecycle = "auto"` infers the lifecycle from billing settings. Existing free targets can keep their defaults.
 
 | Lifecycle | Target | What happens at release |
 |---|---|---|
 | `free_attached` | Always-on SSH host with `billing_unit = "NONE"` and `rate_per_hour = 0` | Clean up only the lease's processes and files. Leave the host running. |
-| `paid_attached` | Billed SSH host or pinned AutoDL instance | Clean up the lease. AutoDL stops the pinned instance. SSH uses the configured release mode. |
+| `paid_attached` | SSH with managed shutdown or a pinned AutoDL instance | Clean up the lease and stop the host. |
+| `paid_attached` | Externally managed SSH with explicit `release_mode = "cleanup"` | Release the slot only. Host billing can continue. |
 | `paid_ephemeral` | AutoDL without a pinned instance | Destroy the instance by default. Choose `release_mode = "stop"` to retain its disk. |
 
 Paid leases have **no receipt grace after `stop_by`**, including a paid target with a zero hourly rate. A free attached supervisor can finish reporting results during `receipt_grace_s` after the trainer stops.
@@ -97,6 +98,7 @@ Replace the illustrative `vmctl` commands with controller-side commands for one 
 [compute.rental]
 type = "ssh"
 host = "trainer@rental.example.org"
+physical_host_id = "gpu-17"
 gpus = [0]
 hardware = "A100"
 ram_gb = 128
@@ -115,17 +117,19 @@ usage_cache_ttl_s = 20.0
 reverse_tunnel = true
 ```
 
-**Billing.** SSH infers `paid_attached` when the billing unit differs from `NONE` or the hourly rate is positive. Explicit `paid_attached` requires a unit other than `NONE` and a finite, nonnegative rate. Power controls require a billed target even in `auto`. Set a matching Grant budget such as `budgets.CNY`. Give targets sharing a wallet the same `billing_account_id`.
+**Billing.** A positive hourly rate, a paid lifecycle or any power control requires a `billing_unit` other than `NONE`, including in `auto` mode. A billed SSH target uses `paid_attached`. Use a finite, nonnegative rate and a matching Grant budget such as `budgets.CNY`. Give targets sharing a wallet the same `billing_account_id`.
 
-**Power controls.** All four commands are optional arrays of strings. The controller runs each executable with its arguments directly, without a shell. A single command string is invalid. Keep secrets out of arguments. Have `status_command` print `running`, `booting` or `stopped`. After power-on, the controller waits up to `ready_timeout_s` (180 seconds by default) for the host and Python 3.8 or later before binding storage. Warm handoffs reuse the running host.
+**Host ownership.** If any SSH target has a start or stop command or selects `release_mode = "stop"`, it must be the only target on that physical host. The registry compares normalized host and port, ignoring the login name. For aliases, forwarded ports or client configuration that hides the real endpoint, set the same `physical_host_id` on every alias. A different GPU list does not isolate a machine from shutdown.
 
-Make start and stop commands safe to repeat. If a start acknowledgement is lost, the controller keeps ownership during verification. A stale `stopped` report can precede a delayed start. Keep the target, key path and power controls unchanged until release is confirmed so a restarted controller can verify the lease.
+**Power controls.** Supply commands as arrays of strings. The controller runs the executable directly without a shell. Keep secrets out of arguments. A `power_on_command` requires `stop_command` and either `release_mode = "auto"` or `"stop"`. Configure `status_command` to print `running`, `booting` or `stopped` for asynchronous operations. After power-on the controller waits up to `ready_timeout_s` (180 seconds by default) for SSH and Python 3.8 or later before binding storage. Warm handoffs reuse the running host.
 
-**Release.** SSH `release_mode = "auto"` selects `"stop"` when a `stop_command` is configured and `"cleanup"` otherwise. Explicit `"stop"` requires a stop command. **Cleanup alone leaves the machine running and charges can continue.** Arrange external shutdown and verify billing with the provider.
+Make start and stop commands safe to repeat. A stale `stopped` report may precede a delayed start. After a lost start acknowledgement, a failed stop keeps the slot reserved even if the readiness window has elapsed. Without a status command, an uncertain start may require manual verification. Keep the target, key path and power controls unchanged until release is confirmed.
 
-**Balance.** Use `account_balance` for a fixed amount or have `balance_command` print a finite number in the billing unit. The reporting cache lasts 20 seconds by default. Set `usage_cache_ttl_s = 0` to disable it. A failed command or invalid value leaves the balance unknown, which blocks admission when the Grant sets `min_balance`.
+**Release.** With a `stop_command`, `auto` selects managed shutdown. Without power commands, a billed target requires explicit `release_mode = "cleanup"`. This mode cleans up the lease and returns its GPU slot. **The host remains running and charges can continue.** Arrange external shutdown and verify billing with the provider.
 
-**Loopback storage.** Set `reverse_tunnel = true` to forward the explicit loopback HTTP ports in the access plan. This adds `ssh_tunnel` to the default network zones. If you supply `network_zones` yourself, include `ssh_tunnel` and use `reachable_from = ["ssh_tunnel"]` on the controller's HTTP storage. Forwarding defaults to off.
+**Balance.** Use `balance_command` to report a finite live balance in the billing unit. The cache lasts 20 seconds by default. Set `usage_cache_ttl_s = 0` to disable it. A failed command or invalid value blocks admission when the Grant sets `min_balance`. Without a command, `account_balance` is an opening estimate for this state database. Admission subtracts all settled charges and outstanding reservations for the wallet across Grants, including after restart. Use live reporting for top-ups or spending outside the controller.
+
+**Loopback storage.** Set `reverse_tunnel = true` to forward explicitly ported IPv4 and IPv6 loopback endpoints in HTTP(S) storage and presigned URLs. The controller records addresses and ports without query parameters. This adds `ssh_tunnel` to the default network zones. If you supply `network_zones` yourself, include `ssh_tunnel` and use `reachable_from = ["ssh_tunnel"]` on the controller's HTTP storage. Forwarding defaults to off.
 
 ### AutoDL Container Instance Pro
 

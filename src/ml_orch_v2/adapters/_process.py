@@ -4,7 +4,9 @@ import ctypes
 import os
 import select
 import signal
+import subprocess
 import sys
+import time
 from contextlib import suppress
 from pathlib import Path
 
@@ -28,7 +30,10 @@ def windows_identity(pid: int, expected: int | None = None) -> int:
     # PROCESS_QUERY_LIMITED_INFORMATION, plus PROCESS_TERMINATE only when requested.
     handle = ctypes.c_void_p(kernel.OpenProcess(0x1000 | (1 if expected is not None else 0), 0, pid))
     if not handle:
-        raise ctypes.WinError(ctypes.get_last_error())
+        error = ctypes.get_last_error()
+        if error == 87:  # OpenProcess reports ERROR_INVALID_PARAMETER for a nonexistent PID.
+            raise ProcessLookupError(pid)
+        raise ctypes.WinError(error)
     try:
         code = ctypes.c_uint32()
         if not kernel.GetExitCodeProcess(handle, ctypes.byref(code)):
@@ -46,18 +51,28 @@ def windows_identity(pid: int, expected: int | None = None) -> int:
         kernel.CloseHandle(handle)
 
 
-def process_birth(pid: int) -> int | None:
-    """Return a live process's creation timestamp, or None if unverifiable."""
-    if type(pid) is not int or pid <= 1:
-        return None
-    with suppress(OSError, ValueError, IndexError):
+def checked_birth(pid: int) -> int | None:
+    """Distinguish a gone process from a failed identity check during durable cleanup."""
+    try:
         if sys.platform == "win32":
             return windows_identity(pid)
         if sys.platform == "linux":
             # comm can contain spaces, closing parentheses and non-UTF-8 bytes.
             fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()
-            if fields[0] not in (b"Z", b"X"):
-                return int(fields[19])
+            return None if fields[0] in (b"Z", b"X") else int(fields[19])
+    except (ProcessLookupError, FileNotFoundError):
+        return None
+    except (ValueError, IndexError):
+        raise OSError("invalid process identity") from None
+    raise OSError("process identity unavailable")
+
+
+def process_birth(pid: int) -> int | None:
+    """Return a live process's creation timestamp, or None if unverifiable."""
+    if type(pid) is not int or pid <= 1:
+        return None
+    with suppress(OSError):
+        return checked_birth(pid)
     return None
 
 
@@ -82,3 +97,90 @@ def terminate_pid(pid: int, expected_birth: int | None = None, *, grace_s: float
                 signal.pidfd_send_signal(fd, signal.SIGKILL)
             finally:
                 os.close(fd)
+
+
+def _start_control_job(proc: subprocess.Popen[bytes]) -> ctypes.c_void_p:
+    """The Windows child is still suspended, so descendants cannot escape assignment."""
+    if sys.platform != "win32":
+        raise OSError("Windows only")
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.CreateJobObjectW.restype = ctypes.c_void_p
+    job = ctypes.c_void_p(kernel.CreateJobObjectW(None, None))
+    if not job:
+        raise OSError("job creation failed")
+    try:
+        # JobObjectExtendedLimitInformation, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
+        info = ctypes.create_string_buffer(144 if sys.maxsize > 2**32 else 112)
+        ctypes.c_uint32.from_buffer(info, 16).value = 0x2000
+        handle = ctypes.c_void_p(int(vars(proc)["_handle"]))
+        if not kernel.SetInformationJobObject(job, 9, info, len(info)):
+            raise OSError("job configuration failed")
+        if not kernel.AssignProcessToJobObject(job, handle):
+            raise OSError("job assignment failed")
+        # Popen closes the initial thread handle, but retains the process handle.
+        if ctypes.WinDLL("ntdll").NtResumeProcess(handle) != 0:
+            raise OSError("job resume failed")
+    except BaseException:
+        kernel.CloseHandle(job)
+        raise
+    return job
+
+
+def _abort_control(proc: subprocess.Popen[bytes], job: ctypes.c_void_p | None) -> None:
+    # The leader can exit while a child still holds the output pipe. Terminate the
+    # whole group even when the leader has already returned.
+    with suppress(OSError):
+        if sys.platform == "win32":
+            if job:
+                ctypes.windll.kernel32.TerminateJobObject(job, 1)
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    with suppress(OSError):
+        proc.kill()
+    with suppress(OSError, subprocess.TimeoutExpired):
+        proc.wait(timeout=1)
+
+
+class ControlNotStarted(OSError):
+    """The OS rejected creation of the provider CLI before it could issue a request."""
+
+
+def run_control(argv: list[str], *, timeout: float | None) -> subprocess.CompletedProcess[str]:
+    """Run an SSH host lifecycle CLI in a dedicated process tree."""
+    deadline = None if timeout is None else time.monotonic() + timeout
+    flags = 0
+    if sys.platform == "win32":
+        create_suspended = 0x4
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW | create_suspended
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+            start_new_session=sys.platform != "win32",
+        )
+    except (OSError, ValueError):
+        raise ControlNotStarted("SSH lifecycle command could not start") from None
+    job = None
+    try:
+        if sys.platform == "win32":
+            job = _start_control_job(proc)
+        remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+        stdout, _ = proc.communicate(timeout=remaining)
+        return subprocess.CompletedProcess(argv, proc.returncode, stdout.decode("utf-8", "replace"), "")
+    except BaseException:
+        _abort_control(proc, job)
+        raise
+    finally:
+        if job:
+            ctypes.windll.kernel32.CloseHandle(job)
+            # Windows communicate() owns a pipe reader thread. Let it close
+            # stdout itself rather than block indefinitely on its buffer lock.
+            if proc.stdout is not None and not proc.stdout.closed:
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    proc.communicate(timeout=0.5)
+        elif proc.stdout is not None:
+            with suppress(OSError):
+                proc.stdout.close()

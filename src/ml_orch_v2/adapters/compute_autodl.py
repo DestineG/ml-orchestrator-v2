@@ -38,8 +38,10 @@ from . import _process, health
 from ._transport import (
     HOST_RE,
     ReverseTunnelManager,
+    TunnelPorts,
     build_ssh_args,
     cleanup_lease,
+    extract_loopback_endpoints,
     extract_loopback_ports,
 )
 from .autodl_client import (
@@ -89,6 +91,8 @@ from .remote import (
     run,
     slot_lock,
     slots,
+    transport_cancelled,
+    validate_number,
     write_marker,
 )
 
@@ -170,56 +174,13 @@ class AutoDLAdapter(DetachedLease):
         process_birth: Callable[[int], int | None] | None = None,
         terminate_pid: Callable[[int, int], None] | None = None,
     ):
-        if pinned_instance_uuid is not None:
-            if not isinstance(pinned_instance_uuid, str) or not pinned_instance_uuid.strip():
-                raise ValueError("invalid pinned_instance_uuid")
-            pinned_instance_uuid = pinned_instance_uuid.strip()
-            if release_mode == "release":
-                raise ValueError("pinned_instance_uuid requires release_mode='stop'")
-        self.lifecycle = "paid_attached" if pinned_instance_uuid else "paid_ephemeral"
-        if lifecycle not in ("auto", self.lifecycle):
-            raise ValueError(
-                f"AutoDL lifecycle must be 'auto' or '{self.lifecycle}' for this pinned_instance_uuid"
-            )
-        if release_mode is None:
-            release_mode = "stop" if pinned_instance_uuid else "release"
-        if release_mode not in ("release", "stop"):
-            raise ValueError("release_mode must be 'release' or 'stop'")
-        if not isinstance(ignore_instance_uuids, (tuple, list)) or any(
-            not isinstance(uid, str) or not uid.strip() for uid in ignore_instance_uuids
-        ):
-            raise ValueError("invalid ignore_instance_uuids")
-        self.pinned_instance_uuid = pinned_instance_uuid
-        self.ignore_instance_uuids = frozenset(uid.strip() for uid in ignore_instance_uuids)
-        if proxy not in ("direct", "auto"):
-            raise ValueError("proxy must be 'direct' or 'auto'")
-        if (
-            not isinstance(image_uuid, str)
-            or not image_uuid.strip()
-            or not 0 <= expand_system_disk_by_gb <= 500
-            or type(cuda_v_from) is not int
-            or cuda_v_from <= 0
-        ):
-            raise ValueError("invalid AutoDL image_uuid, cuda_v_from, or expand_system_disk_by_gb")
-        if ready_timeout_s <= 0 or save_image_timeout_s <= 0:
-            raise ValueError("invalid AutoDL timeouts")
-        parsed_api = urlsplit(api_base)
-        if parsed_api.scheme != "https" and parsed_api.hostname not in ("127.0.0.1", "localhost", "::1"):
-            raise ValueError("AutoDL api_base must use https://")
         self.root = root
         self.image_lock_root = root
         self.runner = runner
         self.token_file = token_file
         self.token_env = token_env
-        self.image_uuid = image_uuid.strip()
-        self.cuda_v_from = cuda_v_from
-        self.image_profiles = parse_image_profiles(image_profiles, cuda_v_from, python)
-        self.expand_system_disk_by_gb = int(expand_system_disk_by_gb)
         self.data_center_list = validate_data_centers(data_center_list)
         self.shapes = normalize_shapes(shapes)
-        self.release_mode = release_mode
-        self.proxy = proxy
-        self.api_base = api_base.rstrip("/")
         self.ssh_identity = ssh_identity
         self.ssh_args = tuple(ssh_args)
         self.provider_id = provider_id
@@ -241,14 +202,97 @@ class AutoDLAdapter(DetachedLease):
             control_timeout_s,
             startup_timeout_s,
         )
-        self.control_timeout_s = control_timeout_s
+        self._configure_lifecycle(pinned_instance_uuid, release_mode, lifecycle, ignore_instance_uuids)
+        self._configure_image(image_uuid, cuda_v_from, image_profiles, expand_system_disk_by_gb)
+        self._configure_timeouts(ready_timeout_s, save_image_timeout_s, usage_cache_ttl_s)
+        self._configure_clients(proxy, api_base, api_client)
+        self._configure_tunnels(tunnel_launcher, process_birth, terminate_pid)
+
+    def _configure_lifecycle(
+        self,
+        pinned_instance_uuid: str | None,
+        release_mode: str | None,
+        lifecycle: str,
+        ignore_instance_uuids: tuple[str, ...] | list[str],
+    ) -> None:
+        if pinned_instance_uuid is not None:
+            if not isinstance(pinned_instance_uuid, str) or not pinned_instance_uuid.strip():
+                raise ValueError("invalid pinned_instance_uuid")
+            pinned_instance_uuid = pinned_instance_uuid.strip()
+            if release_mode == "release":
+                raise ValueError("pinned_instance_uuid requires release_mode='stop'")
+        self.lifecycle = "paid_attached" if pinned_instance_uuid else "paid_ephemeral"
+        if lifecycle not in ("auto", self.lifecycle):
+            raise ValueError(
+                f"AutoDL lifecycle must be 'auto' or '{self.lifecycle}' for this pinned_instance_uuid"
+            )
+        if release_mode is None:
+            release_mode = "stop" if pinned_instance_uuid else "release"
+        if release_mode not in ("release", "stop"):
+            raise ValueError("release_mode must be 'release' or 'stop'")
+        if not isinstance(ignore_instance_uuids, (tuple, list)) or any(
+            not isinstance(uid, str) or not uid.strip() for uid in ignore_instance_uuids
+        ):
+            raise ValueError("invalid ignore_instance_uuids")
+        self.pinned_instance_uuid = pinned_instance_uuid
+        self.ignore_instance_uuids = frozenset(uid.strip() for uid in ignore_instance_uuids)
+        self.release_mode = release_mode
+
+    def _configure_image(
+        self,
+        image_uuid: str,
+        cuda_v_from: int,
+        image_profiles: dict[str, Json] | None,
+        expand_system_disk_by_gb: int,
+    ) -> None:
+        if (
+            not isinstance(image_uuid, str)
+            or not image_uuid.strip()
+            or type(expand_system_disk_by_gb) is not int
+            or not 0 <= expand_system_disk_by_gb <= 500
+            or type(cuda_v_from) is not int
+            or cuda_v_from <= 0
+        ):
+            raise ValueError("invalid AutoDL image_uuid, cuda_v_from, or expand_system_disk_by_gb")
+        self.image_uuid = image_uuid.strip()
+        self.cuda_v_from = cuda_v_from
+        self.image_profiles = parse_image_profiles(image_profiles, cuda_v_from, self.remote.python)
+        self.expand_system_disk_by_gb = int(expand_system_disk_by_gb)
+
+    def _configure_timeouts(
+        self, ready_timeout_s: float, save_image_timeout_s: float, usage_cache_ttl_s: float
+    ) -> None:
+        validate_number("ready_timeout_s", ready_timeout_s)
+        validate_number("save_image_timeout_s", save_image_timeout_s)
+        validate_number("usage_cache_ttl_s", usage_cache_ttl_s, allow_zero=True)
+        self.control_timeout_s = self.remote.control_timeout_s
         self.ready_timeout_s = ready_timeout_s
         self.save_image_timeout_s = save_image_timeout_s
-        self.create_timeout_s = ready_timeout_s + startup_timeout_s
+        self.create_timeout_s = ready_timeout_s + self.remote.startup_timeout_s
+        validate_number("create_timeout_s", self.create_timeout_s)
         self.pending_verify_timeout_s = max(ready_timeout_s + 30.0, 330.0)
-        self.usage_cache_ttl_s = max(0.0, float(usage_cache_ttl_s))
+        self.usage_cache_ttl_s = float(usage_cache_ttl_s)
+
+    def _configure_clients(self, proxy: str, api_base: str, api_client: APICall | None) -> None:
+        if proxy not in ("direct", "auto"):
+            raise ValueError("proxy must be 'direct' or 'auto'")
+        parsed_api = urlsplit(api_base)
+        if parsed_api.scheme != "https" and parsed_api.hostname not in ("127.0.0.1", "localhost", "::1"):
+            raise ValueError("AutoDL api_base must use https://")
+        self.proxy = proxy
+        self.api_base = api_base.rstrip("/")
         self._client = AutoDLClient(self, api_client, clock=time)
         self._images = AutoDLImageManager(self, self._client, clock=time)
+        self._token = self._client.token
+        self._image_name_lock = self._images.image_name_lock
+        self._find_saved_image_status = self._images.find_saved_image_status
+
+    def _configure_tunnels(
+        self,
+        tunnel_launcher: Callable[[list[str]], subprocess.Popen[bytes]] | None,
+        process_birth: Callable[[int], int | None] | None,
+        terminate_pid: Callable[[int, int], None] | None,
+    ) -> None:
         if tunnel_launcher is None:
             process_birth = process_birth if process_birth is not None else _process_birth
             terminate_pid = terminate_pid if terminate_pid is not None else _terminate_pid
@@ -256,17 +300,16 @@ class AutoDLAdapter(DetachedLease):
             self.remote,
             ssh_base_args_fn=self._ssh_base_args,
             ssh_target_fn=lambda host: "root@" + host,
-            token_env=token_env,
+            token_env=self.token_env,
             launcher=tunnel_launcher,
             process_birth=process_birth,
             terminate_pid=terminate_pid,
         )
 
-        # Existing callers also use these private hooks directly.
-        self._token = self._client.token
-        self._api = self._client._api
-        self._image_name_lock = self._images.image_name_lock
-        self._find_saved_image_status = self._images.find_saved_image_status
+    def _api(
+        self, method: str, path: str, body: Json | None = None, *, timeout: float | None = None
+    ) -> Json:
+        return self._client._api(method, path, body, timeout=timeout)
 
     @property
     def _api_client(self) -> APICall | None:
@@ -285,10 +328,10 @@ class AutoDLAdapter(DetachedLease):
         self._client._balance_cache = value
 
     def balance(self) -> float | None:
-        return self._client.balance()
+        return self._client.balance(api=self._api)
 
     def snapshot(self) -> float | None:
-        return self._client.snapshot()
+        return self._client.snapshot(quote=self.balance)
 
     def list_instances(self) -> list[Json]:
         return self._client.list_instances()
@@ -305,26 +348,14 @@ class AutoDLAdapter(DetachedLease):
     def offers(
         self, needs: HardwareNeeds, *, eligible: Callable[[Offer], bool] | None = None
     ) -> list[Offer]:
-        return self._catalog(eligible, self._client.cached_snapshot)
+        return self._catalog(eligible, refresh=False)
 
     def fresh_offers(
         self, needs: HardwareNeeds, *, eligible: Callable[[Offer], bool] | None = None
     ) -> list[Offer]:
-        # After settlement even a recent reporting snapshot may predate the debit.
-        def refresh() -> float | None:
-            started = time.monotonic()
-            try:
-                balance = self.balance()
-            except (OSError, ValueError, OrchError):
-                balance = None
-            self._balance_cache = (balance, started)
-            return balance
+        return self._catalog(eligible, refresh=True)
 
-        return self._catalog(eligible, refresh)
-
-    def _catalog(
-        self, eligible: Callable[[Offer], bool] | None, quote: Callable[[], float | None]
-    ) -> list[Offer]:
+    def _catalog(self, eligible: Callable[[Offer], bool] | None, *, refresh: bool) -> list[Offer]:
         catalog = [
             Offer(
                 self.provider_id,
@@ -346,7 +377,11 @@ class AutoDLAdapter(DetachedLease):
             catalog = [o for o in catalog if eligible(o)]
         if not catalog:
             return []
-        balance = quote()
+        balance = (
+            self._client.snapshot(quote=self.balance, allow_stale=False)
+            if refresh
+            else self._client.cached_snapshot(quote=self.balance)
+        )
         return [replace(o, account_balance=balance) for o in catalog]
 
     def _owner(self) -> str:
@@ -513,8 +548,26 @@ class AutoDLAdapter(DetachedLease):
     def _stop_tunnel_locked(self, d: Path) -> None:
         self._tunnels.stop_locked(d)
 
-    def _ensure_tunnel(self, d: Path, host: str, port: int, tunnel_ports: tuple[int, ...]) -> None:
-        self._tunnels.ensure(d, host, port, tunnel_ports)
+    def _retire_tunnel(self, d: Path) -> str | None:
+        try:
+            self._stop_tunnel_locked(d)
+        except Exception as exc:  # noqa: BLE001 - process cleanup cannot block a paid shutdown
+            warning = f"AutoDL tunnel cleanup unconfirmed ({type(exc).__name__})"
+            logging.getLogger(__name__).warning("%s for lease %s", warning, d.name)
+            return warning
+        return None
+
+    def _ensure_tunnel(
+        self,
+        d: Path,
+        host: str,
+        port: int,
+        tunnel_ports: TunnelPorts,
+        *,
+        deadline: float | None = None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> None:
+        self._tunnels.ensure(d, host, port, tunnel_ports, deadline=deadline, cancelled=cancelled)
 
     def _maybe_heal_tunnel(self, d: Path) -> None:
         self._tunnels.maybe_heal(d)
@@ -696,144 +749,202 @@ class AutoDLAdapter(DetachedLease):
         create_by: float,
         stop_by: float,
     ) -> EnsureResult:
-        d = slot.parent
-        did = d.name
-        gen = int(slot.name)
-        instance_uuid = ""
-        host = ""
-        port = 0
-        installed = None
-        if gen > 1:
-            previous = slot.parent / str(gen - 1)
-            try:
-                if not ((previous / "active").exists() or (previous / "aborted").exists()):
-                    raise CapacityUnavailable("AutoDL previous generation not active")
-                instance_uuid = str(ep_data["instance_uuid"])
-                if (
-                    self.pinned_instance_uuid and instance_uuid != self.pinned_instance_uuid
-                ) or instance_uuid in self.ignore_instance_uuids:
-                    raise CapacityUnavailable("AutoDL instance not available for reuse")
-                snap = self._client.instance_snapshot(instance_uuid)
-                if self.pinned_instance_uuid and snap.get("image_uuid") not in (
-                    None,
-                    "",
-                    profile.image_uuid,
-                ):
-                    raise CapacityUnavailable("AutoDL pinned instance image_uuid mismatch")
-                if str(snap.get("status") or "").lower() != "running":
-                    raise CapacityUnavailable("AutoDL instance not running")
-                fresh_ep = _parse_ssh_endpoint(snap)
-                if fresh_ep is not None:
-                    host, port = fresh_ep
-                else:
-                    host, port = str(ep_data["host"]), int(ep_data["port"])
-                updated_ep = {
-                    "host": host,
-                    "port": port,
-                    "instance_uuid": instance_uuid,
-                    "image_uuid": profile.image_uuid,
-                    "python": profile.python,
-                }
-                write_marker(slot / "instance_uuid", instance_uuid)
-                write_marker(slot / "endpoint", json.dumps(updated_ep))
-                if (
-                    not (previous / "aborted").exists()
-                    and self.state(previous, deadline=min(create_by, stop_by)) != "finished"
-                ):
-                    raise CapacityUnavailable("AutoDL previous generation not finished")
-            except (OSError, subprocess.SubprocessError) as exc:
-                (slot / "uncertain").touch()
-                raise PendingVerify(
-                    instance_uuid or did, detail=redact(f"{type(exc).__name__}: {exc}")[:512]
-                ) from exc
-            except CapacityUnavailable:
-                (slot / "pending").unlink(missing_ok=True)
-                raise
-        elif self.pinned_instance_uuid:
-            instance_uuid = self.pinned_instance_uuid
-            installed = self._power_on_pinned(
-                slot, spec, instance_uuid, min(create_by, stop_by), profile
-            )
+        deadline = min(create_by, stop_by)
+        if int(slot.name) > 1:
+            instance_uuid, host, port = self._reuse_generation(slot, profile, ep_data, deadline)
         else:
-            if (d / "release").exists() or time.time() >= min(create_by, stop_by):
-                (slot / "pending").unlink(missing_ok=True)
-                raise CapacityUnavailable("lease released or deadline expired before create")
-            model = spec.offer.hardware
-            if model not in self.shapes:
-                (slot / "pending").unlink(missing_ok=True)
-                raise CapacityUnavailable(f"unknown AutoDL hardware: {model}")
-            gpu_spec_uuid, gpu_count, _, _, _ = self.shapes[model]
-            body: Json = {
-                "gpu_spec_uuid": gpu_spec_uuid,
-                "req_gpu_amount": gpu_count,
-                "image_uuid": profile.image_uuid,
-                "cuda_v_from": profile.cuda_v_from,
-                "expand_system_disk_by_gb": self.expand_system_disk_by_gb,
-                "instance_name": "orch-" + did,
-            }
-            if self.data_center_list:
-                body["data_center_list"] = list(self.data_center_list)
-            create_timeout = min(self.control_timeout_s, max(1.0, min(create_by, stop_by) - time.time()))
-            try:
-                instance_uuid = self._client.create_instance(body, timeout=create_timeout)
-                with slot_lock(d):
-                    self._remember_uuid(d, instance_uuid)
-                    (slot / "rejected").unlink(missing_ok=True)
-                    if (d / "release").exists() or (d / "released").exists():
-                        (d / "released").unlink(missing_ok=True)
-                        return EnsureResult(instance_uuid, spec.offer)
-                    if instance_uuid in self.ignore_instance_uuids:
-                        raise OSError("AutoDL returned an excluded UUID")
-            except (CapacityBusy, BalanceBelowFloor, ProviderAuthError, OrchError):
-                (slot / "rejected").touch()
-                (slot / "pending").unlink(missing_ok=True)
-                raise
-            except (OSError, subprocess.SubprocessError) as exc:
-                (slot / "uncertain").touch()
-                raise PendingVerify(
-                    "orch-" + did, detail=redact(f"{type(exc).__name__}: {exc}")[:512]
-                ) from exc
-        if gen == 1:
-            ready_deadline = min(create_by, stop_by, time.time() + self.ready_timeout_s)
-            external = slot / "external_boot"
-            try:
-                host, port, profile = self._wait_ready(
-                    slot, instance_uuid, ready_deadline, spec, profile, installed
-                )
-                if self.pinned_instance_uuid and external.exists():
-                    with slot_lock(d):
-                        if (d / "release").exists() or self._owner() != did:
-                            raise CapacityBusy("AutoDL lease closed during external boot")
-                        external.replace(slot / "instance_uuid")
-                write_marker(
-                    slot / "endpoint",
-                    json.dumps(
-                        {
-                            "host": host,
-                            "port": port,
-                            "instance_uuid": instance_uuid,
-                            "image_uuid": profile.image_uuid,
-                            "python": profile.python,
-                        }
-                    ),
-                )
-            except CapacityBusy:
-                if self.pinned_instance_uuid:
-                    with slot_lock(d):
-                        if not (slot / "powering_on").exists():
-                            self._reject_pinned_locked(slot)
-                raise
-            except (OSError, CapacityUnavailable, PendingVerify) as exc:
-                if self.pinned_instance_uuid and external.exists():
-                    with slot_lock(d):
-                        self._reject_pinned_locked(slot)
-                    raise CapacityBusy("AutoDL external boot not ready") from exc
-                if (d / "release").exists():
+            installed = None
+            if self.pinned_instance_uuid:
+                instance_uuid = self.pinned_instance_uuid
+                installed = self._power_on_pinned(slot, spec, instance_uuid, deadline, profile)
+            else:
+                instance_uuid, closed = self._create_instance(slot, spec, profile, deadline)
+                if closed:
                     return EnsureResult(instance_uuid, spec.offer)
-                (slot / "uncertain").touch()
-                raise BootstrapFailed(redact(getattr(exc, "detail", "") or str(exc))[:512]) from exc
+            endpoint = self._first_endpoint(slot, instance_uuid, spec, profile, installed, deadline)
+            if endpoint is None:
+                return EnsureResult(instance_uuid, spec.offer)
+            host, port = endpoint
         self._bootstrap(slot, spec, instance_uuid, host, port, create_by, stop_by)
         return EnsureResult(instance_uuid, spec.offer)
+
+    @staticmethod
+    def _record_endpoint(
+        slot: Path, instance_uuid: str, host: str, port: int, profile: ImageProfile
+    ) -> None:
+        endpoint = {
+            "host": host,
+            "port": port,
+            "instance_uuid": instance_uuid,
+            "image_uuid": profile.image_uuid,
+            "python": profile.python,
+        }
+        write_marker(slot / "endpoint", json.dumps(endpoint))
+
+    def _reuse_generation(
+        self, slot: Path, profile: ImageProfile, ep_data: Json, deadline: float
+    ) -> tuple[str, str, int]:
+        did, gen = slot.parent.name, int(slot.name)
+        instance_uuid = ""
+        previous = slot.parent / str(gen - 1)
+        try:
+            if not ((previous / "active").exists() or (previous / "aborted").exists()):
+                raise CapacityUnavailable("AutoDL previous generation not active")
+            instance_uuid = str(ep_data["instance_uuid"])
+            if (
+                self.pinned_instance_uuid and instance_uuid != self.pinned_instance_uuid
+            ) or instance_uuid in self.ignore_instance_uuids:
+                raise CapacityUnavailable("AutoDL instance not available for reuse")
+            snap = self._client.instance_snapshot(instance_uuid)
+            if self.pinned_instance_uuid and snap.get("image_uuid") not in (
+                None,
+                "",
+                profile.image_uuid,
+            ):
+                raise CapacityUnavailable("AutoDL pinned instance image_uuid mismatch")
+            if str(snap.get("status") or "").lower() != "running":
+                raise CapacityUnavailable("AutoDL instance not running")
+            fresh_ep = _parse_ssh_endpoint(snap)
+            if fresh_ep is not None:
+                host, port = fresh_ep
+            else:
+                host, port = str(ep_data["host"]), int(ep_data["port"])
+            write_marker(slot / "instance_uuid", instance_uuid)
+            self._record_endpoint(slot, instance_uuid, host, port, profile)
+            if (
+                not (previous / "aborted").exists()
+                and self.state(previous, deadline=deadline) != "finished"
+            ):
+                raise CapacityUnavailable("AutoDL previous generation not finished")
+        except (OSError, subprocess.SubprocessError) as exc:
+            (slot / "uncertain").touch()
+            raise PendingVerify(
+                instance_uuid or did, detail=redact(f"{type(exc).__name__}: {exc}")[:512]
+            ) from exc
+        except CapacityUnavailable:
+            (slot / "pending").unlink(missing_ok=True)
+            raise
+        return instance_uuid, host, port
+
+    def _create_instance(
+        self, slot: Path, spec: EnsureSpec, profile: ImageProfile, deadline: float
+    ) -> tuple[str, bool]:
+        """Return the acknowledged UUID and whether release raced the create."""
+        d, did = slot.parent, slot.parent.name
+        if (d / "release").exists() or time.time() >= deadline:
+            (slot / "pending").unlink(missing_ok=True)
+            raise CapacityUnavailable("lease released or deadline expired before create")
+        model = spec.offer.hardware
+        if model not in self.shapes:
+            (slot / "pending").unlink(missing_ok=True)
+            raise CapacityUnavailable(f"unknown AutoDL hardware: {model}")
+        gpu_spec_uuid, gpu_count, _, _, _ = self.shapes[model]
+        body: Json = {
+            "gpu_spec_uuid": gpu_spec_uuid,
+            "req_gpu_amount": gpu_count,
+            "image_uuid": profile.image_uuid,
+            "cuda_v_from": profile.cuda_v_from,
+            "expand_system_disk_by_gb": self.expand_system_disk_by_gb,
+            "instance_name": "orch-" + did,
+        }
+        if self.data_center_list:
+            body["data_center_list"] = list(self.data_center_list)
+        create_timeout = min(self.control_timeout_s, max(1.0, deadline - time.time()))
+        try:
+            instance_uuid = self._client.create_instance(body, timeout=create_timeout)
+            with slot_lock(d):
+                self._remember_uuid(d, instance_uuid)
+                (slot / "rejected").unlink(missing_ok=True)
+                if (d / "release").exists() or (d / "released").exists():
+                    (d / "released").unlink(missing_ok=True)
+                    return instance_uuid, True
+                if instance_uuid in self.ignore_instance_uuids:
+                    raise OSError("AutoDL returned an excluded UUID")
+        except (CapacityBusy, BalanceBelowFloor, ProviderAuthError, OrchError):
+            (slot / "rejected").touch()
+            (slot / "pending").unlink(missing_ok=True)
+            raise
+        except (OSError, subprocess.SubprocessError) as exc:
+            (slot / "uncertain").touch()
+            raise PendingVerify(
+                "orch-" + did, detail=redact(f"{type(exc).__name__}: {exc}")[:512]
+            ) from exc
+        return instance_uuid, False
+
+    def _first_endpoint(
+        self,
+        slot: Path,
+        instance_uuid: str,
+        spec: EnsureSpec,
+        profile: ImageProfile,
+        installed: ImageProfile | None,
+        deadline: float,
+    ) -> tuple[str, int] | None:
+        d, did = slot.parent, slot.parent.name
+        ready_deadline = min(deadline, time.time() + self.ready_timeout_s)
+        external = slot / "external_boot"
+        try:
+            host, port, profile = self._wait_ready(
+                slot, instance_uuid, ready_deadline, spec, profile, installed
+            )
+            if self.pinned_instance_uuid and external.exists():
+                with slot_lock(d):
+                    if (d / "release").exists() or self._owner() != did:
+                        raise CapacityBusy("AutoDL lease closed during external boot")
+                    external.replace(slot / "instance_uuid")
+            self._record_endpoint(slot, instance_uuid, host, port, profile)
+            return host, port
+        except CapacityBusy:
+            if self.pinned_instance_uuid:
+                with slot_lock(d):
+                    if not (slot / "powering_on").exists():
+                        self._reject_pinned_locked(slot)
+            raise
+        except (OSError, CapacityUnavailable, PendingVerify) as exc:
+            if self.pinned_instance_uuid and external.exists():
+                with slot_lock(d):
+                    self._reject_pinned_locked(slot)
+                raise CapacityBusy("AutoDL external boot not ready") from exc
+            if (d / "release").exists():
+                return None
+            (slot / "uncertain").touch()
+            raise BootstrapFailed(redact(getattr(exc, "detail", "") or str(exc))[:512]) from exc
+
+    def _bootstrap_tunnel(
+        self, slot: Path, spec: EnsureSpec, host: str, port: int, deadline: float
+    ) -> None:
+        endpoints = extract_loopback_endpoints(spec.access_plan)
+        if not endpoints:
+            return
+        d = slot.parent
+
+        def cancelled() -> bool:
+            try:
+                return (
+                    (slot / "aborted").exists()
+                    or (slot / "task").read_text(encoding="utf-8") != spec.fence
+                    or (d / str(int(slot.name) + 1)).exists()
+                )
+            except OSError:
+                return True
+
+        for attempt in range(2):
+            try:
+                self._ensure_tunnel(d, host, port, endpoints, deadline=deadline, cancelled=cancelled)
+                return
+            except OSError as exc:
+                if (
+                    not attempt
+                    and time.time() + 5 < deadline
+                    and not (d / "release").exists()
+                    and not (d / "released").exists()
+                    and not transport_cancelled()
+                    and not cancelled()
+                ):
+                    time.sleep(2.0)
+                    continue
+                (slot / "uncertain").touch()
+                raise BootstrapFailed(redact(f"SSH reverse tunnel failed: {exc}")[:512]) from exc
 
     def _bootstrap(
         self,
@@ -858,23 +969,7 @@ class AutoDLAdapter(DetachedLease):
                 raise BootstrapFailed(
                     redact(f"lazy bind failed: {type(exc).__name__}: {exc}")[:512]
                 ) from exc
-        tunnel_ports = _extract_loopback_ports(spec.access_plan)
-        if tunnel_ports:
-            tunnel_err: Exception | None = None
-            for t_attempt in range(2):
-                try:
-                    self._ensure_tunnel(d, host, port, tunnel_ports)
-                    tunnel_err = None
-                    break
-                except OSError as exc:
-                    tunnel_err = exc
-                    if t_attempt == 0 and time.time() + 5 < min(create_by, stop_by):
-                        time.sleep(2.0)
-            if tunnel_err is not None:
-                (slot / "uncertain").touch()
-                raise BootstrapFailed(
-                    redact(f"SSH reverse tunnel failed: {tunnel_err}")[:512],
-                ) from tunnel_err
+        self._bootstrap_tunnel(slot, spec, host, port, min(create_by, stop_by))
         if not (d / "release").exists() and time.time() < stop_by:
             try:
                 # DetachedLease owns bounded SSH retries. Only reconcile a lost acknowledgement.
@@ -939,9 +1034,31 @@ class AutoDLAdapter(DetachedLease):
         terminal_statuses = GONE_STATUSES | (
             STOPPED_STATUSES if self.release_mode == "stop" else frozenset()
         )
+        named = self._bind_inventory(remote_rows, device_lease_id)
+        balance = self.snapshot()
+        rows: list[InspectResult] = []
+        extra_dids = named - {s.parent.name for s in known}
+        for did in sorted(extra_dids):
+            proof = self._observe_instance(lease(self.root, did), inventory=remote_rows)
+            if proof.state == "PRESENT" and proof.status not in terminal_statuses:
+                rows.append(
+                    InspectResult(
+                        did,
+                        proof.uid,
+                        "running" if proof.status == "running" else "queued",
+                        balance=balance,
+                    )
+                )
+        for slot in known:
+            result = self._inspect_slot(slot, remote_rows, balance, terminal_statuses)
+            if result is not None:
+                rows.append(result)
+        return rows
+
+    def _bind_inventory(self, remote_rows: list[Json], device_lease_id: str | None) -> set[str]:
         # Bind unambiguous names before startup filters, wallet or SSH probes.
         # Even a booting or already-gone VM may disappear before the next controller runs.
-        named: dict[str, list[str]] = {}
+        named: set[str] = set()
         all_named: dict[str, list[str]] = {}
         incomplete = False
         for row in remote_rows:
@@ -956,7 +1073,7 @@ class AutoDLAdapter(DetachedLease):
                 did_key = row_name(row)[5:]
                 all_named.setdefault(did_key, []).append(uid)
                 if row_status not in GONE_STATUSES:
-                    named.setdefault(did_key, []).append(uid)
+                    named.add(did_key)
         for did, refs in all_named.items():
             if incomplete or len(refs) != 1:
                 continue
@@ -967,96 +1084,86 @@ class AutoDLAdapter(DetachedLease):
             with slot_lock(d):
                 if self._recorded_uuid(d) in ("", refs[0]):
                     self._remember_uuid(d, refs[0])
-        balance = self.snapshot()
-        rows: list[InspectResult] = []
-        extra_dids = named.keys() - {s.parent.name for s in known}
-        for did in sorted(extra_dids):
-            proof = self._observe_instance(lease(self.root, did), inventory=remote_rows)
-            if proof.state == "PRESENT" and proof.status not in terminal_statuses:
-                rows.append(
-                    InspectResult(
-                        did,
-                        proof.uid,
-                        "running" if proof.status == "running" else "queued",
-                        balance=balance,
-                    )
-                )
-        for slot in known:
-            did = slot.parent.name
-            powering_on = bool(self.pinned_instance_uuid) and self._power_on_pending(slot)
-            if (
-                not (slot / "active").exists()
-                and not (slot.parent / "release").exists()
-                and (pending(slot, "starting") or (not (slot / "uncertain").exists() and pending(slot)))
-            ):
-                if powering_on or int(slot.name) > 1:
-                    rows.append(
-                        InspectResult(
-                            did,
-                            self._recorded_uuid(slot.parent) or did,
-                            "unknown",
-                            generation=int(slot.name),
-                            balance=balance,
-                        )
-                    )
-                continue
-            proof = self._observe_instance(slot.parent, inventory=remote_rows)
-            if proof.state == "UNKNOWN" and not proof.uid:
-                continue
-            backend_ref = proof.uid or ("orch-" + did)
-            remote_status = proof.status
-            if powering_on and remote_status != "running":
-                status = "unknown"
-            elif (
-                (slot.parent / "release").exists()
-                and proof.state == "PRESENT"
-                and remote_status not in terminal_statuses
-            ):
-                # A late acknowledgement can race an earlier absence proof.
-                # Surface the handle even if no SSH bootstrap ever started.
-                status = "lost"
-            elif (
-                proof.state == "ABSENT"
-                or remote_status in GONE_STATUSES
-                or remote_status in STOPPED_STATUSES
-                or remote_status in STOPPING_STATUSES
-            ):
-                if not (slot / "active").exists():
-                    continue
-                status = "lost"
-            elif remote_status in BOOTING_STATUSES:
-                status = "unknown"
-            elif remote_status == "running":
-                self._maybe_heal_tunnel(slot.parent)
-                if (
-                    not (slot / "active").exists()
-                    and (slot / "uncertain").exists()
-                    and int(slot.name) == 1
-                    and not (slot / "endpoint").is_file()
-                ):
-                    status = "lost"
-                else:
-                    try:
-                        status = self.state(slot)
-                        if status in ("running", "finished") and not (slot / "active").exists():
-                            with slot_lock(slot.parent):
-                                if not (slot.parent / "release").exists():
-                                    mark(slot, backend_ref)
-                    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
-                        status = "unknown"
-            else:
-                status = "unknown"
-            rows.append(
-                InspectResult(
+        return named
+
+    def _inspect_slot(
+        self,
+        slot: Path,
+        remote_rows: list[Json],
+        balance: float | None,
+        terminal_statuses: frozenset[str],
+    ) -> InspectResult | None:
+        did = slot.parent.name
+        powering_on = bool(self.pinned_instance_uuid) and self._power_on_pending(slot)
+        if (
+            not (slot / "active").exists()
+            and not (slot.parent / "release").exists()
+            and (pending(slot, "starting") or (not (slot / "uncertain").exists() and pending(slot)))
+        ):
+            if powering_on or int(slot.name) > 1:
+                return InspectResult(
                     did,
-                    backend_ref,
-                    status,
-                    balance=balance,
+                    self._recorded_uuid(slot.parent) or did,
+                    "unknown",
                     generation=int(slot.name),
-                    agent_alive=(status == "running"),
+                    balance=balance,
                 )
-            )
-        return rows
+            return None
+        proof = self._observe_instance(slot.parent, inventory=remote_rows)
+        if proof.state == "UNKNOWN" and not proof.uid:
+            return None
+        backend_ref = proof.uid or ("orch-" + did)
+        remote_status = proof.status
+        if powering_on and remote_status != "running":
+            status = "unknown"
+        elif (
+            (slot.parent / "release").exists()
+            and proof.state == "PRESENT"
+            and remote_status not in terminal_statuses
+        ):
+            # A late acknowledgement can race an earlier absence proof.
+            # Surface the handle even if no SSH bootstrap ever started.
+            status = "lost"
+        elif (
+            proof.state == "ABSENT"
+            or remote_status in GONE_STATUSES
+            or remote_status in STOPPED_STATUSES
+            or remote_status in STOPPING_STATUSES
+        ):
+            if not (slot / "active").exists():
+                return None
+            status = "lost"
+        elif remote_status == "running":
+            status = self._running_status(slot, backend_ref)
+        else:
+            status = "unknown"
+        return InspectResult(
+            did,
+            backend_ref,
+            status,
+            balance=balance,
+            generation=int(slot.name),
+            agent_alive=(status == "running"),
+        )
+
+    def _running_status(self, slot: Path, backend_ref: str) -> str:
+        self._maybe_heal_tunnel(slot.parent)
+        if (
+            not (slot / "active").exists()
+            and (slot / "uncertain").exists()
+            and int(slot.name) == 1
+            and not (slot / "endpoint").is_file()
+        ):
+            return "lost"
+        try:
+            status = self.state(slot)
+            if status in ("running", "finished") and not (slot / "active").exists():
+                with slot_lock(slot.parent):
+                    if not (slot.parent / "release").exists():
+                        mark(slot, backend_ref)
+            return status
+        except (OSError, subprocess.SubprocessError, ValueError, RuntimeError):
+            return "unknown"
 
     def _power_off(self, did: str, uid: str, status: str) -> None:
         self._client.power_off(uid)
@@ -1096,9 +1203,13 @@ class AutoDLAdapter(DetachedLease):
 
     def release(self, device_lease_id: str, backend_ref: str | None = None) -> ReleaseResult:
         d = lease(self.root, device_lease_id)
+        # Signal an in-flight bind before waiting for the same device lock.
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "release").touch()
         with slot_lock(d):
+            tunnel_warning = self._retire_tunnel(d)
             try:
-                return self._release(d, backend_ref)
+                result = self._release(d, backend_ref, tunnel_pending=bool(tunnel_warning))
             except (
                 OSError,
                 subprocess.SubprocessError,
@@ -1107,7 +1218,11 @@ class AutoDLAdapter(DetachedLease):
                 TypeError,
                 ValueError,
             ) as exc:
-                return ReleaseResult(False, warning=redact(f"AutoDL release error: {exc}")[:240])
+                result = ReleaseResult(False, warning=redact(f"AutoDL release error: {exc}")[:240])
+            if tunnel_warning:
+                warning = ". ".join(filter(None, (tunnel_warning, result.warning)))
+                return replace(result, clean=False, warning=warning)
+            return result
 
     def _release_one_instance(self, did: str, instance_uuid: str, status: str) -> str | None:
         """Stop, then optionally destroy, verifying each transition by UUID."""
@@ -1166,13 +1281,13 @@ class AutoDLAdapter(DetachedLease):
                 return f"AutoDL release not confirmed (status={proof.status})"
             time.sleep(2.0)
 
-    def _release(self, d: Path, backend_ref: str | None = None) -> ReleaseResult:
+    def _release(
+        self, d: Path, backend_ref: str | None = None, *, tunnel_pending: bool = False
+    ) -> ReleaseResult:
         did = d.name
-        (d / "release").touch()
         if self._images.saving_image_active(d):
             return ReleaseResult(False, warning="AutoDL image save in progress")
         (d / "saving_image.json").unlink(missing_ok=True)
-        self._stop_tunnel_locked(d)
         first = d / "1"
         rejected = first / "rejected"
         # A caller's reference can recover a lost ephemeral UUID. Pinned handoff
@@ -1236,8 +1351,8 @@ class AutoDLAdapter(DetachedLease):
             return ReleaseResult(False, warning="AutoDL power_on still pending")
         warning = self._cleanup_pinned(did, proof.status)
         failure = self._release_one_instance(did, proof.uid, proof.status)
-        if failure:
-            return ReleaseResult(False, warning=failure)
+        if failure or tunnel_pending:
+            return ReleaseResult(False, warning=failure or warning)
         for marker in d.glob("*/pending"):
             marker.unlink(missing_ok=True)
         (d / "released").touch()

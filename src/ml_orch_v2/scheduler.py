@@ -7,7 +7,7 @@ import secrets
 import sqlite3
 import subprocess
 from contextlib import closing
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from http.client import HTTPException
 from time import monotonic
@@ -39,7 +39,6 @@ from .types import (
     Offer,
     OrchError,
     PendingVerify,
-    ProviderAuthError,
     StaleLease,
     TaskSpec,
     WarmDeviceUnavailable,
@@ -88,9 +87,27 @@ class _Round:
     reclaim: str | None
     busy: bool
     rejected: BudgetExceeded | None = None
+    skipped_accounts: set[tuple[str, str]] = field(default_factory=set)
+    preflighted_caps: set[ComputeCapabilities] = field(default_factory=set)
 
 
 type _WarmRollback = tuple[float, float, float, float | None, float | None]
+
+
+@dataclass(frozen=True, slots=True)
+class _Window:
+    now: float
+    stop: float
+    deadline: float
+
+
+@dataclass(frozen=True, slots=True)
+class _Device:
+    did: str
+    gen: int
+    stop: float
+    deadline: float
+    rollback: _WarmRollback | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -527,23 +544,35 @@ class SchedulerMixin(MasterContext):
             grant, spec_for_round, offers, reuse_device, retire_lost=True, reclaim=reclaim
         )
         if not reuse_device:
-            demoted = recovery.demoted(q["hw_faults_json"], policy(grant), self.clock())
-            now_sort = self.clock()
-            cooldown_map: dict[tuple[str, str, str], float] = {}
-            with closing(self.db.connect()) as c:
-                seen_keys: set[tuple[str, str]] = set()
-                for offer, device, _ in candidates:
-                    if device is not None:
-                        continue
-                    acct = offer.billing_account_id or "default"
-                    if (offer.provider_id, acct) not in seen_keys:
-                        seen_keys.add((offer.provider_id, acct))
-                        for hw, until in acquisition.capacity_cooldowns(
-                            c, offer.provider_id, acct, now_sort
-                        ).items():
-                            cooldown_map[offer.provider_id, acct, hw] = until
+            self._order_round(q, grant, candidates)
+        self._try_candidates(q, grant, files, spec, spec_for_round, candidates, state)
 
-            planning.order_candidates(candidates, demoted, cooldown_map, now_sort)
+    def _order_round(self, q: Json, grant: Json, candidates: list[Candidate]) -> None:
+        demoted = recovery.demoted(q["hw_faults_json"], policy(grant), self.clock())
+        now_sort = self.clock()
+        cooldown_map: dict[tuple[str, str, str], float] = {}
+        with closing(self.db.connect()) as c:
+            accounts = {
+                (offer.provider_id, offer.billing_account_id or "default")
+                for offer, device, _ in candidates
+                if device is None
+            }
+            for provider, account in accounts:
+                cooldowns = acquisition.capacity_cooldowns(c, provider, account, now_sort)
+                for hw, until in cooldowns.items():
+                    cooldown_map[provider, account, hw] = until
+        planning.order_candidates(candidates, demoted, cooldown_map, now_sort)
+
+    def _try_candidates(
+        self,
+        q: Json,
+        grant: Json,
+        files: tuple[Json, ...],
+        spec: TaskSpec,
+        spec_for_round: TaskSpec,
+        candidates: list[Candidate],
+        state: _Round,
+    ) -> None:
         probe_profile = (
             "long_poll"
             if any(
@@ -554,12 +583,10 @@ class SchedulerMixin(MasterContext):
             )
             else "exponential"
         )
-        skipped_accounts: set[tuple[str, str]] = set()
-        preflighted_caps: set[ComputeCapabilities] = set()
         for index, choice in enumerate(candidates):
             quoted, device, _ = choice
             acct_key = (quoted.provider_id, quoted.billing_account_id or "default")
-            if device is None and acct_key in skipped_accounts:
+            if device is None and acct_key in state.skipped_accounts:
                 continue
             later_warm = device is None and any(d is not None for _, d, _ in candidates[index + 1 :])
             reservation = self._reserve_candidate(
@@ -571,172 +598,17 @@ class SchedulerMixin(MasterContext):
                 return
             if reservation == "limit":
                 break
-            offer, did, gen, tid = reservation.offer, reservation.did, reservation.gen, reservation.tid
-            stop, deadline = reservation.stop, reservation.deadline
-            now, create_window = reservation.created_at, reservation.create_window
-            ids = reservation.ids
-            adapter = self.compute[offer.provider_id]
-            use_lazy_bind = device is None and bool(getattr(adapter, "lazy_storage_bind", False))
-            access: Json = {}
-            bind_fn = None
-            try:
-                if use_lazy_bind:
-                    if adapter.capabilities not in preflighted_caps:
-                        self.preflight_access(grant, files, adapter.capabilities)
-                        preflighted_caps.add(adapter.capabilities)
-                    bind_fn = partial(
-                        self._bind_and_record_expiries,
-                        grant,
-                        files,
-                        tid,
-                        stop,
-                        spec,
-                        adapter.capabilities,
-                    )
-                else:
-                    access = self._bind_and_record_expiries(
-                        grant, files, tid, stop, spec, adapter.capabilities
-                    )
-            except Exception as exc:
-                self.diag.emit("dispatch", "ERROR", error_code="IO", **ids)
-                if self._handle_bind_failure(q, reservation, exc):
-                    return
-                raise
-            assignment = EnsureSpec(
-                offer,
-                spec,
-                f"{did}:{gen}:{tid}",
-                access,
-                self.diag.capture_level.lower(),
-                bind_access=bind_fn,
+            assignment = self._assignment(q, grant, files, spec, reservation, state)
+            if assignment is None:
+                return
+            deadline = self._begin_ensure(q, reservation)
+            if deadline is None:
+                return
+            retry = self._dispatch(
+                q, reservation, assignment, deadline, state, more=index + 1 < len(candidates)
             )
-            # Serialize the last cancellable point with stop/revoke and late inventory.
-            with self.db.transaction() as c:
-                # Binding may have overlapped an extension. Retain provider and device limits.
-                live = c.execute(acquisition.RUN, (run,)).fetchone()
-                if live["acquire_by"] != q["acquire_by"]:
-                    q["acquire_by"] = live["acquire_by"]
-                    deadline = min(stop, now + create_window, q["acquire_by"])
-                    c.execute(
-                        "UPDATE device_leases SET create_by=? WHERE device_lease_id=? AND generation=? AND phase='acquiring'",
-                        (deadline, did, gen),
-                    )
-                blocked = bool(
-                    parent
-                    and not recovery.ready(
-                        c, c.execute(TASK, (parent,)).fetchone(), self.clock(), reserved=did
-                    )
-                )
-                expired = self.clock() >= deadline
-                launch = (
-                    not expired
-                    and not blocked
-                    and acquisition.safe_history(c, run, tid)
-                    and c.execute(
-                        """UPDATE device_leases SET ensure_started=1 WHERE device_lease_id=? AND generation=?
-                    AND NOT release_requested AND EXISTS (SELECT 1 FROM run_acquisitions
-                    WHERE active_task_lease_id=? AND state='acquiring' AND NOT cancel_requested)""",
-                        (did, gen, tid),
-                    ).rowcount
-                )
-                if launch:
-                    c.execute("UPDATE task_leases SET ensure_started=1 WHERE task_lease_id=?", (tid,))
-            if not launch:
-                if blocked and not expired:
-                    self.release(did, "BIND_FAILED", gen, busy=True)
-                    return
-                reason = "ACQUIRE_TIMEOUT" if deadline == q["acquire_by"] else "CREATE_EXPIRED"
-                self.release(did, reason if expired else "STOP", gen)
+            if not retry:
                 return
-            try:
-                with (
-                    self.diag.scope(**ids),
-                    span("dispatch"),
-                    transport_guard(partial(self._cancelled, did, gen, tid)),
-                ):
-                    result = self.compute[offer.provider_id].ensure(
-                        did, assignment, deadline, stop, device
-                    )
-            except WarmHandoffUnstarted:
-                self._unstarted(did, gen)
-                return
-            except CapacityUnavailable as exc:
-                warm_fallback = (
-                    device is not None and reuse_device is None and spec.reuse_policy == "prefer"
-                )
-                is_ineligible = isinstance(exc, HardwareIneligible)
-                can_retry = (
-                    warm_fallback
-                    or (isinstance(exc, CapacityBusy) and device is None)
-                    or (is_ineligible and device is None and index + 1 < len(candidates))
-                )
-                if isinstance(exc, CapacityBusy) and device is None:
-                    with self.db.transaction() as c:
-                        cooldown_until = acquisition.record_capacity_failure(
-                            c,
-                            offer.provider_id,
-                            offer.billing_account_id or "default",
-                            offer.hardware,
-                            self.clock(),
-                            subcode=exc.subcode,
-                            retry_after_s=exc.retry_after_s,
-                        )
-                        if exc.retry_after_s is not None and exc.retry_after_s > 0:
-                            # Persist before release so another controller resuming
-                            # this round cannot lose an explicit provider cooldown.
-                            c.execute(
-                                """UPDATE run_acquisitions SET retry_not_before=max(retry_not_before, ?)
-                                WHERE run_id=? AND active_task_lease_id=?""",
-                                (cooldown_until, run, tid),
-                            )
-                    if exc.scope == "account":
-                        skipped_accounts.add(acct_key)
-                if not self.release(did, "CAPACITY_UNAVAILABLE", gen, busy=can_retry) or not can_retry:
-                    return
-                if self.db.one(acquisition.RUN, run)["active_task_lease_id"]:
-                    return
-                state.busy = state.busy or (not warm_fallback and not is_ineligible)
-                continue
-            except (PendingVerify, OSError, HTTPException, subprocess.SubprocessError) as exc:
-                with self.db.transaction() as c:
-                    entered = c.execute(
-                        """UPDATE run_acquisitions SET state='pending_verify',last_reason='PENDING_VERIFY'
-                        WHERE active_task_lease_id=? AND state='acquiring' AND NOT cancel_requested""",
-                        (tid,),
-                    ).rowcount
-                    if not entered:
-                        return
-                    c.execute(
-                        """UPDATE device_leases SET pending_verify_since=? WHERE device_lease_id=?
-                        AND generation=? AND phase='acquiring' AND NOT release_requested""",
-                        (self.clock(), did, gen),
-                    )
-                detail = redact(getattr(exc, "detail", "") or str(exc))[:512]
-                self.db.event(
-                    "pending_verify",
-                    self.db.one(TASK, run),
-                    error=type(exc).__name__,
-                    detail=detail,
-                )
-                return
-            except (ProviderAuthError, BalanceBelowFloor, OrchError) as exc:
-                self.release(did, exc.code, gen, busy=False)
-                with self.db.transaction() as c:
-                    c.execute(
-                        """UPDATE run_acquisitions SET state='ended',active_task_lease_id=NULL,
-                        next_attempt_at=NULL,last_reason=? WHERE run_id=? AND active_task_lease_id=?""",
-                        (exc.code, run, tid),
-                    )
-                raise
-            if not self.activate(did, gen, result.backend_ref, asdict(result.offer)):
-                return
-            self.db.event(
-                "dispatch",
-                self.db.one(TASK, run),
-                capture_level=self.diag.capture_level,
-                trace_id=trace_id(),
-            )
-            return
         if state.busy:
             acquisition.complete_round(
                 self.db,
@@ -756,6 +628,204 @@ class SchedulerMixin(MasterContext):
             raise WarmDeviceUnavailable()
         raise CapacityUnavailable()
 
+    def _assignment(
+        self,
+        q: Json,
+        grant: Json,
+        files: tuple[Json, ...],
+        spec: TaskSpec,
+        reservation: _Reservation,
+        state: _Round,
+    ) -> EnsureSpec | None:
+        offer, did, gen, tid = reservation.offer, reservation.did, reservation.gen, reservation.tid
+        caps = self.compute[offer.provider_id].capabilities
+        bind = partial(
+            self._bind_and_record_expiries, grant, files, tid, reservation.stop, spec, caps, did, gen
+        )
+        lazy = reservation.warm_rollback is None and caps.lazy_storage_bind
+        try:
+            if lazy and caps not in state.preflighted_caps:
+                self.preflight_access(grant, files, caps)
+                state.preflighted_caps.add(caps)
+            access = {} if lazy else bind()
+        except Exception as exc:
+            self.diag.emit("dispatch", "ERROR", error_code="IO", **reservation.ids)
+            if self._handle_bind_failure(q, reservation, exc):
+                return None
+            raise
+        return EnsureSpec(
+            offer,
+            spec,
+            f"{did}:{gen}:{tid}",
+            access,
+            self.diag.capture_level.lower(),
+            bind_access=bind if lazy else None,
+        )
+
+    def _begin_ensure(self, q: Json, reservation: _Reservation) -> float | None:
+        run, parent = q["run_id"], q["parent_run_id"]
+        did, gen, tid = reservation.did, reservation.gen, reservation.tid
+        stop, deadline = reservation.stop, reservation.deadline
+        now, create_window = reservation.created_at, reservation.create_window
+        # Serialize the last cancellable point with stop/revoke and late inventory.
+        with self.db.transaction() as c:
+            # Binding may have overlapped an extension. Retain provider and device limits.
+            live = c.execute(acquisition.RUN, (run,)).fetchone()
+            if live["acquire_by"] != q["acquire_by"]:
+                q["acquire_by"] = live["acquire_by"]
+                deadline = min(stop, now + create_window, q["acquire_by"])
+                c.execute(
+                    "UPDATE device_leases SET create_by=? WHERE device_lease_id=? AND generation=? AND phase='acquiring'",
+                    (deadline, did, gen),
+                )
+            blocked = bool(
+                parent
+                and not recovery.ready(
+                    c, c.execute(TASK, (parent,)).fetchone(), self.clock(), reserved=did
+                )
+            )
+            expired = self.clock() >= deadline
+            launch = (
+                not expired
+                and not blocked
+                and acquisition.safe_history(c, run, tid)
+                and c.execute(
+                    """UPDATE device_leases SET ensure_started=1 WHERE device_lease_id=? AND generation=?
+                AND NOT release_requested AND EXISTS (SELECT 1 FROM run_acquisitions
+                WHERE active_task_lease_id=? AND state='acquiring' AND NOT cancel_requested)""",
+                    (did, gen, tid),
+                ).rowcount
+            )
+            if launch:
+                c.execute("UPDATE task_leases SET ensure_started=1 WHERE task_lease_id=?", (tid,))
+        if not launch:
+            if blocked and not expired:
+                self.release(did, "BIND_FAILED", gen, busy=True)
+                return None
+            reason = "ACQUIRE_TIMEOUT" if deadline == q["acquire_by"] else "CREATE_EXPIRED"
+            self.release(did, reason if expired else "STOP", gen)
+            return None
+        return deadline
+
+    def _dispatch(
+        self,
+        q: Json,
+        reservation: _Reservation,
+        assignment: EnsureSpec,
+        deadline: float,
+        state: _Round,
+        *,
+        more: bool,
+    ) -> bool:
+        """Return whether another offer can be attempted in this round."""
+        run = q["run_id"]
+        offer, did, gen, tid = reservation.offer, reservation.did, reservation.gen, reservation.tid
+        ids, stop = reservation.ids, reservation.stop
+        device = did if reservation.warm_rollback is not None else None
+        try:
+            with (
+                self.diag.scope(**ids),
+                span("dispatch"),
+                transport_guard(partial(self._cancelled, did, gen, tid)),
+            ):
+                result = self.compute[offer.provider_id].ensure(did, assignment, deadline, stop, device)
+        except WarmHandoffUnstarted:
+            self._unstarted(did, gen)
+            return False
+        except CapacityUnavailable as exc:
+            return self._capacity_failed(q, assignment.task, reservation, state, exc, more)
+        except (PendingVerify, OSError, HTTPException, subprocess.SubprocessError) as exc:
+            self._pending_verify(run, reservation, exc)
+            return False
+        except OrchError as exc:
+            self.release(did, exc.code, gen, busy=False)
+            with self.db.transaction() as c:
+                c.execute(
+                    """UPDATE run_acquisitions SET state='ended',active_task_lease_id=NULL,
+                    next_attempt_at=NULL,last_reason=? WHERE run_id=? AND active_task_lease_id=? AND NOT cancel_requested""",
+                    (exc.code, run, tid),
+                )
+            raise
+        if not self.activate(did, gen, result.backend_ref, asdict(result.offer)):
+            return False
+        self.db.event(
+            "dispatch",
+            self.db.one(TASK, run),
+            capture_level=self.diag.capture_level,
+            trace_id=trace_id(),
+        )
+        return False
+
+    def _capacity_failed(
+        self,
+        q: Json,
+        spec: TaskSpec,
+        reservation: _Reservation,
+        state: _Round,
+        exc: CapacityUnavailable,
+        more: bool,
+    ) -> bool:
+        run, reuse_device = q["run_id"], q["reuse_device"]
+        offer, did, gen, tid = reservation.offer, reservation.did, reservation.gen, reservation.tid
+        device = did if reservation.warm_rollback is not None else None
+        warm_fallback = device is not None and reuse_device is None and spec.reuse_policy == "prefer"
+        is_ineligible = isinstance(exc, HardwareIneligible)
+        can_retry = (
+            warm_fallback
+            or (isinstance(exc, CapacityBusy) and device is None)
+            or (is_ineligible and device is None and more)
+        )
+        if isinstance(exc, CapacityBusy) and device is None:
+            with self.db.transaction() as c:
+                cooldown_until = acquisition.record_capacity_failure(
+                    c,
+                    offer.provider_id,
+                    offer.billing_account_id or "default",
+                    offer.hardware,
+                    self.clock(),
+                    subcode=exc.subcode,
+                    retry_after_s=exc.retry_after_s,
+                )
+                if exc.retry_after_s is not None and exc.retry_after_s > 0:
+                    # Persist before release so another controller resuming
+                    # this round cannot lose an explicit provider cooldown.
+                    c.execute(
+                        """UPDATE run_acquisitions SET retry_not_before=max(retry_not_before, ?)
+                        WHERE run_id=? AND active_task_lease_id=?""",
+                        (cooldown_until, run, tid),
+                    )
+            if exc.scope == "account":
+                state.skipped_accounts.add((offer.provider_id, offer.billing_account_id or "default"))
+        if not self.release(did, "CAPACITY_UNAVAILABLE", gen, busy=can_retry) or not can_retry:
+            return False
+        if self.db.one(acquisition.RUN, run)["active_task_lease_id"]:
+            return False
+        state.busy = state.busy or (not warm_fallback and not is_ineligible)
+        return True
+
+    def _pending_verify(self, run: str, reservation: _Reservation, exc: Exception) -> None:
+        did, gen, tid = reservation.did, reservation.gen, reservation.tid
+        with self.db.transaction() as c:
+            entered = c.execute(
+                """UPDATE run_acquisitions SET state='pending_verify',last_reason='PENDING_VERIFY'
+                WHERE active_task_lease_id=? AND state='acquiring' AND NOT cancel_requested""",
+                (tid,),
+            ).rowcount
+            if not entered:
+                return
+            c.execute(
+                """UPDATE device_leases SET pending_verify_since=? WHERE device_lease_id=?
+                AND generation=? AND phase='acquiring' AND NOT release_requested""",
+                (self.clock(), did, gen),
+            )
+        detail = redact(getattr(exc, "detail", "") or str(exc))[:512]
+        self.db.event(
+            "pending_verify",
+            self.db.one(TASK, run),
+            error=type(exc).__name__,
+            detail=detail,
+        )
+
     def _reserve_candidate(
         self,
         q: Json,
@@ -767,15 +837,13 @@ class SchedulerMixin(MasterContext):
     ) -> _Reservation | Literal["skip", "cancelled", "limit"]:
         """Recheck the claim, admit the quote and bind both leases in one wallet transaction."""
         run, grant_id = q["run_id"], q["grant_id"]
-        raw, parent, reuse_device = q["spec_json"], q["parent_run_id"], q["reuse_device"]
+        parent = q["parent_run_id"]
         offer, device, inspected = choice
-        reclaim = state.reclaim
         candidate = [offer.provider_id, offer.hardware, device]
         if candidate in json.loads(q["tried_json"]):
             return "skip"
         started = monotonic()
         tid = "t" + secrets.token_hex(10)
-        warm_rollback: _WarmRollback | None = None
         with self._wallets.transaction(
             self.compute[offer.provider_id],
             spec.needs,
@@ -812,162 +880,204 @@ class SchedulerMixin(MasterContext):
                 retry_root(c, g, parent, run)
                 if not recovery.ready(c, c.execute(TASK, (parent,)).fetchone(), now):
                     raise ConcurrencyLimit("predecessor cleanup pending")
-            attempt = c.execute(
-                "SELECT coalesce(max(attempt_no),0)+1 FROM task_leases WHERE run_id=?", (run,)
-            ).fetchone()[0]
             if g["status"] != "active" or (g["expires_at"] is not None and now >= g["expires_at"]):
                 raise OrchError("inactive grant")
+            window = _Window(now, stop, deadline)
+            slot: _Device | Literal["skip", "limit"]
             if device is not None:
-                did = device
-                can_extend_warm = policy(g).allow_extension and getattr(
-                    self.compute[offer.provider_id], "supports_extension", True
-                )
-                old = c.execute(
-                    WARM + " AND d.device_lease_id=?",
-                    (
-                        grant_id,
-                        now,
-                        now if reuse_device or did == reclaim or can_extend_warm else stop,
-                        did,
-                    ),
-                ).fetchone()
-                if not old or inspected is not None and inspected != old["generation"]:
-                    if reuse_device:
-                        raise StaleLease()
-                    return "skip"
-                original = Offer(**json.loads(old["spec_actual_json"]))
-                if offer.provider_id != old["provider_id"] or offer.hardware != original.hardware:
-                    return "skip"
-                if (
-                    offer.billing_account_id != original.billing_account_id
-                    or offer.billing_unit != original.billing_unit
-                ):
-                    raise StaleLease()
-                delta = (
-                    max(0.0, stop - old["stop_by"])
-                    if (not reuse_device and did != reclaim and old["stop_by"] < stop)
-                    else 0.0
-                )
-                if delta > 0:
-                    if not can_extend_warm or (
-                        g["expires_at"] is not None and old["stop_by"] + delta > g["expires_at"]
-                    ):
-                        return "skip"
-                    try:
-                        policy(g).check_duration(old["stop_by"] + delta - old["created_at"])
-                    except OrchError:
-                        return "skip"
-                try:
-                    extra = admit(c, g, offer, delta, now=self.clock())
-                except BudgetExceeded as exc:
-                    if isinstance(exc, BalanceBelowFloor) and q["tried_json"] != "[]":
-                        raise
-                    state.rejected = exc
-                    return "skip"
-                warm_rollback = (
-                    old["create_by"],
-                    old["stop_by"],
-                    old["worst_case_cost"],
-                    old["keep_warm_until"],
-                    old["handoff_until"],
-                )
-                gen, stop = old["generation"] + 1, old["stop_by"] + delta
-                deadline = min(deadline, stop)
-                c.execute(
-                    """UPDATE device_leases SET generation=?,handoff_until=keep_warm_until,keep_warm_until=NULL,
-                          health_checked_at=NULL,health_json=NULL,stop_by=?,worst_case_cost=worst_case_cost+?,
-                          phase='acquiring',pending_verify_since=NULL,create_by=? WHERE device_lease_id=?""",
-                    (gen, stop, extra, deadline, did),
-                )
-                if delta > 0:
-                    c.execute(
-                        """INSERT INTO events(ts,grant_id,device_lease_id,generation,event_type,payload_json)
-                        VALUES(?,?,?,?,'lease_extended',?)""",
-                        (
-                            now,
-                            grant_id,
-                            did,
-                            gen,
-                            json.dumps({"reason": "warm_handoff", "seconds": delta, "stop_by": stop}),
-                        ),
-                    )
+                slot = self._reserve_warm(c, g, q, offer, device, inspected, window, state)
             else:
-                try:
-                    worst = admit(c, g, offer, spec.duration_s, now=self.clock())
-                    self._check_new(c, g, stop)
-                except ConcurrencyLimit as exc:
-                    if later_warm:
-                        state.rejected = exc
-                        return "skip"
-                    if q["acquire_by"] == q["started_at"] and not state.busy:
-                        raise
-                    state.busy = True
-                    state.rejected = exc
-                    return "limit"
-                except BudgetExceeded as exc:
-                    if isinstance(exc, BalanceBelowFloor) and q["tried_json"] != "[]":
-                        raise
-                    state.rejected = exc
-                    return "skip"
-                if (
-                    getattr(self.compute[offer.provider_id], "exclusive_slot", False)
-                    and c.execute(
-                        "SELECT 1 FROM device_leases WHERE provider_id=? AND NOT device_released",
-                        (offer.provider_id,),
-                    ).fetchone()
-                ):
-                    if later_warm:
-                        return "skip"
-                    if q["acquire_by"] == q["started_at"] and not state.busy:
-                        raise CapacityBusy("local slot occupied")
-                    state.busy = True
-                    return "skip"
-                did, gen = "d" + secrets.token_hex(10), 1
-                c.execute(
-                    """INSERT INTO device_leases(device_lease_id,grant_id,provider_id,
-                    ownership,reusable,generation,phase,spec_requested_json,billing_unit,rate_per_hour,
-                    worst_case_cost,balance_before,create_by,stop_by,created_at,ensure_started)
-                    VALUES(?,?,?,?,?,1,'acquiring',?,?,?,?,?,?,?,?,0)""",
-                    (
-                        did,
-                        grant_id,
-                        offer.provider_id,
-                        offer.ownership,
-                        offer.reusable,
-                        json.dumps(asdict(offer)),
-                        offer.billing_unit,
-                        offer.rate_per_hour,
-                        worst,
-                        offer.account_balance,
-                        deadline,
-                        stop,
-                        now,
-                    ),
-                )
-            c.execute(
-                """INSERT INTO task_leases(task_lease_id,run_id,parent_run_id,root_run_id,attempt_no,grant_id,
-                request_key,request_hash,device_lease_id,generation,phase,spec_json,token_hash,created_at,ensure_started)
-                VALUES(?,?,?,?,?,?,?,?,?,?,'acquiring',?,?,?,0)""",
-                (
-                    tid,
-                    run,
-                    parent,
-                    q["root_run_id"],
-                    attempt,
-                    grant_id,
-                    q["request_key"],
-                    q["request_hash"],
-                    did,
-                    gen,
-                    raw,
-                    None,
-                    now,
-                ),
-            )
+                slot = self._reserve_cold(c, g, q, offer, spec.duration_s, window, state, later_warm)
+            if isinstance(slot, str):
+                return slot
+            attempt = self._reserve_task(c, q, slot, tid, now)
             acquisition.reserve(c, q, tid, candidate)
+        did, gen = slot.did, slot.gen
         ids = {"run": run, "device": did, "generation": gen, "task": tid, "attempt": attempt}
         self.diag.emit("admit", duration_ms=round((monotonic() - started) * 1000), **ids)
-        return _Reservation(offer, did, gen, tid, stop, deadline, now, create_window, warm_rollback, ids)
+        return _Reservation(
+            offer, did, gen, tid, slot.stop, slot.deadline, now, create_window, slot.rollback, ids
+        )
+
+    def _reserve_warm(
+        self,
+        c: sqlite3.Connection,
+        g: sqlite3.Row,
+        q: Json,
+        offer: Offer,
+        did: str,
+        inspected: int | None,
+        window: _Window,
+        state: _Round,
+    ) -> _Device | Literal["skip"]:
+        grant_id, reuse_device, reclaim = q["grant_id"], q["reuse_device"], state.reclaim
+        now, stop, deadline = window.now, window.stop, window.deadline
+        can_extend_warm = policy(g).allow_extension and getattr(
+            self.compute[offer.provider_id], "supports_extension", True
+        )
+        old = c.execute(
+            WARM + " AND d.device_lease_id=?",
+            (
+                grant_id,
+                now,
+                now if reuse_device or did == reclaim or can_extend_warm else stop,
+                did,
+            ),
+        ).fetchone()
+        if not old or inspected is not None and inspected != old["generation"]:
+            if reuse_device:
+                raise StaleLease()
+            return "skip"
+        original = Offer(**json.loads(old["spec_actual_json"]))
+        if offer.provider_id != old["provider_id"] or offer.hardware != original.hardware:
+            return "skip"
+        if (
+            offer.billing_account_id != original.billing_account_id
+            or offer.billing_unit != original.billing_unit
+        ):
+            raise StaleLease()
+        delta = 0.0 if reuse_device or did == reclaim else max(0.0, stop - old["stop_by"])
+        if delta > 0:
+            if not can_extend_warm or (
+                g["expires_at"] is not None and old["stop_by"] + delta > g["expires_at"]
+            ):
+                return "skip"
+            try:
+                policy(g).check_duration(old["stop_by"] + delta - old["created_at"])
+            except OrchError:
+                return "skip"
+        try:
+            extra = admit(c, g, offer, delta, now=self.clock())
+        except BudgetExceeded as exc:
+            if isinstance(exc, BalanceBelowFloor) and q["tried_json"] != "[]":
+                raise
+            state.rejected = exc
+            return "skip"
+        warm_rollback = (
+            old["create_by"],
+            old["stop_by"],
+            old["worst_case_cost"],
+            old["keep_warm_until"],
+            old["handoff_until"],
+        )
+        gen, stop = old["generation"] + 1, old["stop_by"] + delta
+        deadline = min(deadline, stop)
+        c.execute(
+            """UPDATE device_leases SET generation=?,handoff_until=keep_warm_until,keep_warm_until=NULL,
+                  health_checked_at=NULL,health_json=NULL,stop_by=?,worst_case_cost=worst_case_cost+?,
+                  phase='acquiring',pending_verify_since=NULL,create_by=? WHERE device_lease_id=?""",
+            (gen, stop, extra, deadline, did),
+        )
+        if delta > 0:
+            c.execute(
+                """INSERT INTO events(ts,grant_id,device_lease_id,generation,event_type,payload_json)
+                VALUES(?,?,?,?,'lease_extended',?)""",
+                (
+                    now,
+                    grant_id,
+                    did,
+                    gen,
+                    json.dumps({"reason": "warm_handoff", "seconds": delta, "stop_by": stop}),
+                ),
+            )
+        return _Device(did, gen, stop, deadline, warm_rollback)
+
+    def _reserve_cold(
+        self,
+        c: sqlite3.Connection,
+        g: sqlite3.Row,
+        q: Json,
+        offer: Offer,
+        duration: float,
+        window: _Window,
+        state: _Round,
+        later_warm: bool,
+    ) -> _Device | Literal["skip", "limit"]:
+        now, stop, deadline = window.now, window.stop, window.deadline
+        grant_id = q["grant_id"]
+        try:
+            worst = admit(c, g, offer, duration, now=self.clock())
+            self._check_new(c, g, stop)
+        except ConcurrencyLimit as exc:
+            if later_warm:
+                state.rejected = exc
+                return "skip"
+            if q["acquire_by"] == q["started_at"] and not state.busy:
+                raise
+            state.busy = True
+            state.rejected = exc
+            return "limit"
+        except BudgetExceeded as exc:
+            if isinstance(exc, BalanceBelowFloor) and q["tried_json"] != "[]":
+                raise
+            state.rejected = exc
+            return "skip"
+        if (
+            getattr(self.compute[offer.provider_id], "exclusive_slot", False)
+            and c.execute(
+                "SELECT 1 FROM device_leases WHERE provider_id=? AND NOT device_released",
+                (offer.provider_id,),
+            ).fetchone()
+        ):
+            if later_warm:
+                return "skip"
+            if q["acquire_by"] == q["started_at"] and not state.busy:
+                raise CapacityBusy("local slot occupied")
+            state.busy = True
+            return "skip"
+        did, gen = "d" + secrets.token_hex(10), 1
+        c.execute(
+            """INSERT INTO device_leases(device_lease_id,grant_id,provider_id,
+            ownership,reusable,generation,phase,spec_requested_json,billing_unit,rate_per_hour,
+            worst_case_cost,balance_before,create_by,stop_by,created_at,ensure_started)
+            VALUES(?,?,?,?,?,1,'acquiring',?,?,?,?,?,?,?,?,0)""",
+            (
+                did,
+                grant_id,
+                offer.provider_id,
+                offer.ownership,
+                offer.reusable,
+                json.dumps(asdict(offer)),
+                offer.billing_unit,
+                offer.rate_per_hour,
+                worst,
+                offer.account_balance,
+                deadline,
+                stop,
+                now,
+            ),
+        )
+        return _Device(did, gen, stop, deadline)
+
+    @staticmethod
+    def _reserve_task(c: sqlite3.Connection, q: Json, slot: _Device, tid: str, now: float) -> int:
+        run, grant_id = q["run_id"], q["grant_id"]
+        raw, parent = q["spec_json"], q["parent_run_id"]
+        did, gen = slot.did, slot.gen
+        attempt = c.execute(
+            "SELECT coalesce(max(attempt_no),0)+1 FROM task_leases WHERE run_id=?", (run,)
+        ).fetchone()[0]
+        c.execute(
+            """INSERT INTO task_leases(task_lease_id,run_id,parent_run_id,root_run_id,attempt_no,grant_id,
+            request_key,request_hash,device_lease_id,generation,phase,spec_json,token_hash,created_at,ensure_started)
+            VALUES(?,?,?,?,?,?,?,?,?,?,'acquiring',?,?,?,0)""",
+            (
+                tid,
+                run,
+                parent,
+                q["root_run_id"],
+                attempt,
+                grant_id,
+                q["request_key"],
+                q["request_hash"],
+                did,
+                gen,
+                raw,
+                None,
+                now,
+            ),
+        )
+        return int(attempt)
 
     def _handle_bind_failure(self, q: Json, reservation: _Reservation, exc: Exception) -> bool:
         """Return True when a retry or concurrent release has taken over the failed bind."""

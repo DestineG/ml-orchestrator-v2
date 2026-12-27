@@ -249,10 +249,12 @@ def test_p1_7_ssh_inspect_skips_mid_probe_cancelled_slot_without_aborting_siblin
     )
     abandoned = tmp_path / "slots" / "d_abandoned" / "1"
     abandoned.mkdir(parents=True)
+    (abandoned.parent / "policy.json").write_text(ad._policy)
     (abandoned / "pending").write_text("0")
 
     healthy = tmp_path / "slots" / "d_healthy" / "1"
     healthy.mkdir(parents=True)
+    (healthy.parent / "policy.json").write_text(ad._policy)
     (healthy / "uncertain").touch()
 
     found = ad.inspect()

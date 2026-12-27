@@ -29,6 +29,7 @@ from ml_orch_v2.adapters import (
     autodl_client,
     autodl_images,
     compute_autodl,
+    compute_ssh,
     remote,
 )
 
@@ -41,8 +42,18 @@ def test_local_master_signatures() -> None:
     for name, method in inspect.getmembers(master.LocalMaster, inspect.isfunction):
         if name.startswith("_") and name != "__init__":
             continue
-        node = ast.parse(dedent(inspect.getsource(inspect.unwrap(method)))).body[0]
+        implementation = inspect.unwrap(method)
+        assert implementation.__module__ != _master_context.__name__, name
+        assert not getattr(implementation, "__isabstractmethod__", False), name
+        node = ast.parse(dedent(inspect.getsource(implementation))).body[0]
         assert isinstance(node, ast.FunctionDef)
+        body = node.body[1:] if ast.get_docstring(node) is not None else node.body
+        assert body and not (
+            len(body) == 1
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and body[0].value.value is Ellipsis
+        ), name
         returns = "" if node.returns is None else f" -> {ast.unparse(node.returns)}"
         signatures.append(f"{name}({ast.unparse(node.args)}){returns}")
     assert len(signatures) == 34
@@ -69,6 +80,38 @@ def test_controller_transactions() -> None:
     assert sorted(readers) == ["evaluate_auto_resume", "plan", "status"]
 
 
+def test_orchestration_function_limits() -> None:
+    def depth(node: ast.AST) -> int:
+        branch = isinstance(node, (ast.If, ast.For, ast.While, ast.With, ast.Try, ast.Match))
+        return int(branch) + max((depth(child) for child in ast.iter_child_nodes(node)), default=0)
+
+    for method in (
+        scheduler.SchedulerMixin._attempt_round,
+        scheduler.SchedulerMixin._try_candidates,
+        scheduler.SchedulerMixin._dispatch,
+        scheduler.SchedulerMixin._reserve_candidate,
+        scheduler.SchedulerMixin._reserve_warm,
+        scheduler.SchedulerMixin._reserve_cold,
+        reconciler.ReconcilerMixin._reconcile,
+        reconciler.ReconcilerMixin._reconcile_device,
+        reconciler.ReconcilerMixin._check_inventory,
+        reconciler.ReconcilerMixin._apply_inventory,
+        compute_ssh.SSHAdapter.__init__,
+        compute_ssh.SSHAdapter.ensure,
+        compute_ssh.SSHAdapter.release,
+        compute_autodl.AutoDLAdapter.__init__,
+        compute_autodl.AutoDLAdapter._start_generation,
+        compute_autodl.AutoDLAdapter.inspect,
+        autodl_images.AutoDLImageManager.save_image,
+        _transport.ReverseTunnelManager._bind,
+        teardown.TeardownMixin._maintenance,
+    ):
+        node = ast.parse(dedent(inspect.getsource(inspect.unwrap(method)))).body[0]
+        assert isinstance(node, ast.FunctionDef) and node.end_lineno
+        assert node.end_lineno - node.lineno + 1 <= 90, method.__qualname__
+        assert depth(node) <= 4, method.__qualname__
+
+
 class _RuntimeImports(ast.NodeVisitor):
     def __init__(self, package: str) -> None:
         self.package = package
@@ -91,13 +134,19 @@ class _RuntimeImports(ast.NodeVisitor):
 
 
 def test_runtime_imports_are_acyclic() -> None:
-    modules = (*CONTROLLER, _master_context, compute_autodl, autodl_client, autodl_images, _transport)
-    names = {module.__name__ for module in modules}
+    root = Path(master.__file__).parent
+    modules = {}
+    for path in root.rglob("*.py"):
+        relative = path.relative_to(root.parent).with_suffix("")
+        name = relative.parent if path.stem == "__init__" else relative
+        modules[".".join(name.parts)] = path
+    assert len(modules) >= 38
     graph = {}
-    for module in modules:
-        imports = _RuntimeImports(module.__name__.rpartition(".")[0])
-        imports.visit(ast.parse(inspect.getsource(module)))
-        graph[module.__name__] = imports.names & names
+    for name, path in modules.items():
+        package = name if path.stem == "__init__" else name.rpartition(".")[0]
+        imports = _RuntimeImports(package)
+        imports.visit(ast.parse(path.read_text(encoding="utf-8")))
+        graph[name] = imports.names & modules.keys()
     TopologicalSorter(graph).prepare()  # Raises CycleError with the offending import path.
 
 

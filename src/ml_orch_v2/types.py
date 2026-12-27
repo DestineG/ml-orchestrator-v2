@@ -506,6 +506,10 @@ class Offer:
     warnings: tuple[str, ...] = ()
     billing_account_id: str | None = None
     speed_rank: float = 0.0
+    # A static estimate is an opening balance for the lifetime of this ledger.
+    balance_refreshable: bool = True
+    # Preserve the opening estimate separately when merging live sibling quotes.
+    wallet_opening_balance: float | None = None
 
     @property
     def lifecycle(self) -> LifecycleMode:

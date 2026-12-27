@@ -107,6 +107,7 @@ class SlurmAdapter:
             reusable=reusable,
             billing_account_id=billing_account_id,
             account_balance=account_balance,
+            balance_refreshable=False,
         )
         self.root, self.runner, self.partition = root, runner, partition
 

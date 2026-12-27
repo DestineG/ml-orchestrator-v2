@@ -53,6 +53,7 @@ from .types import (
     NoCompatibleAccess,
     OrchError,
     ReadOnlyViolationError,
+    StaleLease,
     TaskSpec,
 )
 
@@ -273,7 +274,11 @@ class LocalMaster(SchedulerMixin, ReconcilerMixin, TeardownMixin):
         stop: float,
         spec: TaskSpec,
         caps: ComputeCapabilities,
+        did: str,
+        gen: int,
     ) -> Json:
+        if self._cancelled(did, gen, tid):
+            raise StaleLease()
         access = self.access(
             grant,
             files,
@@ -287,8 +292,14 @@ class LocalMaster(SchedulerMixin, ReconcilerMixin, TeardownMixin):
         if expiries:
             with self.db.transaction() as c:
                 c.execute(
-                    "UPDATE task_leases SET token_expiries_json=? WHERE task_lease_id=?",
-                    (json.dumps(expiries), tid),
+                    """UPDATE task_leases SET token_expiries_json=?1
+                    WHERE task_lease_id=?2 AND device_lease_id=?3 AND generation=?4
+                    AND phase='acquiring' AND NOT token_revoked AND NOT stop_requested
+                    AND EXISTS (SELECT 1 FROM device_leases WHERE device_lease_id=?3 AND generation=?4
+                        AND phase='acquiring' AND NOT release_requested AND NOT device_released)
+                    AND EXISTS (SELECT 1 FROM run_acquisitions WHERE active_task_lease_id=?2
+                        AND state='acquiring' AND NOT cancel_requested)""",
+                    (json.dumps(expiries), tid, did, gen),
                 )
         return access
 

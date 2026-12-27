@@ -4,11 +4,12 @@ import json
 import math
 import sqlite3
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Hashable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from contextvars import copy_context
 from dataclasses import asdict, replace
+from functools import partial
 from time import monotonic
 
 from . import acquisition
@@ -38,22 +39,64 @@ class ProbeExpired(TimeoutError):
     """The controller's total verification budget elapsed."""
 
 
-def bounded_probe[T](probe: Callable[[], T], timeout: float) -> T:
+_probes = threading.Condition()
+_in_flight: dict[Hashable, bool] = {}
+_DRAIN_SECONDS = 1.0
+
+
+def bounded_probe[T](probe: Callable[[], T], timeout: float, *, key: Hashable | None = None) -> T:
     """Abandon a wedged read-only provider call. Only the caller may publish the result."""
     if timeout <= 0:
         raise TimeoutError
+    deadline = monotonic() + timeout
+    identity = key if key is not None else id(probe)
+    # A concurrent observer needs its own fresh result after the revision read.
+    # Never share an older reply or start another thread behind a wedged call.
+    with _probes:
+        while identity in _in_flight:
+            remaining = deadline - monotonic()
+            if _in_flight[identity] or remaining <= 0:
+                raise ProbeExpired
+            _probes.wait(remaining)
+        if monotonic() >= deadline:
+            raise ProbeExpired
+        _in_flight[identity] = False
     reply: Future[T] = Future()
+
+    def forget() -> None:
+        with _probes:
+            del _in_flight[identity]
+            _probes.notify_all()
 
     def worker() -> None:
         try:
             reply.set_result(probe())
         except Exception as exc:  # noqa: BLE001 - propagate to the controller thread
             reply.set_exception(exc)
+        finally:
+            forget()
 
-    threading.Thread(target=copy_context().run, args=(worker,), daemon=True).start()
-    if not wait([reply], timeout=timeout).done:
+    try:
+        threading.Thread(target=copy_context().run, args=(worker,), daemon=True).start()
+    except RuntimeError:
+        forget()
+        raise
+    if not wait([reply], timeout=max(0, deadline - monotonic())).done:
+        with _probes:
+            if not reply.done() and identity in _in_flight:
+                _in_flight[identity] = True
+                _probes.notify_all()
         raise ProbeExpired
     return reply.result()
+
+
+def _supervise_io(abandon: threading.Event, work: Callable[[], None]) -> None:
+    # Executor threads are joined at interpreter exit, even with shutdown(wait=False).
+    # Keep provider I/O in a daemon, retaining its servicing slot until work actually exits.
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    while worker.is_alive() and not abandon.is_set():
+        worker.join(timeout=0.05)
 
 
 def retirement(health: HealthResult) -> str:
@@ -139,6 +182,7 @@ class TeardownMixin(MasterContext):
     @contextmanager
     def _maintenance(self, *, initial_deadline: float | None = None) -> Iterator[None]:
         done = threading.Event()
+        abandon = threading.Event()
         start = monotonic()
 
         def service() -> None:
@@ -152,7 +196,7 @@ class TeardownMixin(MasterContext):
             with ThreadPoolExecutor(4) as releases, ThreadPoolExecutor(4) as renewals:
                 retry_at: dict[tuple[str, bool], float] = {}
                 pending: set[Future[None]] = set()
-                while True:
+                while not abandon.is_set():
                     last = done.is_set()
                     delay = 0.25
                     pending = {f for f in pending if not f.done()}
@@ -163,6 +207,7 @@ class TeardownMixin(MasterContext):
                             retry_at,
                             pending,
                             initial_deadline is not None,
+                            abandon,
                         )
                     except Exception as exc:  # noqa: BLE001 - never lose the maintenance loop
                         self.db.event("maintenance_error", {}, error=type(exc).__name__)
@@ -174,13 +219,18 @@ class TeardownMixin(MasterContext):
                     elif done.wait(delay) and not pending and monotonic() - start < 0.25:
                         return
 
-        worker = threading.Thread(target=service)
+        worker = threading.Thread(target=service, daemon=True)
         worker.start()
         try:
             yield
         finally:
             done.set()
-            worker.join()
+            worker.join(timeout=_DRAIN_SECONDS)
+            if worker.is_alive():
+                # All due intents were committed before scheduling their I/O.
+                # The next controller can resume any unconfirmed release.
+                abandon.set()
+                worker.join(timeout=0.3)
 
     def _service_deadlines(
         self,
@@ -188,7 +238,8 @@ class TeardownMixin(MasterContext):
         renewals: ThreadPoolExecutor | None,
         retry_at: dict[tuple[str, bool], float],
         pending: set[Future[None]],
-        reconciling: bool = False,
+        reconciling: bool,
+        abandon: threading.Event,
     ) -> float:
         # Fence *all* newly due leases in one write transaction before any I/O.
         now = self.clock()
@@ -245,7 +296,7 @@ class TeardownMixin(MasterContext):
                 if did in self._releasing:
                     continue
                 self._servicing.add((did, release))
-                pending.add(executor.submit(work, row, release))
+                pending.add(executor.submit(_supervise_io, abandon, partial(work, row, release)))
         return delay
 
     def _cancelled(self, did: str, gen: int, tid: str | None = None) -> bool:
@@ -255,7 +306,8 @@ class TeardownMixin(MasterContext):
             LEFT JOIN run_acquisitions q ON q.run_id=t.run_id
             WHERE d.device_lease_id=?1 AND d.generation=?2 AND (?3 IS NULL OR t.task_lease_id=?3)
             AND g.status='active' AND (g.expires_at IS NULL OR g.expires_at>?4) AND NOT d.release_requested AND NOT d.device_released
-            AND (?3 IS NULL OR NOT q.cancel_requested)""",
+            AND (?3 IS NULL OR (NOT q.cancel_requested AND q.active_task_lease_id=?3
+              AND t.phase!='ended' AND NOT t.token_revoked AND NOT t.stop_requested))""",
             did,
             gen,
             tid,
@@ -631,6 +683,7 @@ class TeardownMixin(MasterContext):
                         did, hardware=hardware, deep=deep, min_free_disk_gb=floor, deadline=deadline
                     ),
                     budget,
+                    key=(self.root, d["provider_id"], "health", did),
                 )
             if self.clock() >= deadline or not isinstance(h, HealthResult):
                 raise TimeoutError

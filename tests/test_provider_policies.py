@@ -210,7 +210,7 @@ def test_named_remote_target_and_billing(tmp_path, kind):
         "control_timeout_s": 31,
     }
     if kind == "ssh":
-        config.update(host="node", gpus=[1, 2], ssh_args=["-p", "2201"])
+        config.update(host="node", gpus=[1, 2], ssh_args=["-p", "2201"], release_mode="cleanup")
     else:
         config.update(submit_host="login", sbatch_args=["--account=lab"], gpu_count=2)
     backend = targets(tmp_path, {"targets": {"lab": config}})["lab"]

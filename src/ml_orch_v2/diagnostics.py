@@ -23,7 +23,7 @@ from .types import BudgetExceeded, Json
 
 LEVELS = ("OFF", "ERROR", "WARN", "INFO", "DEBUG")
 OPS = (  # noqa: SIM905
-    "health_check seal plan admit dispatch reconcile release colab autodl rclone ssh sbatch squeue "
+    "health_check seal plan admit dispatch reconcile release colab autodl rclone ssh ssh_control sbatch squeue "
     "scancel srun oauth status terminal download verify launch run checkpoint outputs finalize http"
 ).split()
 CODES = (  # noqa: SIM905

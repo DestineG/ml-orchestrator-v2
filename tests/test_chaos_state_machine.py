@@ -3,6 +3,7 @@
 import ast
 import json
 import random
+import subprocess
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -12,15 +13,15 @@ from typing import TYPE_CHECKING
 import pytest
 
 from ml_orch_v2.acquisition import RUN
-from ml_orch_v2.adapters import health, remote
+from ml_orch_v2.adapters import _transport, health, remote
 from ml_orch_v2.agent import node_agent
 from ml_orch_v2.master import TASK, ProbeExpired, costs
 from ml_orch_v2.types import BalanceBelowFloor, EnsureSpec, LifecycleMode, Offer, StaleLease, TaskSpec
 
 if TYPE_CHECKING:
-    from tests.chaos_harness import ChaosCluster, ControllerCrash
+    from tests.chaos_harness import ChaosCluster, ChaosComputeAdapter, ControllerCrash
 else:
-    from chaos_harness import ChaosCluster, ControllerCrash
+    from chaos_harness import ChaosCluster, ChaosComputeAdapter, ControllerCrash
 
 
 @pytest.fixture
@@ -34,6 +35,43 @@ def cluster(
 
 
 JOB = TaskSpec(("train",), duration_s=300)
+
+
+@pytest.mark.parametrize("operation", ["duplicate", "duplicate_pending", "reuse", "control", "release"])
+def test_swallowed_boundary_failure_survives_step_and_drain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    with closing(ChaosCluster(tmp_path, monkeypatch)) as group:
+        ledger = group.ledger
+        if operation == "duplicate_pending":
+            ledger.faults.add("late")
+        job = group.step(group.peers[0].submit, "g", JOB)
+        did = job["device_lease"]
+        index = ledger.pending if operation == "duplicate_pending" else ledger.instances
+        original = index[did]
+        provider = ChaosComputeAdapter(ledger)
+        spec = EnsureSpec(Offer("gpu", "L4", 24, 100), JOB, f"{did}:1:t")
+
+        def swallowed() -> None:
+            try:
+                if operation == "control":
+                    provider.send_control(did, 9, {})
+                elif operation == "release":
+                    provider.release(did, "wrong-ref")
+                else:
+                    provider.ensure(did, spec, 1, 2, did if operation == "reuse" else None)
+            except Exception:  # noqa: BLE001 - model the controller's best-effort boundary
+                return
+
+        with pytest.raises(AssertionError):
+            group.step(swallowed)
+        assert len(ledger.violations) == 1
+        assert index[did] is original and ledger.allocations[original.ref] is original
+        if operation.startswith("duplicate"):
+            assert len(ledger.allocations) == 2
+            assert "duplicate cold allocation" in ledger.violations[0]
+        with pytest.raises(AssertionError):
+            group.drain()
 
 
 def test_c1_release_revision_aba(cluster: ChaosCluster) -> None:
@@ -448,6 +486,8 @@ def _walk_step(cluster: ChaosCluster, rng: random.Random, index: int) -> None:
             f"step={index}, peer={cluster.peers.index(peer)}, op={operation}, t={now}, faults={cloud.faults}"
         )
         raise
+    finally:
+        assert not cluster.ledger.violations, cluster.ledger.violations
 
 
 @pytest.mark.parametrize("seed", range(20))
@@ -471,7 +511,25 @@ _PEP585 = set(
 )
 
 
-def _import_roots(node: ast.AST) -> set[str]:
+def _import_names(tree: ast.AST) -> dict[str, str]:
+    names: dict[str, str] = {}
+    for stmt in ast.walk(tree):
+        if isinstance(stmt, ast.Import):
+            for alias in stmt.names:
+                root = alias.name.partition(".")[0]
+                names[alias.asname or root] = alias.name if alias.asname else root
+        elif isinstance(stmt, ast.ImportFrom):
+            for alias in stmt.names:
+                names[alias.asname or alias.name] = f"{stmt.module}.{alias.name}"
+    return names
+
+
+def _qualified(node: ast.AST, imports: dict[str, str]) -> str:
+    root, dot, rest = ast.unparse(node).partition(".")
+    return imports.get(root, root) + dot + rest
+
+
+def _import_roots(node: ast.AST, imports: dict[str, str]) -> set[str]:
     if isinstance(node, ast.Import):
         return {alias.name.partition(".")[0] for alias in node.names}
     if isinstance(node, ast.ImportFrom):
@@ -480,23 +538,26 @@ def _import_roots(node: ast.AST) -> set[str]:
         isinstance(node, ast.Call)
         and node.args
         and isinstance(node.args[0], ast.Constant)
-        and ast.unparse(node.func) in {"__import__", "importlib.import_module", "import_module"}
+        and _qualified(node.func, imports) in {"__import__", "importlib.import_module", "import_module"}
     ):
         return {str(node.args[0].value).partition(".")[0]}
     return set()
 
 
-def _runtime_nodes(node: ast.AST, postponed: bool) -> Iterator[ast.AST]:
+def _runtime_nodes(node: ast.AST, postponed: bool, imports: dict[str, str]) -> Iterator[ast.AST]:
     yield node
     # Annotations may be deferred, but defaults, bases and assignment values still run.
-    if isinstance(node, ast.If) and ast.unparse(node.test) in {"TYPE_CHECKING", "typing.TYPE_CHECKING"}:
+    if isinstance(node, ast.If) and _qualified(node.test, imports) in {
+        "TYPE_CHECKING",
+        "typing.TYPE_CHECKING",
+    }:
         for statement in node.orelse:
-            yield from _runtime_nodes(statement, postponed)
+            yield from _runtime_nodes(statement, postponed, imports)
         return
     for child in ast.iter_child_nodes(node):
         if postponed and child in (getattr(node, "annotation", None), getattr(node, "returns", None)):
             continue
-        yield from _runtime_nodes(child, postponed)
+        yield from _runtime_nodes(child, postponed, imports)
 
 
 def _legacy_or_operand(node: ast.expr) -> bool:
@@ -520,17 +581,21 @@ def _incompatible(node: ast.AST, imports: dict[str, str]) -> bool:
         case ast.AugAssign(_, ast.BitOr(), value):
             return not _legacy_or_operand(value)
         case ast.Subscript(value):
-            root, dot, rest = ast.unparse(value).partition(".")
-            name = imports.get(root, root) + dot + rest
+            name = _qualified(value, imports)
             return not name.startswith("typing.") and name.rpartition(".")[-1] in _PEP585
-        case ast.Attribute(_, "removeprefix" | "removesuffix"):
+        case ast.Attribute(_, "removeprefix" | "removesuffix" | "is_relative_to"):
             return True
+        case ast.ImportFrom(module="typing", names=items):
+            return any(item.name == "Self" for item in items)
+        case ast.Attribute(_, "Self"):
+            return _qualified(node, imports) == "typing.Self"
         case ast.Call(func, _, keywords) if keywords:
             invalid = {"zip": "strict", "NamedTemporaryFile": "delete_on_close"}
-            bad_arg = invalid.get(ast.unparse(func).rpartition(".")[-1])
+            bad_arg = invalid.get(_qualified(func, imports).rpartition(".")[-1])
             return bad_arg is not None and any(k.arg == bad_arg for k in keywords)
     return bool(
-        _import_roots(node) & {"graphlib", "zoneinfo", "tomllib", "annotationlib", "compression"}
+        _import_roots(node, imports)
+        & {"graphlib", "zoneinfo", "tomllib", "annotationlib", "compression"}
     )
 
 
@@ -542,19 +607,14 @@ def _check_python38(name: str, source: str) -> None:
         and any(alias.name == "annotations" for alias in stmt.names)
         for stmt in tree.body
     )
+    imports = _import_names(tree)
     if name == "node_agent.py":
         # The file ships alone. Even type-only project imports violate this contract.
         for node in ast.walk(tree):
-            assert not _import_roots(node) & {"", "ml_orch_v2"}, ast.unparse(node)
-    imports = {
-        alias.asname or alias.name: f"{stmt.module}.{alias.name}"
-        for stmt in ast.walk(tree)
-        if isinstance(stmt, ast.ImportFrom)
-        for alias in stmt.names
-    }
+            assert not _import_roots(node, imports) & {"", "ml_orch_v2"}, ast.unparse(node)
     errors = [
         f"{name}:{node.lineno} {ast.unparse(node)}"
-        for node in _runtime_nodes(tree, postponed)
+        for node in _runtime_nodes(tree, postponed, imports)
         if isinstance(node, (ast.stmt, ast.expr)) and _incompatible(node, imports)
     ]
     assert not errors, "\n".join(errors)
@@ -567,6 +627,38 @@ def test_remote_python38() -> None:
     _check_python38("health.CUDA", health.CUDA)
     _check_python38("remote.bootstrap", remote.bootstrap(Path("d/1"), spec, 100, (0,)))
     _check_python38("remote.control_source", remote.control_source("d/1", {"stop": True}))
+
+
+def test_inline_remote_python38(tmp_path: Path) -> None:
+    class Lease(remote.DetachedLease):
+        def connection(self, did: str) -> tuple[list[str], str]:
+            return ["ssh"], "host.invalid"
+
+    sources: list[str] = []
+    replies = iter(["", "3.8", "running", "aborted"])
+
+    def capture(
+        argv: list[str], *, input: str | None = None, timeout: float | None
+    ) -> subprocess.CompletedProcess[str]:
+        assert input and argv[-1] == "-"
+        sources.append(input)
+        return subprocess.CompletedProcess(argv, 0, next(replies))
+
+    agent = Lease()
+    agent.root, agent.remote, agent.runner = tmp_path, remote.RemoteConfig(), capture
+    ssh, host = agent.connection("d")
+    _transport.cleanup_lease(capture, ssh, host, agent.remote, "d")
+    assert _transport.probe_python(capture, ssh, host, agent.remote) == (3, 8)
+    assert agent.state(tmp_path / "d/1") == "running"
+    assert agent.abort_unstarted("d", 2)
+    names = (
+        "_transport.cleanup_lease",
+        "_transport.probe_python",
+        "DetachedLease.state",
+        "DetachedLease.abort_unstarted",
+    )
+    for name, source in zip(names, sources, strict=True):
+        _check_python38(name, source)
 
 
 def test_slurm_python38(tmp_path: Path) -> None:
@@ -595,6 +687,15 @@ def test_slurm_python38(tmp_path: Path) -> None:
         "import tomllib",
         "zip(a, b, strict=True)",
         "tempfile.NamedTemporaryFile(delete_on_close=False)",
+        "from pathlib import Path as P\nP('x').is_relative_to('.')",
+        "import pathlib as p\np.Path.is_relative_to(x, y)",
+        "from typing import Self",
+        "from typing import Self as S",
+        "import typing as t\nAlias = t.Self",
+        "from tempfile import NamedTemporaryFile as Temp\nTemp(delete_on_close=False)",
+        "import tempfile as t\nt.NamedTemporaryFile(delete_on_close=False)",
+        "import importlib as lib\nlib.import_module('zoneinfo')",
+        "from importlib import import_module as load\nload('ml_orch_v2')",
         "import ml_orch_v2.types as types",
         "if TYPE_CHECKING:\n    from ml_orch_v2 import types",
         "from . import types",

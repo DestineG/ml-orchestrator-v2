@@ -160,7 +160,7 @@ class _ImageLeases(Protocol):
     def _owner(self) -> str: ...
     def _recorded_uuid(self, d: Path, backend_ref: str | None = None) -> str: ...
     def _unadopted_pin(self, first: Path, recorded: str) -> bool: ...
-    def _stop_tunnel_locked(self, d: Path) -> None: ...
+    def _retire_tunnel(self, d: Path) -> str | None: ...
     def _cleanup_pinned(self, did: str, status: str) -> str | None: ...
     def _power_off(self, did: str, uid: str, status: str) -> None: ...
 
@@ -234,73 +234,18 @@ class AutoDLImageManager:
             raise OrchError("image_name must be non-empty")
         d = lease(self._leases.root, device_lease_id)
         save_marker = d / "saving_image.json"
-        with slot_lock(d):
-            if self.saving_image_active(d):
-                raise OrchError("AutoDL image save already in progress")
-            if backend_ref and not self._leases.pinned_instance_uuid:
-                self._leases._remember_uuid(d, backend_ref)
-            proof = self._leases._observe_instance(d, backend_ref)
-            if proof.state != "PRESENT" or (backend_ref and proof.uid != backend_ref):
-                raise OrchError(proof.warning or f"AutoDL instance not found for {device_lease_id}")
-            instance_uuid, status = proof.uid, proof.status
-            self._leases._remember_uuid(d, instance_uuid)
-            self._leases._stop_tunnel_locked(d)
-            self._leases._cleanup_pinned(device_lease_id, status)
-            save_deadline = self._clock.time() + self._leases.save_image_timeout_s
-            write_marker(
-                save_marker,
-                json.dumps(
-                    {
-                        "instance_uuid": instance_uuid,
-                        "image_uuid": "",
-                        "image_name": clean_name,
-                        "deadline": save_deadline,
-                    }
-                ),
-            )
+        proof, save_deadline = self._begin_save(d, clean_name, backend_ref)
+        instance_uuid = proof.uid
         keep_marker = False
         try:
-            # Step 1: Ensure powered off before saving image.
-            if status not in STOPPED_STATUSES:
-                if status not in STOPPING_STATUSES:
-                    self._leases._power_off(device_lease_id, instance_uuid, status)
-                stop_deadline = self._clock.time() + 120.0
-                while True:
-                    try:
-                        snap = self._client.instance_snapshot(instance_uuid)
-                        status = str(snap.get("status") or "").lower()
-                    except OSError:
-                        status = ""
-                    if status in STOPPED_STATUSES:
-                        break
-                    if status in GONE_STATUSES:
-                        raise OrchError(
-                            f"AutoDL instance already gone before save_image: {instance_uuid}"
-                        )
-                    if self._clock.time() >= stop_deadline:
-                        raise TimeoutError(
-                            f"AutoDL instance did not power off before save_image: {status}"
-                        )
-                    self._clock.sleep(2.0)
-
+            self._stop_before_save(device_lease_id, proof)
             # Serialize the baseline, POST and ACK with recovery of the same name.
             directory = self.image_name_lock(clean_name)
             with slot_lock(directory, timeout=max(0.0, save_deadline - self._clock.time())):
                 claims = self.read_image_claims(directory)
-                intent: Json = {
-                    "instance_uuid": instance_uuid,
-                    "image_uuid": "",
-                    "image_name": clean_name,
-                    "before_uuids": sorted(i["image_uuid"] for i in self._client.list_private_images()),
-                    "deadline": save_deadline,
-                    "ambiguous": True,
-                }
-                if self._clock.time() >= save_deadline:
-                    raise TimeoutError("AutoDL save_image timed out before request")
-                # Publish both barriers before the non-idempotent POST.
-                claims[device_lease_id] = {"deadline": save_deadline}
-                write_marker(directory / "claims.json", json.dumps(claims))
-                write_marker(save_marker, json.dumps(intent))
+                intent = self._publish_intent(
+                    d, instance_uuid, clean_name, save_deadline, claims, directory
+                )
                 keep_marker = True
                 try:
                     res = self._client.save_image_request(instance_uuid, clean_name)
@@ -319,19 +264,102 @@ class AutoDLImageManager:
                     if not keep_marker:
                         del claims[device_lease_id]
                         write_marker(directory / "claims.json", json.dumps(claims))
-                data = res.get("data")
-                image_uuid = data.get("image_uuid") if isinstance(data, dict) else data
-                if isinstance(image_uuid, str) and image_uuid:
-                    claims[device_lease_id] = {"image_uuid": image_uuid}
-                    write_marker(directory / "claims.json", json.dumps(claims))
-                    intent["image_uuid"] = image_uuid
-                intent["ambiguous"] = False
-                write_marker(save_marker, json.dumps(intent))
+                self._record_ack(directory, save_marker, claims, intent, res)
         finally:
             if not keep_marker:
                 with slot_lock(d):
                     save_marker.unlink(missing_ok=True)
         return self.resume_image_save(device_lease_id, clean_name, backend_ref=backend_ref)
+
+    def _begin_save(
+        self, d: Path, clean_name: str, backend_ref: str | None
+    ) -> tuple[InstanceProof, float]:
+        device_lease_id = d.name
+        save_marker = d / "saving_image.json"
+        with slot_lock(d):
+            if self.saving_image_active(d):
+                raise OrchError("AutoDL image save already in progress")
+            if backend_ref and not self._leases.pinned_instance_uuid:
+                self._leases._remember_uuid(d, backend_ref)
+            proof = self._leases._observe_instance(d, backend_ref)
+            if proof.state != "PRESENT" or (backend_ref and proof.uid != backend_ref):
+                raise OrchError(proof.warning or f"AutoDL instance not found for {device_lease_id}")
+            instance_uuid, status = proof.uid, proof.status
+            self._leases._remember_uuid(d, instance_uuid)
+            self._leases._retire_tunnel(d)
+            self._leases._cleanup_pinned(device_lease_id, status)
+            save_deadline = self._clock.time() + self._leases.save_image_timeout_s
+            write_marker(
+                save_marker,
+                json.dumps(
+                    {
+                        "instance_uuid": instance_uuid,
+                        "image_uuid": "",
+                        "image_name": clean_name,
+                        "deadline": save_deadline,
+                    }
+                ),
+            )
+            return proof, save_deadline
+
+    def _stop_before_save(self, did: str, proof: InstanceProof) -> None:
+        instance_uuid, status = proof.uid, proof.status
+        if status in STOPPED_STATUSES:
+            return
+        if status not in STOPPING_STATUSES:
+            self._leases._power_off(did, instance_uuid, status)
+        stop_deadline = self._clock.time() + 120.0
+        while True:
+            try:
+                snap = self._client.instance_snapshot(instance_uuid)
+                status = str(snap.get("status") or "").lower()
+            except OSError:
+                status = ""
+            if status in STOPPED_STATUSES:
+                break
+            if status in GONE_STATUSES:
+                raise OrchError(f"AutoDL instance already gone before save_image: {instance_uuid}")
+            if self._clock.time() >= stop_deadline:
+                raise TimeoutError(f"AutoDL instance did not power off before save_image: {status}")
+            self._clock.sleep(2.0)
+
+    def _publish_intent(
+        self,
+        d: Path,
+        instance_uuid: str,
+        clean_name: str,
+        save_deadline: float,
+        claims: dict[str, Json],
+        directory: Path,
+    ) -> Json:
+        intent: Json = {
+            "instance_uuid": instance_uuid,
+            "image_uuid": "",
+            "image_name": clean_name,
+            "before_uuids": sorted(i["image_uuid"] for i in self._client.list_private_images()),
+            "deadline": save_deadline,
+            "ambiguous": True,
+        }
+        if self._clock.time() >= save_deadline:
+            raise TimeoutError("AutoDL save_image timed out before request")
+        # Publish both barriers before the non-idempotent POST.
+        claims[d.name] = {"deadline": save_deadline}
+        write_marker(directory / "claims.json", json.dumps(claims))
+        write_marker(d / "saving_image.json", json.dumps(intent))
+        return intent
+
+    @staticmethod
+    def _record_ack(
+        directory: Path, save_marker: Path, claims: dict[str, Json], intent: Json, res: Json
+    ) -> None:
+        data = res.get("data")
+        image_uuid = data.get("image_uuid") if isinstance(data, dict) else data
+        if isinstance(image_uuid, str) and image_uuid:
+            claims[save_marker.parent.name] = {"image_uuid": image_uuid}
+            write_marker(directory / "claims.json", json.dumps(claims))
+            intent["image_uuid"] = image_uuid
+        intent["ambiguous"] = False
+        write_marker(save_marker, json.dumps(intent))
 
     def resume_image_save(self, did: str, name: str, backend_ref: str | None = None) -> str:
         """Observe a previous controller's request without issuing another save."""
@@ -422,6 +450,6 @@ class AutoDLImageManager:
                 return
             if proof.status not in BOOTING_STATUSES | {"running"}:
                 raise OrchError("AutoDL image source state not confirmed")
-            self._leases._stop_tunnel_locked(d)
+            self._leases._retire_tunnel(d)
             self._leases._cleanup_pinned(did, proof.status)
             self._leases._power_off(did, proof.uid, proof.status)

@@ -125,7 +125,7 @@ def test_pin_power_on_reuse_isolation_and_ssh_cleanup(tmp_path: Path) -> None:
         api_client=api,
         runner=ssh,
         tunnel_launcher=tunnel,
-        process_birth=lambda pid: 42,
+        process_birth=lambda pid: None if "close" in api.events else 42,
         terminate_pid=lambda pid, birth: api.events.append("close"),
     )
     result = ensure(ad, tunnel=True)

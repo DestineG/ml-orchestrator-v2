@@ -17,6 +17,7 @@ from ..agent.node_agent import redact, request
 from ..diagnostics import span
 from ..types import BalanceBelowFloor, CapacityBusy, Json, OrchError, ProviderAuthError
 from ._transport import HOST_RE
+from .remote import validate_number
 
 type APICall = Callable[[str, str, Json | None, float], Json]
 type BalanceCache = tuple[float | None, float]
@@ -164,11 +165,11 @@ def normalize_shapes(
             or not spec_uuid
             or type(gpu_count) is not int
             or not 1 <= gpu_count <= 8
-            or float(ram_gb) <= 0
-            or float(disk_gb) <= 0
-            or float(rate) < 0
         ):
             raise ValueError(f"invalid AutoDL shape for '{model}'")
+        validate_number(f"AutoDL {model} ram_gb", ram_gb)
+        validate_number(f"AutoDL {model} disk_gb", disk_gb)
+        validate_number(f"AutoDL {model} cny_per_hour", rate, allow_zero=True)
         out[model] = (spec_uuid, gpu_count, float(ram_gb), float(disk_gb), float(rate))
     return out
 
@@ -334,8 +335,9 @@ class AutoDLClient:
             fields["rc"] = 0
             return payload
 
-    def balance(self) -> float | None:
-        data = self._api("POST", "/api/v1/dev/wallet/balance", {}).get("data")
+    def balance(self, *, api: Callable[[str, str, Json], Json] | None = None) -> float | None:
+        request_wallet = self._api if api is None else api
+        data = request_wallet("POST", "/api/v1/dev/wallet/balance", {}).get("data")
         if not isinstance(data, dict):
             return None
         assets = data.get("assets")
@@ -343,29 +345,30 @@ class AutoDLClient:
             return round(float(assets) / 1000.0, 4)
         return None
 
-    def snapshot(self) -> float | None:
-        now_m = self._clock.monotonic()
+    def snapshot(
+        self, *, quote: Callable[[], float | None] | None = None, allow_stale: bool = True
+    ) -> float | None:
+        """Forced quotes must invalidate pre-settlement balances, even if the wallet is offline."""
+        started = self._clock.monotonic()
         try:
-            bal = self.balance()
+            balance = self.balance() if quote is None else quote()
         except (OSError, ValueError, OrchError):
-            cached = self._balance_cache
-            if cached is not None and self._clock.monotonic() - cached[1] < max(
-                self._settings.usage_cache_ttl_s * 3, 120.0
-            ):
-                return cached[0]
-            return None
-        self._balance_cache = (bal, now_m)
-        return bal
+            if allow_stale:
+                previous = self._balance_cache
+                ttl = max(self._settings.usage_cache_ttl_s * 3, 120.0)
+                if previous is not None and self._clock.monotonic() - previous[1] < ttl:
+                    return previous[0]
+                return None
+            balance = None
+        self._balance_cache = (balance, started)
+        return balance
 
-    def cached_snapshot(self) -> float | None:
-        now_m = self._clock.monotonic()
-        if (
-            self._settings.usage_cache_ttl_s > 0
-            and self._balance_cache is not None
-            and now_m - self._balance_cache[1] < self._settings.usage_cache_ttl_s
-        ):
-            return self._balance_cache[0]
-        return self.snapshot()
+    def cached_snapshot(self, *, quote: Callable[[], float | None] | None = None) -> float | None:
+        ttl = self._settings.usage_cache_ttl_s
+        cached = self._balance_cache
+        if ttl > 0 and cached is not None and self._clock.monotonic() - cached[1] < ttl:
+            return cached[0]
+        return self.snapshot(quote=quote)
 
     def list_instances(self) -> list[Json]:
         return self.list_inventory("/api/v1/dev/instance/pro/list", "instance_uuid", "uuid")

@@ -4,6 +4,7 @@ import errno
 import hashlib
 import inspect
 import json
+import math
 import os
 import re
 import shlex
@@ -28,8 +29,22 @@ from ..types import (
     PendingVerify,
     WarmHandoffUnstarted,
 )
-from . import health
+from . import _process, health
 from .compute_local import AGENT, control
+
+
+def validate_number(name: str, value: object, *, allow_zero: bool = False) -> None:
+    try:
+        valid = (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            and (value >= 0 if allow_zero else value > 0)
+        )
+    except OverflowError:
+        valid = False
+    if not valid:
+        raise ValueError(f"invalid {name}")
 
 
 @dataclass(frozen=True)
@@ -43,17 +58,18 @@ class RemoteConfig:
     startup_timeout_s: float = 180.0
 
     def __post_init__(self) -> None:
-        if (
-            not self.remote_root
-            or not self.python
-            or any(
-                type(v) is not int or v < 0
-                for v in (self.connect_timeout_s, self.keepalive_interval_s, self.keepalive_count)
-            )
-            or min(self.connect_timeout_s, self.control_timeout_s) <= 0
-            or self.startup_timeout_s < 0
-        ):
+        validate_number("control_timeout_s", self.control_timeout_s)
+        validate_number("startup_timeout_s", self.startup_timeout_s, allow_zero=True)
+        if not self.remote_root or not self.python:
             raise ValueError("invalid remote configuration")
+        for name, value in (
+            ("connect_timeout_s", self.connect_timeout_s),
+            ("keepalive_interval_s", self.keepalive_interval_s),
+            ("keepalive_count", self.keepalive_count),
+        ):
+            validate_number(name, value, allow_zero=name != "connect_timeout_s")
+            if type(value) is not int:
+                raise ValueError(f"expected integer {name}")
 
     def keepalive(self) -> list[str]:
         return [
@@ -73,6 +89,10 @@ class RemoteConfig:
             f"ConnectTimeout={self.connect_timeout_s}",
             *args,
         ]
+
+    def python_cmd(self, ssh: list[str], host: str, *, python: str | None = None) -> list[str]:
+        interpreter = self.python if python is None else python
+        return [*ssh, *self.keepalive(), "--", host, shlex.quote(interpreter), "-I", "-"]
 
 
 class Runner(Protocol):
@@ -125,6 +145,22 @@ def run(
         raise TimeoutError(argv[0]) from exc
 
 
+def _control_command(
+    runner: Runner, argv: list[str], timeout: float | None
+) -> subprocess.CompletedProcess[str]:
+    """Do not propagate argument-bearing exceptions, even from injected runners."""
+    try:
+        if runner is run:
+            return _process.run_control(argv, timeout=timeout)
+        return runner(argv, timeout=timeout)
+    except (TimeoutError, subprocess.TimeoutExpired):
+        raise TimeoutError("SSH lifecycle command timed out") from None
+    except _process.ControlNotStarted:
+        raise
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise OSError("SSH lifecycle command failed") from None
+
+
 def invoke(
     op: str,
     runner: Runner,
@@ -135,6 +171,10 @@ def invoke(
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     with span(op) as fields:
+        if op == "ssh_control":
+            result = _control_command(runner, argv, timeout)
+            fields["rc"] = result.returncode
+            return result
         accepts_env = False
         if env is not None:
             try:
@@ -471,6 +511,11 @@ def transport_guard(cancelled: Callable[[], bool]) -> Iterator[None]:
         _cancel.reset(token)
 
 
+def transport_cancelled() -> bool:
+    guard = _cancel.get()
+    return guard is not None and guard()
+
+
 class DetachedLease:
     def transport_timeout(
         self,
@@ -526,6 +571,39 @@ class DetachedLease:
         """A provider can keep its preflight valid through one SSH invocation."""
         yield self.transport_timeout(did, delay, deadline, cancelled)
 
+    def _execute_until(
+        self,
+        did: str,
+        command: list[str],
+        source: str,
+        retry_until: float,
+        deadline: float | None,
+        cancelled: Callable[[], bool] | None,
+    ) -> str:
+        backoffs = (0, 2, 4, 8, 15)
+        idx = 0
+        retry_limit = min(retry_until, deadline) if deadline is not None else retry_until
+        while True:
+            delay = backoffs[min(idx, len(backoffs) - 1)]
+            idx += 1
+            if idx > 1:
+                rem_retry = retry_limit - time.time()
+                if rem_retry <= 0:
+                    break
+                delay = min(delay, int(rem_retry))
+            with self._ssh_attempt(did, delay, deadline, cancelled) as timeout:
+                try:
+                    reply = invoke("ssh", self.runner, command, input=source, timeout=timeout)
+                except (TimeoutError, subprocess.TimeoutExpired):
+                    if time.time() >= retry_limit:
+                        raise
+                    continue
+            if not reply.returncode:
+                return reply.stdout.strip()
+            if reply.returncode != 255 or time.time() >= retry_limit:
+                break
+        raise OSError("remote control unavailable")
+
     def execute(
         self,
         did: str,
@@ -537,39 +615,9 @@ class DetachedLease:
         retry_until: float | None = None,
     ) -> str:
         ssh, host = self.connection(did)
-        command = [
-            *ssh,
-            *self.remote.keepalive(),
-            "--",
-            host,
-            shlex.quote(self.remote_python(did)),
-            "-I",
-            "-",
-        ]
+        command = self.remote.python_cmd(ssh, host, python=self.remote_python(did))
         if retry and retry_until is not None:
-            backoffs = (0, 2, 4, 8, 15)
-            idx = 0
-            retry_limit = min(retry_until, deadline) if deadline is not None else retry_until
-            while True:
-                delay = backoffs[min(idx, len(backoffs) - 1)]
-                idx += 1
-                if idx > 1:
-                    rem_retry = retry_limit - time.time()
-                    if rem_retry <= 0:
-                        break
-                    delay = min(delay, int(rem_retry))
-                with self._ssh_attempt(did, delay, deadline, cancelled) as timeout:
-                    try:
-                        reply = invoke("ssh", self.runner, command, input=source, timeout=timeout)
-                    except (TimeoutError, subprocess.TimeoutExpired):
-                        if time.time() >= retry_limit:
-                            raise
-                        continue
-                if not reply.returncode:
-                    return reply.stdout.strip()
-                if reply.returncode != 255 or time.time() >= retry_limit:
-                    break
-            raise OSError("remote control unavailable")
+            return self._execute_until(did, command, source, retry_until, deadline, cancelled)
         for delay in (0, 2, 4):
             with self._ssh_attempt(did, delay, deadline, cancelled) as timeout:
                 reply = invoke("ssh", self.runner, command, input=source, timeout=timeout)

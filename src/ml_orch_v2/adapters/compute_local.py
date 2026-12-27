@@ -205,6 +205,7 @@ class LocalProcessCompute:
                 self.account_balance,
                 reusable=self.reusable,
                 billing_account_id=self.billing_account_id,
+                balance_refreshable=False,
             )
         ]
 
