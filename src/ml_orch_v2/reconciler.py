@@ -322,14 +322,7 @@ class ReconcilerMixin(MasterContext):
             self.compute[d["provider_id"]].send_control(did, gen, message)
             return key, expiry
 
-        def isolated(key: str) -> tuple[str, float] | None:
-            try:
-                return renew(key)
-            except Exception as exc:  # noqa: BLE001 - isolate failures by binding
-                self.db.event("refresh_error", d, error=type(exc).__name__)
-                return None
-
-        self._renew_stores(d, tid, now, expiries, list(groups), isolated)
+        self._renew_stores(d, tid, now, expiries, list(groups), renew)
 
     def _renew_stores(
         self,
@@ -340,15 +333,19 @@ class ReconcilerMixin(MasterContext):
         keys: list[str],
         renew: Callable[[str], tuple[str, float] | None],
     ) -> None:
-        if len(keys) > 1:
-            results = map_store_io(renew, keys)
-        else:
-            results = [renew(keys[0])]
-        if not any(results):
-            return
-        for result in results:
-            if result and result[1]:
-                expiries[result[0]] = result[1]
+        def isolated(key: str) -> None:
+            try:
+                if result := renew(key):
+                    # Persist delivery before releasing this binding's slot, even
+                    # when the foreground caller has already stopped waiting.
+                    updates = {result[0]: result[1]} if result[1] else {}
+                    self._record_renewal(d, tid, now, expiries | updates)
+            except Exception as exc:  # noqa: BLE001 - isolate failures by binding
+                self.db.event("refresh_error", d, error=type(exc).__name__)
+
+        map_store_io(self.root, tid, isolated, keys)
+
+    def _record_renewal(self, d: Json, tid: str, now: float, expiries: dict[str, float]) -> None:
         with self.db.transaction() as c:
             # A slower concurrent refresh must never move the stored expiry backwards.
             prior = c.execute(
@@ -359,7 +356,7 @@ class ReconcilerMixin(MasterContext):
             for key, previous in json.loads(prior[0] or "{}").items():
                 expiries[key] = max(previous, expiries.get(key, 0))
             c.execute(
-                """UPDATE task_leases SET refreshed_at=?1,token_expiries_json=?2
+                """UPDATE task_leases SET refreshed_at=max(coalesce(refreshed_at,?1),?1),token_expiries_json=?2
                 WHERE task_lease_id=?3 AND device_lease_id=?4 AND generation=?5
                 AND phase='running' AND NOT token_revoked AND NOT stop_requested
                 AND EXISTS(SELECT 1 FROM device_leases WHERE device_lease_id=?4 AND generation=?5

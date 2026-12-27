@@ -6,7 +6,7 @@ import json
 import random
 import subprocess
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -19,7 +19,16 @@ from ml_orch_v2.adapters import _transport, health, remote
 from ml_orch_v2.adapters.compute_slurm import SlurmAdapter
 from ml_orch_v2.agent import node_agent
 from ml_orch_v2.master import TASK, ProbeExpired, costs
-from ml_orch_v2.types import BalanceBelowFloor, EnsureSpec, LifecycleMode, Offer, StaleLease, TaskSpec
+from ml_orch_v2.types import (
+    BalanceBelowFloor,
+    EnsureSpec,
+    InspectResult,
+    Json,
+    LifecycleMode,
+    Offer,
+    StaleLease,
+    TaskSpec,
+)
 
 if TYPE_CHECKING:
     from tests.chaos_harness import ChaosCluster, ChaosComputeAdapter, ControllerCrash
@@ -148,7 +157,9 @@ def test_c2_late_create_freezes_replacement(cluster: ChaosCluster) -> None:
     assert costs(cluster.reader, "g", "CU") == (10, 0)
 
 
-def test_c3_contended_warm_handoff_rollback(cluster: ChaosCluster) -> None:
+def test_c3_contended_warm_handoff_rollback(
+    cluster: ChaosCluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
     a, b, other = cluster.peers
     cloud = cluster.cloud
     initial = cluster.step(a.submit, "g", TaskSpec(("first",), duration_s=300, keep_warm_s=90))
@@ -184,9 +195,20 @@ def test_c3_contended_warm_handoff_rollback(cluster: ChaosCluster) -> None:
     assert not cluster.events("lease_extended")
     cloud.faults.clear()
     cluster.step(cluster.clock.advance, retry["next_attempt_at"] - cluster.clock.time())
-    # One submitter has already read the warm generation when the retry wins it.
+    # Hold the stale snapshot after the provider's targeted probe slot is free for the retry.
+    read_inventory = other._warm_inventory
+
+    def hold_snapshot(
+        row: Json, offer: Offer, spec: TaskSpec, explicit: str | None
+    ) -> list[InspectResult]:
+        snapshot = read_inventory(row, offer, spec, explicit)
+        assert any(item.device_lease_id == did and item.generation == 2 for item in snapshot)
+        cloud.gates.hit("warm_snapshot")
+        return snapshot
+
+    monkeypatch.setattr(other, "_warm_inventory", hold_snapshot)
     with ThreadPoolExecutor(1) as pool:
-        with cloud.gates.hold("inventory") as inspected:
+        with cloud.gates.hold("warm_snapshot") as inspected:
             contender = pool.submit(other.submit, "g", JOB, reuse_device=did)
             inspected()
             winner = cluster.step(b.advance_acquisition, run)
@@ -541,10 +563,10 @@ def _import_roots(node: ast.AST, imports: dict[str, str]) -> set[str]:
 
 
 def _scoped_nodes(
-    body: list[ast.stmt], postponed: bool, scope: dict[str, str], runtime: bool = True
+    body: Iterable[ast.AST], postponed: bool, scope: dict[str, str], runtime: bool = True
 ) -> Iterator[tuple[ast.AST, dict[str, str], bool]]:
     """Visit definitions in order, then resolve function bodies against the completed scope."""
-    functions: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef, bool]] = []
+    functions: list[tuple[ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda, bool]] = []
 
     def visit(
         node: ast.AST, imports: dict[str, str], active: bool
@@ -567,17 +589,35 @@ def _scoped_nodes(
             for statement in node.orelse:
                 yield from visit(statement, imports, active)
             return
+        if isinstance(node, ast.ExceptHandler) and node.name:
+            # The exception type is evaluated before the handler binds its temporary name.
+            if node.type is not None:
+                yield from visit(node.type, imports, active)
+            previous = imports.get(node.name)
+            imports[node.name] = "<local>"
+            for statement in node.body:
+                yield from visit(statement, imports, active)
+            # Keep imports made in the handler, but don't shadow names in sibling handlers.
+            if previous is None:
+                imports.pop(node.name, None)
+            else:
+                imports[node.name] = previous
+            return
 
-        # Evaluate Q = Q[int] before the target shadows Q. Comprehension targets stay local.
+        # Assignment values and loop iterables are evaluated before their targets are bound.
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             imports = imports.copy()
         rhs = node.value if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) else None
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+            rhs = node.iter
         if rhs is not None:
             yield from visit(rhs, imports, active)
         # Decorators, defaults, bases and eager annotations see the names at definition time.
         definition = isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
         for child in ast.iter_child_nodes(node):
             if child is rhs or (definition and isinstance(child, ast.stmt)):
+                continue
+            if isinstance(node, ast.Lambda) and child is node.body:
                 continue
             deferred = postponed and child in (
                 getattr(node, "annotation", None),
@@ -589,7 +629,7 @@ def _scoped_nodes(
             namespace = scope.copy()
             for statement in node.body:
                 yield from visit(statement, namespace, active)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             functions.append((node, active))
         if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             imports[node.name] = "<local>"
@@ -602,7 +642,8 @@ def _scoped_nodes(
             if isinstance(arg, ast.arg):
                 # A bare TYPE_CHECKING otherwise still looks like a type-only guard.
                 local[arg.arg] = "<local>"
-        yield from _scoped_nodes(function.body, postponed, local, active)
+        statements = [function.body] if isinstance(function, ast.Lambda) else function.body
+        yield from _scoped_nodes(statements, postponed, local, active)
 
 
 def _legacy_or_operand(node: ast.expr) -> bool:
@@ -654,9 +695,9 @@ def _check_python38(name: str, source: str) -> None:
         if not isinstance(node, (ast.stmt, ast.expr)):
             continue
         roots = _import_roots(node, imports)
-        # The file ships alone. Even type-only project imports violate this contract.
-        if name == "node_agent.py":
-            assert not roots & {"", "ml_orch_v2"}, ast.unparse(node)
+        # The agent and its nested launch programs ship alone, including type-only code.
+        if name.startswith("node_agent."):
+            assert not roots & {"", "ml_orch_v2"}, f"{name}:{node.lineno} {ast.unparse(node)}"
         if runtime and (
             roots & {"graphlib", "zoneinfo", "tomllib", "annotationlib", "compression"}
             or _incompatible(node, imports)
@@ -711,6 +752,18 @@ def test_python38_rejects_incompatible_watchdog() -> None:
     source = inspect.getsource(node_agent.launch)
     broken = source.replace('watch = "', 'watch = "import zoneinfo; ', 1)
     with pytest.raises(AssertionError, match=r"launch\.watch.*import zoneinfo"):
+        _check_launch_python38(broken)
+
+
+@pytest.mark.parametrize(
+    ("program", "prefix"),
+    [("watch", 'watch = "'), ("wrapper", 'f"try:\\n    ')],
+    ids=("watchdog", "wrapper"),
+)
+def test_python38_rejects_nested_agent_import(program: str, prefix: str) -> None:
+    source = inspect.getsource(node_agent.launch)
+    broken = source.replace(prefix, prefix + "import ml_orch_v2; ", 1)
+    with pytest.raises(AssertionError, match=rf"launch\.{program}.*import ml_orch_v2"):
         _check_launch_python38(broken)
 
 
@@ -779,11 +832,23 @@ def test_slurm_python38(tmp_path: Path) -> None:
         "from collections import deque as Q\nif TYPE_CHECKING:\n    from typing import Deque as Q\nQ[int]",
         "from collections import deque as Q\nQ[int]\nfrom typing import Deque as Q",
         "from collections import deque as Q\nQ = Q[int]",
+        "from collections import deque as Q\nfor Q in (Q[int],): pass",
         "from collections import deque as Q\n[Q for Q in ()]\nQ[int]",
         "def f(): return Q[int]\nfrom collections import deque as Q",
+        "f = lambda: Q[int]\nfrom collections import deque as Q\nf()",
+        "from collections import deque as Q\nf = lambda Q=Q[int]: Q\nfrom typing import Deque as Q",
         "def f(): load('zoneinfo')\nfrom importlib import import_module as load",
         "from collections import deque as Q\ndef f(Q=Q[int]): pass\nfrom typing import Deque as Q",
         "def f(TYPE_CHECKING):\n    if TYPE_CHECKING:\n        import zoneinfo",
+        pytest.param(
+            "from typing import TYPE_CHECKING\ntry:\n    raise ValueError()\n"
+            "except ValueError as TYPE_CHECKING:\n    if TYPE_CHECKING:\n        import zoneinfo",
+            id="exception-shadows-type-checking",
+        ),
+        (
+            "try:\n    raise ValueError()\n"
+            "except ValueError as exc:\n    from collections import deque as Q\nQ[int]"
+        ),
         (
             "from typing import TYPE_CHECKING\ndef f():\n    TYPE_CHECKING = True\n"
             "    if TYPE_CHECKING:\n        import zoneinfo"
@@ -835,6 +900,7 @@ def test_python38_definition_time_and_late_globals() -> None:
         "probe",
         """from typing import Deque as Q
 from collections import deque as Late
+g = lambda Q=Q: (Q[int], Late[int])
 @wrap(Q[int])
 def f(Q: Q[int] = Q[int]) -> Q[int]:
     return Q[int], Late[int]

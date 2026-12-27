@@ -8,7 +8,7 @@ from collections import deque
 from collections.abc import Callable, Hashable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
-from contextvars import copy_context
+from contextvars import ContextVar, copy_context
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -109,30 +109,53 @@ def _start_io(work: Callable[[], None]) -> threading.Thread:
     return worker
 
 
-def map_store_io[T](renew: Callable[[str], T], keys: list[str]) -> list[T]:
-    """Run bindings concurrently inside the supervised renewal's servicing slot."""
-    results: list[Future[T]] = [Future() for _ in keys]
+_renewal_lock = threading.Lock()
+_renewing: set[tuple[Path, str, str]] = set()
+_RENEWAL_WAIT_SECONDS = 1.0
+_supervised_renewal = ContextVar("supervised_renewal", default=False)
+
+
+def map_store_io(root: Path, tid: str, renew: Callable[[str], None], keys: list[str]) -> None:
+    """Bound one batch, retaining each binding's slot until its actual I/O exits."""
+    with _renewal_lock:
+        keys = [key for key in dict.fromkeys(keys) if (root, tid, key) not in _renewing]
+        if not keys:
+            return
+        _renewing.update((root, tid, key) for key in keys)
+    results: list[Future[None]] = [Future() for _ in keys]
     jobs = deque(zip(keys, results, strict=True))
 
     def drain() -> None:
         while True:
-            try:
+            with _renewal_lock:
+                if not jobs:
+                    return
                 key, result = jobs.popleft()
-            except IndexError:
-                return
             try:
-                result.set_result(renew(key))
+                renew(key)
+                result.set_result(None)
             except BaseException as exc:  # noqa: BLE001 - re-raised on the calling thread by result()
                 result.set_exception(exc)
+            finally:
+                with _renewal_lock:
+                    _renewing.remove((root, tid, key))
 
-    workers = []
+    # A single binding can wedge just as easily as one of several. Never run
+    # provider callbacks on the controller or wait serially for each binding.
     try:
         for _ in range(min(16, len(keys))):
-            workers.append(_start_io(drain))
-    finally:
-        for worker in workers:
-            worker.join()
-    return [result.result() for result in results]
+            _start_io(partial(copy_context().run, drain))
+    except RuntimeError:
+        with _renewal_lock:
+            _renewing.difference_update((root, tid, key) for key, _ in jobs)
+            jobs.clear()
+        raise
+    # Maintenance already runs inside _supervise_io. Its daemon retains one of
+    # four slots until the batch exits, even after the supervisor detaches.
+    timeout = None if _supervised_renewal.get() else _RENEWAL_WAIT_SECONDS
+    done, _ = wait(results, timeout=timeout)
+    for result in done:
+        result.result()
 
 
 def _supervise_io(abandon: threading.Event, work: Callable[[], None]) -> None:
@@ -304,6 +327,8 @@ class TeardownMixin(MasterContext):
                 if release:
                     self.release(key, row["release_reason"] or "RELEASE", row["generation"])
                 else:
+                    # This daemon services exactly one lease and exits after work().
+                    _supervised_renewal.set(True)
                     self.refresh(row, self.clock())
             except Exception as exc:  # noqa: BLE001 - isolate each provider
                 self.db.event("maintenance_error", row, error=type(exc).__name__)

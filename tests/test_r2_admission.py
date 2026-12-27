@@ -16,6 +16,7 @@ from ml_orch_v2.types import (
     BalanceBelowFloor,
     Budget,
     BudgetExceeded,
+    CapacityUnavailable,
     Grant,
     HardwareNeeds,
     TaskSpec,
@@ -76,6 +77,109 @@ def test_mixed_wallet_refreshes_filtered_live_contributor(tmp_path, monkeypatch,
     # Subtracting the settled 3 from the live 7 again would reject even 0.5 CU.
     duration = 600 if action == "extend" else 1200
     assert master.plan("A", replace(spec, duration_s=duration))[0].account_balance == 7
+
+
+def _legacy_reservation(tmp_path):
+    ssh = _slot(tmp_path, Host(), account_balance=20)
+    master = LocalMaster(tmp_path, {"ssh": ssh})
+    master.create_grant(Grant("g", ("ssh", "mock"), budgets={"CU": Budget(min_balance=6)}))
+    task = TaskSpec(("train",), needs=HardwareNeeds(("L4",)), duration_s=1200)
+    active = master.submit("g", task)
+    did = active["device_lease"]
+    # Complete 5b0278b Offer schema, as stored for a static SSH reservation.
+    legacy = json.dumps(
+        {
+            "provider_id": "ssh",
+            "hardware": "L4",
+            "ram_gb": 32,
+            "disk_gb": 128,
+            "billing_unit": "CU",
+            "rate_per_hour": 3,
+            "account_balance": 20,
+            "ownership": "attached",
+            "reusable": True,
+            "isolation": "process_group",
+            "warnings": [],
+            "billing_account_id": "shared",
+            "speed_rank": 30032,
+        }
+    )
+    with master.db.transaction() as c:
+        c.execute(
+            "UPDATE device_leases SET spec_requested_json=?, spec_actual_json=? WHERE device_lease_id=?",
+            (legacy, legacy, did),
+        )
+    return master, ssh, active, task
+
+
+@pytest.mark.parametrize("balance", [7, None, float("nan"), 9])
+def test_legacy_extension_rediscovers_live_wallet_outside_writer(tmp_path, monkeypatch, balance):
+    master, ssh, active, task = _legacy_reservation(tmp_path)
+    did = active["device_lease"]
+    live = _cloud(tmp_path)
+    reads = []
+
+    def offers(needs):
+        # Another connection must be able to take the writer lock during discovery.
+        with master.db.transaction(timeout=0):
+            reads.append(needs)
+        return [
+            replace(live.catalog[0], account_balance=balance),
+            replace(live.catalog[0], billing_unit="USD", account_balance=None),
+            replace(live.catalog[0], billing_account_id="other", account_balance=None),
+        ]
+
+    monkeypatch.setattr(live, "offers", offers)
+    peer = LocalMaster(tmp_path, {"mock": live, "ssh": ssh})
+    if balance == 9:
+        peer.extend(active["run"], 2400)
+        row = peer.db.one(DEV, did)
+        assert row["worst_case_cost"] == 3
+        upgraded = json.loads(row["spec_requested_json"])
+        assert upgraded["wallet_live_providers"] == ["mock"]
+        assert upgraded["wallet_opening_balance"] == 20 and not upgraded["balance_refreshable"]
+        with pytest.raises(CapacityUnavailable, match="wallet provider unavailable"):
+            master.extend(active["run"], 1)
+    else:
+        with pytest.raises(BalanceBelowFloor):
+            peer.extend(active["run"], 2400)
+        row = peer.db.one(DEV, did)
+        assert row["stop_by"] == active["stop_by"] and row["worst_case_cost"] == 1
+    assert reads == [task.needs]
+    assert peer.stop(active["run"])
+
+
+@pytest.mark.parametrize("withdrawn", [True, False])
+def test_legacy_extension_rebuilds_wallet_after_settlement(tmp_path, monkeypatch, withdrawn):
+    master, ssh, active, _ = _legacy_reservation(tmp_path)
+    live = _cloud(tmp_path)
+    peer = LocalMaster(tmp_path, {"mock": live, "ssh": ssh})
+    peer.create_grant(Grant("other", ("mock",), budgets={"CU": Budget()}))
+    sibling = peer.submit("other", TaskSpec(("other",)))
+    reads = []
+
+    def settle(needs):
+        reads.append(needs)
+        if len(reads) == 1:
+            assert peer.stop(sibling["run"])
+        elif withdrawn:
+            return []
+        else:
+            return [
+                live.catalog[0],
+                replace(live.catalog[0], balance_refreshable=False, account_balance=None),
+            ]
+        return live.catalog
+
+    monkeypatch.setattr(live, "offers", settle)
+    with pytest.raises(CapacityUnavailable if withdrawn else BalanceBelowFloor):
+        peer.extend(active["run"], 2400)
+    assert len(reads) == 2
+    row = master.db.one(DEV, active["device_lease"])
+    assert (
+        row["stop_by"] == active["stop_by"] and "wallet_live_providers" not in row["spec_requested_json"]
+    )
+    assert master.stop(active["run"])
 
 
 def test_requote_replaces_all_live_bounds_after_settlement(tmp_path, monkeypatch):

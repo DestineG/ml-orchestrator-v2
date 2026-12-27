@@ -54,15 +54,16 @@ def test_tunnel_prepends_forwarding_options_and_preserves_flag_like_values(tmp_p
     )
     manager.ensure(tmp_path, "lab", 22, (8001,))
     argv = launch.call_args.args[0]
-    assert argv[1:11:2] == ["-o"] * 5
-    assert set(argv[2:11:2]) == {
+    assert argv[1:13:2] == ["-o"] * 6
+    assert set(argv[2:13:2]) == {
         "ControlMaster=no",
         "ControlPath=none",
         "ControlPersist=no",
         "ExitOnForwardFailure=yes",
         "ClearAllForwardings=no",
+        "ForkAfterAuthentication=no",
     }
-    assert argv[11 : 10 + len(base)] == base[1:]
+    assert argv[13 : 12 + len(base)] == base[1:]
     assert argv[argv.index("-R") + 1] == "127.0.0.1:8001:127.0.0.1:8001"
 
 

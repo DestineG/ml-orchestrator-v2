@@ -23,7 +23,7 @@ from .diagnostics import scoped, span, trace_id
 from .observations import recovery_pending
 from .planning import WARM, Candidate, admit, policy
 from .protocols import StorageService, component, join_uri
-from .teardown import DEV, GRANT, TASK, retirement
+from .teardown import DEV, GRANT, TASK, InventoryProbe, bounded_probe, retirement
 from .types import (
     BalanceBelowFloor,
     BudgetExceeded,
@@ -276,7 +276,11 @@ class SchedulerMixin(MasterContext):
         # Provider I/O precedes the transaction that fences this generation.
         try:
             with transport_guard(partial(self._cancelled, did, gen)):
-                return adapter.inspect(did)
+                return bounded_probe(
+                    lambda: adapter.inspect(did),
+                    20,
+                    key=InventoryProbe(self.root, offer.provider_id, targeted=True),
+                )
         except (OSError, subprocess.SubprocessError, OrchError):
             return []
 
@@ -1308,10 +1312,11 @@ class SchedulerMixin(MasterContext):
         if stale:
             raise StaleLease()
 
-    def _extension_offer(self, lease: Json) -> Offer:
+    def _extension_offer(self, lease: Json) -> tuple[Offer, bool]:
         # Some adapters return their own hardware description on activation.
         # The reservation retains the committed rate and contributing targets.
-        requested = Offer(**json.loads(lease["spec_requested_json"]))
+        persisted = json.loads(lease["spec_requested_json"])
+        requested = Offer(**persisted)
         current = replace(
             Offer(**json.loads(lease["spec_actual_json"])),
             rate_per_hour=lease["rate_per_hour"],
@@ -1323,7 +1328,24 @@ class SchedulerMixin(MasterContext):
         provider = self.compute[current.provider_id]
         if not getattr(provider, "supports_extension", True):
             raise OrchError("the provider cannot extend the assigned wall time")
-        return current
+        return current, current.billing_unit != "NONE" and "wallet_live_providers" not in persisted
+
+    @staticmethod
+    def _upgrade_wallet(c: sqlite3.Connection, lease: Json, quote: Offer) -> None:
+        # Persist only the missing wallet metadata. Future extensions must still
+        # require these contributors if a target disappears after this upgrade.
+        requested = json.loads(lease["spec_requested_json"])
+        requested.update(
+            balance_refreshable=quote.balance_refreshable,
+            wallet_opening_balance=quote.wallet_opening_balance,
+            wallet_live_providers=quote.wallet_live_providers,
+        )
+        changed = c.execute(
+            "UPDATE device_leases SET spec_requested_json=? WHERE device_lease_id=? AND spec_requested_json=?",
+            (json.dumps(requested), lease["device_lease_id"], lease["spec_requested_json"]),
+        )
+        if not changed.rowcount:
+            raise StaleLease()
 
     @staticmethod
     def _extension_step(
@@ -1384,9 +1406,9 @@ class SchedulerMixin(MasterContext):
             raise StaleLease()
         if not policy(self.db.one(GRANT, t["grant_id"])).allow_extension:
             raise OrchError("grant forbids extension")
-        current = self._extension_offer(lease)
+        current, legacy = self._extension_offer(lease)
         needs = TaskSpec.parse(json.loads(t["spec_json"])).needs
-        with self._wallets.transaction(self.compute, needs, current) as (c, quote):
+        with self._wallets.transaction(self.compute, needs, current, legacy=legacy) as (c, quote):
             t = c.execute(TASK, (run,)).fetchone()
             # Another attempt could have switched wallets during the quote.
             if (
@@ -1414,6 +1436,8 @@ class SchedulerMixin(MasterContext):
                 return
             policy(g).check_duration(d["stop_by"] + step - d["created_at"])
             extra = admit(c, g, quote, step, now=now_ext)
+            if legacy:
+                self._upgrade_wallet(c, lease, quote)
             new_stop = d["stop_by"] + step
             c.execute(
                 "UPDATE device_leases SET stop_by=?,worst_case_cost=worst_case_cost+? "

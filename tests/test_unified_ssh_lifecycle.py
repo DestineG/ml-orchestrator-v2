@@ -254,6 +254,18 @@ usage_cache_ttl_s = 2
         (MANAGED | {"port": 2203}, {"ssh_args": ["-p", "2203"]}),
         (MANAGED | {"port": 2203}, {"ssh_args": ["-oPort=2203"]}),
         (
+            MANAGED | {"host": "lab.invalid"},
+            {"host": "alias", "ssh_args": ["-o", "HostName='lab.invalid'"]},
+        ),
+        (
+            MANAGED | {"host": "lab.invalid"},
+            {"host": "alias", "ssh_args": ["-o", "HostName=lab.invalid # training host"]},
+        ),
+        (
+            MANAGED | {"host": "lab.invalid", "port": 2203},
+            {"host": "alias", "ssh_args": ["-o", 'HostName "lab.invalid"', "-oPort='2203' # lab"]},
+        ),
+        (
             MANAGED | {"host": "alice@LAB.invalid.", "port": 2203},
             {"host": "ssh://bob@lab.invalid:2203"},
         ),
@@ -289,6 +301,9 @@ def test_power_controls_require_exclusive_ssh_host(tmp_path, reverse, control, o
         ("ssh://lab.invalid/path", []),
         ("ssh://bob@:2203", []),
         ("lab.invalid", ["-oHostName=%n"]),
+        ("alias", ["-oHostName='lab.invalid"]),
+        ("alias", ["-oHostName=lab.invalid extra"]),
+        ("alias", ["-oPort=22#ambiguous"]),
     ],
 )
 def test_uncomparable_ssh_destination_fails_at_registration(tmp_path, host, args):

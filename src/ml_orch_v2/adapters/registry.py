@@ -2,6 +2,7 @@
 
 import hashlib
 import ipaddress
+import re
 import tomllib
 from dataclasses import replace
 from pathlib import Path
@@ -123,8 +124,14 @@ def _ssh_endpoint(target: SSHAdapter) -> tuple[str, int]:
             settings.setdefault("port", value)
         elif key == "-o":
             fields = value.replace("=", " ", 1).split(maxsplit=1)
-            if len(fields) == 2:
-                settings.setdefault(fields[0].casefold(), fields[1].strip().strip('"'))
+            if not fields or fields[0].casefold() not in ("hostname", "port"):
+                continue
+            # Accept one unescaped word, optionally quoted, and a trailing comment.
+            # Never compare an ambiguous spelling as if it were a distinct host.
+            word = re.fullmatch(r"""(['"]?)([^\s'"#=\\]+)\1(?:\s+#.*)?\s*""", fields[-1])
+            if len(fields) != 2 or not word:
+                raise ValueError("ambiguous SSH HostName or Port option")
+            settings.setdefault(fields[0].casefold(), word[2])
     template = settings.get("hostname", "%h")
     if "%" in template.replace("%h", ""):
         raise ValueError("unsupported SSH HostName token")

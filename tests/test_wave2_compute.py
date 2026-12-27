@@ -166,7 +166,9 @@ def test_bootstrap_reconciles_once_without_restarting(
             adapter._bootstrap(*args)
         assert (slot / "uncertain").exists()
     start.assert_called_once()
-    status.assert_called_once_with(slot)
+    status.assert_called_once_with(
+        slot, deadline=min(args[-2:]), cancelled=start.call_args.kwargs["cancelled"]
+    )
 
 
 def test_api_latency_and_error_codes_exclude_payloads(tmp_path: Path) -> None:

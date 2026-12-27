@@ -646,6 +646,13 @@ class AutoDLAdapter(DetachedLease):
             if self._owner() == slot.parent.name:
                 (self.root / "owner").unlink()
 
+    def _provision_timeout(self, slot: Path, fence: str, deadline: float) -> float:
+        """Check the claim after request preparation, immediately before a paid POST."""
+        remaining = 0.0 if self._bootstrap_cancelled(slot, fence, deadline) else deadline - time.time()
+        if remaining <= 0:
+            raise CapacityUnavailable("lease cancelled or expired before AutoDL provisioning")
+        return min(self.control_timeout_s, remaining)
+
     def _power_on_pinned(
         self, slot: Path, spec: EnsureSpec, uid: str, deadline: float, profile: ImageProfile
     ) -> ImageProfile | None:
@@ -665,6 +672,8 @@ class AutoDLAdapter(DetachedLease):
                 write_marker(owner, spec.fence)
             try:
                 snap = self._client.instance_snapshot(uid)
+                if self._bootstrap_cancelled(slot, spec.fence, deadline):
+                    raise CapacityUnavailable("lease closed during AutoDL snapshot")
                 status = str(snap.get("status") or "").lower()
                 installed = resolve_pinned_image(self, spec, profile, snap)
                 if status in BOOTING_STATUSES | {"running"} and no_gpu(snap):
@@ -677,14 +686,12 @@ class AutoDLAdapter(DetachedLease):
                     write_marker(slot / "external_boot", uid)
                     return installed
                 if status in STOPPED_STATUSES:
-                    remaining = deadline - time.time()
-                    if remaining <= 0:
-                        raise CapacityUnavailable("deadline expired before AutoDL power_on")
                     # Persist powering_on BEFORE instance_uuid so a crash prior to
                     # power_on never masquerades as an adopted GPU instance.
                     write_marker(slot / "powering_on", str(time.time() + self.pending_verify_timeout_s))
                     write_marker(slot / "instance_uuid", uid)
-                    self._client.power_on(uid, timeout=min(self.control_timeout_s, remaining))
+                    timeout = self._provision_timeout(slot, spec.fence, deadline)
+                    self._client.power_on(uid, timeout=timeout)
                 else:
                     write_marker(slot / "instance_uuid", uid)
                 return installed
@@ -834,9 +841,6 @@ class AutoDLAdapter(DetachedLease):
     ) -> tuple[str, bool]:
         """Return the acknowledged UUID and whether release raced the create."""
         d, did = slot.parent, slot.parent.name
-        if (d / "release").exists() or time.time() >= deadline:
-            (slot / "pending").unlink(missing_ok=True)
-            raise CapacityUnavailable("lease released or deadline expired before create")
         model = spec.offer.hardware
         if model not in self.shapes:
             (slot / "pending").unlink(missing_ok=True)
@@ -852,9 +856,9 @@ class AutoDLAdapter(DetachedLease):
         }
         if self.data_center_list:
             body["data_center_list"] = list(self.data_center_list)
-        create_timeout = min(self.control_timeout_s, max(1.0, deadline - time.time()))
         try:
-            instance_uuid = self._client.create_instance(body, timeout=create_timeout)
+            timeout = self._provision_timeout(slot, spec.fence, deadline)
+            instance_uuid = self._client.create_instance(body, timeout=timeout)
             with slot_lock(d):
                 self._remember_uuid(d, instance_uuid)
                 (slot / "rejected").unlink(missing_ok=True)
@@ -981,8 +985,10 @@ class AutoDLAdapter(DetachedLease):
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             detail = redact(f"{type(exc).__name__}: {exc}")[:512]
             (slot / "uncertain").touch()
+            if cancelled():
+                raise BootstrapFailed("lease cancelled or expired during bootstrap") from exc
             try:
-                state = self.state(slot)
+                state = self.state(slot, deadline=deadline, cancelled=cancelled)
             except (OSError, subprocess.SubprocessError):
                 raise PendingVerify(instance_uuid, detail=detail) from exc
             if state not in ("running", "finished"):

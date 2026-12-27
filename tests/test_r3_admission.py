@@ -125,7 +125,7 @@ def test_filtered_autodl_wallet_bounds_static_ssh(tmp_path, monkeypatch, order):
     offline.assert_not_called()
 
 
-@pytest.mark.parametrize("bad", [False, True, 0, 42, "", " \t "])
+@pytest.mark.parametrize("bad", [False, True, 0, 42, "", " \t ", " ", "\u3000", "\u00a0"])
 def test_billing_account_id_rejected_at_construction(tmp_path, bad):
     for construct in (
         lambda: adapter(tmp_path, Host(), billing_account_id=bad),
@@ -138,7 +138,11 @@ def test_billing_account_id_rejected_at_construction(tmp_path, bad):
             construct()
 
 
-@pytest.mark.parametrize("legacy", [False, True, 0, 42, "", " \t ", None, "0"])
+def test_sqlite_wallet_whitespace_matches_python():
+    assert planning._WHITESPACE == "".join(chr(c) for c in range(0x110000) if chr(c).isspace())
+
+
+@pytest.mark.parametrize("legacy", [False, True, 0, 42, "", " \t ", " ", "\u3000", "\u00a0", None, "0"])
 def test_legacy_wallet_key_matches_costs_and_revisions(tmp_path, legacy):
     cloud = _cloud(tmp_path)
     master = LocalMaster(tmp_path, {"mock": cloud})

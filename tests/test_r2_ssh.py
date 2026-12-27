@@ -1,5 +1,6 @@
 """Offline regressions for SSH host ownership, startup and process cleanup."""
 
+import errno
 import io
 import json
 import subprocess
@@ -8,7 +9,7 @@ import traceback
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -117,6 +118,41 @@ def test_probe_process_failure_is_not_a_host_reply(tmp_path: Path) -> None:
         _launch(ssh)
     assert not ssh.release("d").clean
     assert (tmp_path / "owner").exists() and (tmp_path / "d/1/powering_on").exists()
+
+
+@pytest.mark.parametrize("error", [errno.EMFILE, errno.ENOEXEC, errno.EAGAIN])
+def test_first_ssh_spawn_oserror_is_definite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: int
+) -> None:
+    ssh = _managed(tmp_path, remote.run)
+    monkeypatch.setattr(ssh, "_command", Mock(return_value=""))
+    monkeypatch.setattr(ssh, "_await_ready", Mock())
+    spawn = Mock(side_effect=OSError(error, "private-argument"))
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    with pytest.raises(BootstrapFailed, match="could not start") as caught:
+        _launch(ssh)
+    assert "private-argument" not in str(caught.value)
+    assert spawn.call_count == 1 and not (tmp_path / "d/1/uncertain").exists()
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_ssh_errors_after_spawn_remain_uncertain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry: bool
+) -> None:
+    ssh = _managed(tmp_path, remote.run)
+    monkeypatch.setattr(ssh, "_command", Mock(return_value=""))
+    monkeypatch.setattr(ssh, "_await_ready", Mock())
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    proc = MagicMock(returncode=255)
+    if retry:
+        proc.communicate.return_value = ("", "")
+    else:
+        proc.communicate.side_effect = PermissionError()
+    spawn = Mock(side_effect=[proc, OSError(errno.EAGAIN, "retry")])
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    with pytest.raises(PendingVerify):
+        _launch(ssh)
+    assert spawn.call_count == 1 + int(retry) and (tmp_path / "d/1/uncertain").exists()
 
 
 @pytest.mark.parametrize("window", [0, 10])

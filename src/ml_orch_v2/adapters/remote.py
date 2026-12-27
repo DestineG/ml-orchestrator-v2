@@ -146,6 +146,34 @@ def run(
         raise TimeoutError(argv[0]) from exc
 
 
+def _run_ssh(
+    argv: list[str], *, input: str | None = None, timeout: float | None
+) -> subprocess.CompletedProcess[str]:
+    # subprocess.run hides whether the failure happened before or after spawn.
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            text=True,
+            encoding="utf8",
+            errors="replace",
+        )
+    except OSError:
+        raise _process.ControlNotStarted("SSH process could not start") from None
+    with proc:
+        try:
+            stdout, stderr = proc.communicate(input, timeout=timeout)
+        except BaseException as exc:
+            proc.kill()
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise TimeoutError(argv[0]) from exc
+            raise
+        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+
+
 def _control_command(
     runner: Runner, argv: list[str], timeout: float | None
 ) -> subprocess.CompletedProcess[str]:
@@ -572,9 +600,13 @@ class DetachedLease:
     def _invoke_ssh(
         self, command: list[str], source: str, timeout: float, *, first: bool
     ) -> subprocess.CompletedProcess[str]:
+        runner = _run_ssh if self.runner is run else self.runner
         try:
-            return invoke("ssh", self.runner, command, input=source, timeout=timeout)
-        except (FileNotFoundError, PermissionError, _process.ControlNotStarted):
+            return invoke("ssh", runner, command, input=source, timeout=timeout)
+        except (FileNotFoundError, PermissionError, _process.ControlNotStarted) as exc:
+            # Only injected runners need the legacy missing-executable convention.
+            if runner is _run_ssh and not isinstance(exc, _process.ControlNotStarted):
+                raise
             # A failed local retry cannot rule out a lost ACK from a previous attempt.
             if first:
                 raise _process.ControlNotStarted("SSH process could not start") from None

@@ -147,8 +147,15 @@ def test_second_reap_timeout_preserves_bind_failure_and_allows_pid_cleanup(tmp_p
         process_birth=live.get,
         terminate_pid=lambda pid, birth: live.pop(pid),
     )
+    start = threading.Thread.start
+
+    def fail_reader(worker):
+        if worker.name == "autodl-tunnel-ready":
+            raise RuntimeError("reader failed")
+        start(worker)
+
     with monkeypatch.context() as patch, pytest.raises(RuntimeError, match="reader failed"):
-        patch.setattr(threading.Thread, "start", Mock(side_effect=RuntimeError("reader failed")))
+        patch.setattr(threading.Thread, "start", fail_reader)
         manager.ensure(tmp_path, "lab", 22, (8001,))
     assert proc.wait.call_count == 2
     proc.stdout.close.assert_called_once()

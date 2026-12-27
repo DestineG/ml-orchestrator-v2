@@ -8,9 +8,10 @@ from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from functools import partial
-from string import whitespace
 
 from .adapters.compute_autodl import AutoDLAdapter
+from .adapters.compute_colab import ColabAdapter
+from .adapters.compute_ssh import SSHAdapter
 from .adapters.remote import validate_number
 from .db import Database
 from .protocols import ComputeAdapter, StorageService
@@ -37,16 +38,21 @@ WARM = """SELECT d.*, json_extract(t.spec_json,'$.image_uuid') AS previous_image
     AND t.task_result IN ('succeeded','stopped','failed')"""
 type Candidate = tuple[Offer, str | None, int | None]
 type Wallet = tuple[str, str]
+# SQLite trim() needs an explicit character set matching Python str.strip().
+_WHITESPACE = (
+    "\t\n\v\f\r\x1c\x1d\x1e\x1f \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004"
+    "\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+)
 # Legacy rows may contain a boolean or number. SQLite extracts JSON booleans
 # as integers, so check the original type before using the value as a key.
 _ACCOUNT = f"""CASE WHEN json_type(spec_requested_json,'$.billing_account_id') = 'text'
-    AND trim(json_extract(spec_requested_json,'$.billing_account_id'),'{whitespace}') != ''
+    AND trim(json_extract(spec_requested_json,'$.billing_account_id'),'{_WHITESPACE}') != ''
     THEN json_extract(spec_requested_json,'$.billing_account_id') ELSE provider_id END"""
 
 
 def wallet(offer: Offer) -> Wallet:
     account = offer.billing_account_id
-    if not isinstance(account, str) or not account.strip(whitespace):
+    if not isinstance(account, str) or not account.strip():
         account = offer.provider_id
     return offer.billing_unit, account
 
@@ -73,6 +79,40 @@ def _revision(conn: sqlite3.Connection, key: Wallet) -> int:
         key,
     ).fetchone()
     return int(row[0])
+
+
+def _legacy_extension_quote(
+    compute: dict[str, ComputeAdapter], needs: HardwareNeeds, offer: Offer
+) -> Offer:
+    """Pre-upgrade reservations recorded neither live contributors nor static openings."""
+    key = wallet(offer)
+    catalogs = {}
+    for name, provider in compute.items():
+        # Skip unrelated remote balance commands when the account is known
+        # without fetching a catalog. Generic providers can expose many wallets.
+        if isinstance(provider, SSHAdapter) and wallet(provider.offer) != key:
+            continue
+        if isinstance(provider, ColabAdapter) and ("CU", provider.billing_account_id or name) != key:
+            continue
+        if isinstance(provider, AutoDLAdapter):
+            rows = provider.fresh_offers(needs, eligible=lambda o: wallet(o) == key)
+        else:
+            fresh: Callable[[HardwareNeeds], list[Offer]] = getattr(
+                provider, "fresh_offers", provider.offers
+            )
+            rows = fresh(needs)
+        catalogs[name] = [o for o in rows if o.provider_id == name and wallet(o) == key]
+    for selected in catalogs.get(offer.provider_id, ()):
+        if (
+            selected.hardware == offer.hardware
+            and selected.billing_account_id == offer.billing_account_id
+        ):
+            # Merge the entire wallet, including hardware ineligible for this task.
+            (quote,) = _merge_wallets([selected], catalogs)
+            if not set(offer.wallet_live_providers).issubset(quote.wallet_live_providers):
+                raise CapacityUnavailable("wallet quote withdrawn")
+            return replace(quote, rate_per_hour=offer.rate_per_hour)
+    raise CapacityUnavailable("assigned offer unavailable")
 
 
 def _requote(
@@ -200,21 +240,24 @@ class WalletQuotes:
         *,
         snapshot: dict[Wallet, int] | None = None,
         fallback: bool = False,
+        legacy: bool = False,
     ) -> Iterator[tuple[sqlite3.Connection, Offer]]:
         key = wallet(offer)
         extension = snapshot is None
         revision = (snapshot or {}).get(key, 0)
         quote = offer
-        refresh = False
         if extension or fallback:
             with closing(self.db.connect()) as conn:
-                current = _revision(conn, key)
-            self._observe(key, current)
-            revision = current
-            quote = _requote(compute, needs, offer, bypass=bool(current), extension=extension)
-        for _ in range(3):
-            if refresh:
-                quote = _requote(compute, needs, offer, bypass=True, extension=extension)
+                revision = _revision(conn, key)
+            self._observe(key, revision)
+        for attempt in range(3):
+            if legacy:
+                # Discover outside the writer, after the revision read, on each retry.
+                quote = _legacy_extension_quote(compute, needs, quote)
+            elif extension or fallback or attempt:
+                quote = _requote(
+                    compute, needs, offer, bypass=bool(revision or attempt), extension=extension
+                )
             with self.db.transaction() as conn:
                 current = _revision(conn, key)
                 if current == revision:
@@ -223,7 +266,6 @@ class WalletQuotes:
             # The writer lock has been released. Its last read fences the retry.
             revision = current
             self._observe(key, revision)
-            refresh = True
         raise CapacityUnavailable("wallet changed repeatedly while checking the balance")
 
 
