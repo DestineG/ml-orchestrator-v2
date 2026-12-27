@@ -52,8 +52,8 @@ def extract_loopback_endpoints(access_plan: Json) -> tuple[Endpoint, ...]:
             try:
                 u = urlsplit(url)
                 host = "127.0.0.1" if u.hostname == "localhost" else u.hostname
-                if u.scheme in ("http", "https") and host in ("127.0.0.1", "::1") and u.port:
-                    endpoints.add((host, u.port))
+                if u.scheme in ("http", "https") and (port := u.port) and host in ("127.0.0.1", "::1"):
+                    endpoints.add((host, port))
             except ValueError:
                 raise ValueError("invalid HTTP storage endpoint") from None
     return tuple(sorted(endpoints, key=lambda pair: (pair[1], pair[0])))
@@ -89,6 +89,10 @@ def build_ssh_args(
     return args
 
 
+class RemotePythonError(OSError):
+    """An SSH reply proves the host was reached, but Python is unusable."""
+
+
 def probe_python(
     runner: Runner, ssh: list[str], host: str, remote: RemoteConfig, *, deadline: float | None = None
 ) -> tuple[int, int]:
@@ -105,14 +109,14 @@ def probe_python(
         input="import sys\nprint('%d.%d' % sys.version_info[:2])\n",
         timeout=timeout,
     )
-    if result.returncode == 255:
+    if result.returncode == 255 or result.returncode < 0:
         raise ConnectionError("SSH unavailable during Python probe")
     match = re.fullmatch(r"([0-9]{1,3})[. ]([0-9]{1,3})", (result.stdout or "").strip())
     if result.returncode or not match:
-        raise OSError("SSH Python probe failed, remote Python >= 3.8 required")
+        raise RemotePythonError("SSH Python probe failed, remote Python >= 3.8 required")
     version = int(match[1]), int(match[2])
     if version < (3, 8):
-        raise OSError(f"remote Python >= 3.8 required, found {version[0]}.{version[1]}")
+        raise RemotePythonError(f"remote Python >= 3.8 required, found {version[0]}.{version[1]}")
     return version
 
 
@@ -240,36 +244,38 @@ class ReverseTunnelManager:
 
     @staticmethod
     def _reap(proc: subprocess.Popen[bytes]) -> bool:
-        with suppress(OSError):
+        # An injected process can fail at any step. Keep trying through kill
+        # and require a successful poll or wait to confirm the process exited.
+        with suppress(Exception):
             if proc.poll() is not None:
                 return True
         for signal in (proc.terminate, proc.kill):
-            with suppress(OSError):
+            with suppress(Exception):
                 signal()
-            with suppress(OSError, subprocess.TimeoutExpired):
+            with suppress(Exception):
                 proc.wait(timeout=0.25)
                 return True
         return False
 
     def _discard_startup(self, d: Path, proc: subprocess.Popen[bytes]) -> None:
-        if self._reap(proc):
-            return
         self._procs[d.name] = proc
+        if self._reap(proc):
+            self._procs.pop(d.name, None)
+            return
         # A failed bind is never evidence of a usable forward. Save only its
         # verified identity so a later release can retry cleanup after restart.
         if type(proc.pid) is not int or proc.pid <= 1:
             return
-        with suppress(OSError):
-            birth = self._process_birth(proc.pid)
-            if type(birth) is int and birth > 0 and proc.poll() is None:
-                write_marker(d / "tunnel.json", json.dumps({"pid": proc.pid, "birth": birth}))
+        birth = self._process_birth(proc.pid)
+        if type(birth) is int and birth > 0 and proc.poll() is None:
+            write_marker(d / "tunnel.json", json.dumps({"pid": proc.pid, "birth": birth}))
 
     def _live_identity(self, meta: Json | None) -> tuple[int, int] | None:
-        if not meta:
+        if meta is None:
             return None
         pid, birth = meta.get("pid"), meta.get("birth")
         if type(pid) is not int or pid <= 1 or type(birth) is not int or birth <= 0:
-            return None
+            raise OSError("invalid SSH reverse tunnel process identity")
         current = self._process_birth(pid)
         if current is not None and (type(current) is not int or current <= 0):
             raise OSError("invalid SSH reverse tunnel process identity")
@@ -348,7 +354,7 @@ class ReverseTunnelManager:
                 ready_line: list[bytes] = []
 
                 def read_ready() -> None:
-                    with suppress(OSError, ValueError), closing(stdout):
+                    with suppress(Exception), closing(stdout):
                         ready_line.append(stdout.readline(256))
 
                 reader = threading.Thread(target=read_ready, name="autodl-tunnel-ready", daemon=True)
@@ -375,15 +381,17 @@ class ReverseTunnelManager:
             self._procs[d.name] = proc
             bound = True
         finally:
+            # Preserve the primary bind error even if a custom cleanup callback fails.
             if not bound:
-                self._discard_startup(d, proc)
-            if reader is not None and reader.ident is not None:
-                reader.join(timeout=0.25)
-            elif stdout is not None:
-                with suppress(OSError):
+                with suppress(Exception):
+                    self._discard_startup(d, proc)
+            with suppress(Exception):
+                if reader is not None and reader.ident is not None:
+                    reader.join(timeout=0.25)
+                elif stdout is not None:
                     stdout.close()
-            if stderr := getattr(proc, "stderr", None):
-                with suppress(OSError):
+            with suppress(Exception):
+                if stderr := getattr(proc, "stderr", None):
                     stderr.close()
 
     def _launch(

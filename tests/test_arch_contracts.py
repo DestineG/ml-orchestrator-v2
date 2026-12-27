@@ -85,31 +85,13 @@ def test_orchestration_function_limits() -> None:
         branch = isinstance(node, (ast.If, ast.For, ast.While, ast.With, ast.Try, ast.Match))
         return int(branch) + max((depth(child) for child in ast.iter_child_nodes(node)), default=0)
 
-    for method in (
-        scheduler.SchedulerMixin._attempt_round,
-        scheduler.SchedulerMixin._try_candidates,
-        scheduler.SchedulerMixin._dispatch,
-        scheduler.SchedulerMixin._reserve_candidate,
-        scheduler.SchedulerMixin._reserve_warm,
-        scheduler.SchedulerMixin._reserve_cold,
-        reconciler.ReconcilerMixin._reconcile,
-        reconciler.ReconcilerMixin._reconcile_device,
-        reconciler.ReconcilerMixin._check_inventory,
-        reconciler.ReconcilerMixin._apply_inventory,
-        compute_ssh.SSHAdapter.__init__,
-        compute_ssh.SSHAdapter.ensure,
-        compute_ssh.SSHAdapter.release,
-        compute_autodl.AutoDLAdapter.__init__,
-        compute_autodl.AutoDLAdapter._start_generation,
-        compute_autodl.AutoDLAdapter.inspect,
-        autodl_images.AutoDLImageManager.save_image,
-        _transport.ReverseTunnelManager._bind,
-        teardown.TeardownMixin._maintenance,
-    ):
-        node = ast.parse(dedent(inspect.getsource(inspect.unwrap(method)))).body[0]
-        assert isinstance(node, ast.FunctionDef) and node.end_lineno
-        assert node.end_lineno - node.lineno + 1 <= 90, method.__qualname__
-        assert depth(node) <= 4, method.__qualname__
+    for module in (*CONTROLLER, compute_ssh, compute_autodl, autodl_client, autodl_images, _transport):
+        tree = ast.parse(inspect.getsource(module))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                location = f"{module.__name__}.{node.name} (line {node.lineno})"
+                assert node.end_lineno and node.end_lineno - node.lineno + 1 <= 90, location
+                assert depth(node) <= 4, location
 
 
 class _RuntimeImports(ast.NodeVisitor):
@@ -140,7 +122,7 @@ def test_runtime_imports_are_acyclic() -> None:
         relative = path.relative_to(root.parent).with_suffix("")
         name = relative.parent if path.stem == "__init__" else relative
         modules[".".join(name.parts)] = path
-    assert len(modules) >= 38
+    assert len(modules) == 38
     graph = {}
     for name, path in modules.items():
         package = name if path.stem == "__init__" else name.rpartition(".")[0]

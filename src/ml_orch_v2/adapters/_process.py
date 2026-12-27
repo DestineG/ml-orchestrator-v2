@@ -80,23 +80,25 @@ def terminate_pid(pid: int, expected_birth: int | None = None, *, grace_s: float
     """Only signal a verified process via its own handle, even if the PID is reused."""
     if type(pid) is not int or pid <= 1 or type(expected_birth) is not int or expected_birth <= 0:
         return
-    with suppress(OSError, ValueError, OverflowError):
-        if sys.platform == "win32":
+    if sys.platform == "win32":
+        with suppress(OSError, ValueError, OverflowError):
             windows_identity(pid, expected_birth)
-        elif sys.platform == "linux":
-            fd = os.pidfd_open(pid)
-            try:
-                if process_birth(pid) != expected_birth:
+    if sys.platform != "linux":
+        return
+    with suppress(OSError, ValueError, OverflowError):
+        fd = os.pidfd_open(pid)
+        try:
+            if process_birth(pid) != expected_birth:
+                return
+            if grace_s > 0:
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
+                poller = select.poll()
+                poller.register(fd, select.POLLIN)
+                if poller.poll(int(grace_s * 1000)):
                     return
-                if grace_s > 0:
-                    signal.pidfd_send_signal(fd, signal.SIGTERM)
-                    poller = select.poll()
-                    poller.register(fd, select.POLLIN)
-                    if poller.poll(int(grace_s * 1000)):
-                        return
-                signal.pidfd_send_signal(fd, signal.SIGKILL)
-            finally:
-                os.close(fd)
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+        finally:
+            os.close(fd)
 
 
 def _start_control_job(proc: subprocess.Popen[bytes]) -> ctypes.c_void_p:
@@ -142,7 +144,7 @@ def _abort_control(proc: subprocess.Popen[bytes], job: ctypes.c_void_p | None) -
 
 
 class ControlNotStarted(OSError):
-    """The OS rejected creation of the provider CLI before it could issue a request."""
+    """The OS rejected creation of the local command before it could issue a request."""
 
 
 def run_control(argv: list[str], *, timeout: float | None) -> subprocess.CompletedProcess[str]:
@@ -169,6 +171,10 @@ def run_control(argv: list[str], *, timeout: float | None) -> subprocess.Complet
             job = _start_control_job(proc)
         remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
         stdout, _ = proc.communicate(timeout=remaining)
+        if sys.platform != "win32" and proc.returncode:
+            # A failed leader can leave descendants that closed their copies of stdout.
+            with suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGKILL)
         return subprocess.CompletedProcess(argv, proc.returncode, stdout.decode("utf-8", "replace"), "")
     except BaseException:
         _abort_control(proc, job)

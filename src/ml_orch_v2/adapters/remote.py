@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 from ..agent.node_agent import lock_agent, redact
 from ..diagnostics import span
 from ..types import (
+    BootstrapFailed,
     CapacityUnavailable,
     EnsureSpec,
     HealthResult,
@@ -156,8 +157,8 @@ def _control_command(
     except (TimeoutError, subprocess.TimeoutExpired):
         raise TimeoutError("SSH lifecycle command timed out") from None
     except _process.ControlNotStarted:
-        raise
-    except (OSError, ValueError, subprocess.SubprocessError):
+        raise _process.ControlNotStarted("SSH lifecycle command could not start") from None
+    except Exception:  # noqa: BLE001 - even a custom runner's error may contain the full argv
         raise OSError("SSH lifecycle command failed") from None
 
 
@@ -225,13 +226,10 @@ def slot_lock(directory: Path, *, timeout: float | None = None) -> Iterator[None
             except OSError as exc:
                 if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
                     raise
-                if deadline is None:
-                    time.sleep(0.01)
-                else:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError("slot lock timed out") from exc
-                    time.sleep(min(0.01, remaining))
+                remaining = 0.01 if deadline is None else deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("slot lock timed out") from exc
+                time.sleep(min(0.01, remaining))
         yield
 
 
@@ -571,6 +569,17 @@ class DetachedLease:
         """A provider can keep its preflight valid through one SSH invocation."""
         yield self.transport_timeout(did, delay, deadline, cancelled)
 
+    def _invoke_ssh(
+        self, command: list[str], source: str, timeout: float, *, first: bool
+    ) -> subprocess.CompletedProcess[str]:
+        try:
+            return invoke("ssh", self.runner, command, input=source, timeout=timeout)
+        except (FileNotFoundError, PermissionError, _process.ControlNotStarted):
+            # A failed local retry cannot rule out a lost ACK from a previous attempt.
+            if first:
+                raise _process.ControlNotStarted("SSH process could not start") from None
+            raise OSError("SSH retry could not start") from None
+
     def _execute_until(
         self,
         did: str,
@@ -593,7 +602,7 @@ class DetachedLease:
                 delay = min(delay, int(rem_retry))
             with self._ssh_attempt(did, delay, deadline, cancelled) as timeout:
                 try:
-                    reply = invoke("ssh", self.runner, command, input=source, timeout=timeout)
+                    reply = self._invoke_ssh(command, source, timeout, first=idx == 1)
                 except (TimeoutError, subprocess.TimeoutExpired):
                     if time.time() >= retry_limit:
                         raise
@@ -620,7 +629,7 @@ class DetachedLease:
             return self._execute_until(did, command, source, retry_until, deadline, cancelled)
         for delay in (0, 2, 4):
             with self._ssh_attempt(did, delay, deadline, cancelled) as timeout:
-                reply = invoke("ssh", self.runner, command, input=source, timeout=timeout)
+                reply = self._invoke_ssh(command, source, timeout, first=delay == 0)
             if not reply.returncode:
                 return reply.stdout.strip()
             if not retry or reply.returncode != 255:
@@ -655,6 +664,8 @@ class DetachedLease:
                 deadline=bound,
                 retry_until=retry_until,
             )
+        except _process.ControlNotStarted:
+            raise BootstrapFailed("SSH bootstrap process could not start") from None
         except (OSError, subprocess.SubprocessError) as exc:
             (slot / "uncertain").touch()
             if int(slot.name) == 1:

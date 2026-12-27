@@ -26,6 +26,7 @@ from ..types import (
 )
 from ._process import ControlNotStarted
 from ._transport import (
+    RemotePythonError,
     ReverseTunnelManager,
     build_ssh_args,
     cleanup_lease,
@@ -376,7 +377,12 @@ class SSHAdapter(DetachedLease):
         step = "Python readiness check"
         try:
             if ready_by is not None:
-                self._await_ready(d.name, ready_by)
+                try:
+                    self._await_ready(d.name, ready_by)
+                except RemotePythonError:
+                    # A reply proves boot even if the interpreter cannot run the agent.
+                    (d / "1/reached").touch()
+                    raise
                 if not self.status_command:
                     # The successful probe proves the start happened even if
                     # binding fails before the supervisor can become active.
@@ -566,7 +572,9 @@ class SSHAdapter(DetachedLease):
         # Readiness is a launch deadline, never a substitute for a shutdown ACK.
         intent = first / "powering_on"
         sent = first / "stop_sent"
-        uncertain = intent.exists() and not ((first / "active").exists() or (first / "ready").exists())
+        uncertain = intent.exists() and not any(
+            (first / marker).exists() for marker in ("active", "ready", "reached")
+        )
         if sent.exists() and not self.status_command and not uncertain:
             return None
         observed_running = False

@@ -511,19 +511,6 @@ _PEP585 = set(
 )
 
 
-def _import_names(tree: ast.AST) -> dict[str, str]:
-    names: dict[str, str] = {}
-    for stmt in ast.walk(tree):
-        if isinstance(stmt, ast.Import):
-            for alias in stmt.names:
-                root = alias.name.partition(".")[0]
-                names[alias.asname or root] = alias.name if alias.asname else root
-        elif isinstance(stmt, ast.ImportFrom):
-            for alias in stmt.names:
-                names[alias.asname or alias.name] = f"{stmt.module}.{alias.name}"
-    return names
-
-
 def _qualified(node: ast.AST, imports: dict[str, str]) -> str:
     root, dot, rest = ast.unparse(node).partition(".")
     return imports.get(root, root) + dot + rest
@@ -534,30 +521,69 @@ def _import_roots(node: ast.AST, imports: dict[str, str]) -> set[str]:
         return {alias.name.partition(".")[0] for alias in node.names}
     if isinstance(node, ast.ImportFrom):
         return {"" if node.level else (node.module or "").partition(".")[0]}
-    if (
-        isinstance(node, ast.Call)
-        and node.args
-        and isinstance(node.args[0], ast.Constant)
-        and _qualified(node.func, imports) in {"__import__", "importlib.import_module", "import_module"}
-    ):
-        return {str(node.args[0].value).partition(".")[0]}
+    if isinstance(node, ast.Call) and _qualified(node.func, imports) in {
+        "__import__",
+        "builtins.__import__",
+        "importlib.import_module",
+        "import_module",
+    }:
+        name = (
+            node.args[0]
+            if node.args
+            else next((kw.value for kw in node.keywords if kw.arg == "name"), None)
+        )
+        if isinstance(name, ast.Constant) and isinstance(name.value, str):
+            return {name.value.partition(".")[0]}
     return set()
 
 
-def _runtime_nodes(node: ast.AST, postponed: bool, imports: dict[str, str]) -> Iterator[ast.AST]:
-    yield node
-    # Annotations may be deferred, but defaults, bases and assignment values still run.
+def _scoped_nodes(
+    node: ast.AST,
+    postponed: bool,
+    imports: dict[str, str],
+    runtime: bool = True,
+    enclosing: dict[str, str] | None = None,
+) -> Iterator[tuple[ast.AST, dict[str, str], bool]]:
+    """Resolve imports in statement order, keeping type-only and nested bindings local."""
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            root = alias.name.partition(".")[0]
+            imports[alias.asname or root] = alias.name if alias.asname else root
+    elif isinstance(node, ast.ImportFrom):
+        for alias in node.names:
+            imports[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+    yield node, imports, runtime
     if isinstance(node, ast.If) and _qualified(node.test, imports) in {
         "TYPE_CHECKING",
         "typing.TYPE_CHECKING",
     }:
+        type_imports = imports.copy()
+        for statement in node.body:
+            yield from _scoped_nodes(statement, postponed, type_imports, False, enclosing)
         for statement in node.orelse:
-            yield from _runtime_nodes(statement, postponed, imports)
+            yield from _scoped_nodes(statement, postponed, imports, runtime, enclosing)
         return
+
+    # Method bodies inherit the enclosing lexical scope, not the class namespace.
+    local, outer = imports, enclosing
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        lexical = imports if enclosing is None else enclosing
+        local = lexical.copy()
+        outer = lexical if isinstance(node, ast.ClassDef) else None
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for arg in ast.iter_child_nodes(node.args):
+                if isinstance(arg, ast.arg):
+                    local.pop(arg.arg, None)
     for child in ast.iter_child_nodes(node):
-        if postponed and child in (getattr(node, "annotation", None), getattr(node, "returns", None)):
-            continue
-        yield from _runtime_nodes(child, postponed, imports)
+        if isinstance(child, ast.stmt):
+            yield from _scoped_nodes(child, postponed, local, runtime, outer)
+        else:
+            # Defaults, decorators and bases still run when annotations are deferred.
+            deferred = postponed and child in (
+                getattr(node, "annotation", None),
+                getattr(node, "returns", None),
+            )
+            yield from _scoped_nodes(child, postponed, imports, runtime and not deferred, enclosing)
 
 
 def _legacy_or_operand(node: ast.expr) -> bool:
@@ -593,10 +619,7 @@ def _incompatible(node: ast.AST, imports: dict[str, str]) -> bool:
             invalid = {"zip": "strict", "NamedTemporaryFile": "delete_on_close"}
             bad_arg = invalid.get(_qualified(func, imports).rpartition(".")[-1])
             return bad_arg is not None and any(k.arg == bad_arg for k in keywords)
-    return bool(
-        _import_roots(node, imports)
-        & {"graphlib", "zoneinfo", "tomllib", "annotationlib", "compression"}
-    )
+    return False
 
 
 def _check_python38(name: str, source: str) -> None:
@@ -607,16 +630,19 @@ def _check_python38(name: str, source: str) -> None:
         and any(alias.name == "annotations" for alias in stmt.names)
         for stmt in tree.body
     )
-    imports = _import_names(tree)
-    if name == "node_agent.py":
+    errors = []
+    for node, imports, runtime in _scoped_nodes(tree, postponed, {}):
+        if not isinstance(node, (ast.stmt, ast.expr)):
+            continue
+        roots = _import_roots(node, imports)
         # The file ships alone. Even type-only project imports violate this contract.
-        for node in ast.walk(tree):
-            assert not _import_roots(node, imports) & {"", "ml_orch_v2"}, ast.unparse(node)
-    errors = [
-        f"{name}:{node.lineno} {ast.unparse(node)}"
-        for node in _runtime_nodes(tree, postponed, imports)
-        if isinstance(node, (ast.stmt, ast.expr)) and _incompatible(node, imports)
-    ]
+        if name == "node_agent.py":
+            assert not roots & {"", "ml_orch_v2"}, ast.unparse(node)
+        if runtime and (
+            roots & {"graphlib", "zoneinfo", "tomllib", "annotationlib", "compression"}
+            or _incompatible(node, imports)
+        ):
+            errors.append(f"{name}:{node.lineno} {ast.unparse(node)}")
     assert not errors, "\n".join(errors)
 
 
@@ -676,6 +702,14 @@ def test_slurm_python38(tmp_path: Path) -> None:
         "from __future__ import annotations\nAlias = int | str",
         "from __future__ import annotations\ndef f(x: int = dict[str, int]()): pass",
         "from collections import deque as Queue\nAlias = Queue[int]",
+        "from collections import deque as Q\nif TYPE_CHECKING:\n    from typing import Deque as Q\nQ[int]",
+        "from collections import deque as Q\nQ[int]\nfrom typing import Deque as Q",
+        "from collections import deque as Q\ndef f():\n    from typing import Deque as Q\nQ[int]",
+        "from collections import deque as Q\nclass C:\n    from typing import Deque as Q\nQ[int]",
+        (
+            "from collections import deque as Q\nclass C:\n    from typing import Deque as Q\n"
+            "    def f(self): return Q[int]"
+        ),
         "if TYPE_CHECKING:\n    pass\nelse:\n    Alias = tuple[str]",
         "x.removeprefix('a')",
         "x.removesuffix('b')",
@@ -695,6 +729,12 @@ def test_slurm_python38(tmp_path: Path) -> None:
         "from tempfile import NamedTemporaryFile as Temp\nTemp(delete_on_close=False)",
         "import tempfile as t\nt.NamedTemporaryFile(delete_on_close=False)",
         "import importlib as lib\nlib.import_module('zoneinfo')",
+        "from importlib import import_module as load\nload('zoneinfo', package=None)",
+        "import importlib as lib\nlib.import_module(name='zoneinfo', package=None)",
+        "import builtins as b\nb.__import__(name='tomllib')",
+        "from builtins import __import__ as imp\nimp('ml_orch_v2')",
+        "from builtins import __import__ as imp\nimp(name='ml_orch_v2.types')",
+        "if TYPE_CHECKING:\n    from builtins import __import__ as imp\n    imp('ml_orch_v2')",
         "from importlib import import_module as load\nload('ml_orch_v2')",
         "import ml_orch_v2.types as types",
         "if TYPE_CHECKING:\n    from ml_orch_v2 import types",
@@ -712,10 +752,20 @@ def test_python38_syntax_and_deferred_types() -> None:
     _check_python38(
         "probe",
         """from __future__ import annotations
-from typing import TYPE_CHECKING, Mapping
+from typing import TYPE_CHECKING, Mapping, Deque as Q
 OldAlias = Mapping[str, int]
 if TYPE_CHECKING:
+    from collections import deque as Q
+    import zoneinfo
     Alias = dict[str, int]
+Queue = Q[str]
+def local():
+    from collections import deque as Q
+    return Q()
+Queue2 = Q[str]
+from collections import deque as QueueType
+def takes_queue(QueueType):
+    return QueueType[str]
 def f(x: str | None) -> list[str]:
     flags: int = 1 | 2
     return list({x} | {'a'})

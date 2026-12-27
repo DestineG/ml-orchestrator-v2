@@ -9,6 +9,7 @@ import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -910,6 +911,22 @@ class AutoDLAdapter(DetachedLease):
             (slot / "uncertain").touch()
             raise BootstrapFailed(redact(getattr(exc, "detail", "") or str(exc))[:512]) from exc
 
+    def _bootstrap_cancelled(self, slot: Path, fence: str, deadline: float) -> bool:
+        """Revalidate the claim even for storage plans that need no tunnel."""
+        d = slot.parent
+        try:
+            return (
+                transport_cancelled()
+                or (d / "release").exists()
+                or (slot / "aborted").exists()
+                or (slot / "task").read_text(encoding="utf-8") != fence
+                # slots() excludes released devices and selects the latest generation.
+                or slots(self.root, d.name) != [slot]
+                or time.time() >= deadline
+            )
+        except (OSError, ValueError):
+            return True
+
     def _bootstrap_tunnel(
         self, slot: Path, spec: EnsureSpec, host: str, port: int, deadline: float
     ) -> None:
@@ -917,34 +934,17 @@ class AutoDLAdapter(DetachedLease):
         if not endpoints:
             return
         d = slot.parent
-
-        def cancelled() -> bool:
-            try:
-                return (
-                    (slot / "aborted").exists()
-                    or (slot / "task").read_text(encoding="utf-8") != spec.fence
-                    or (d / str(int(slot.name) + 1)).exists()
-                )
-            except OSError:
-                return True
-
+        cancelled = partial(self._bootstrap_cancelled, slot, spec.fence, deadline)
         for attempt in range(2):
+            if cancelled():
+                raise OSError("AutoDL tunnel cancelled")
             try:
                 self._ensure_tunnel(d, host, port, endpoints, deadline=deadline, cancelled=cancelled)
                 return
-            except OSError as exc:
-                if (
-                    not attempt
-                    and time.time() + 5 < deadline
-                    and not (d / "release").exists()
-                    and not (d / "released").exists()
-                    and not transport_cancelled()
-                    and not cancelled()
-                ):
-                    time.sleep(2.0)
-                    continue
-                (slot / "uncertain").touch()
-                raise BootstrapFailed(redact(f"SSH reverse tunnel failed: {exc}")[:512]) from exc
+            except OSError:
+                if attempt or time.time() + 5 >= deadline or cancelled():
+                    raise
+                time.sleep(2.0)
 
     def _bootstrap(
         self,
@@ -956,39 +956,41 @@ class AutoDLAdapter(DetachedLease):
         create_by: float,
         stop_by: float,
     ) -> None:
-        d = slot.parent
-        if (
-            spec.bind_access is not None
-            and not (slot.parent / "release").exists()
-            and time.time() < stop_by
-        ):
-            try:
+        deadline = min(create_by, stop_by)
+        cancelled = partial(self._bootstrap_cancelled, slot, spec.fence, deadline)
+        step = "storage binding"
+        try:
+            if spec.bind_access is not None:
+                if cancelled():
+                    raise OSError("AutoDL binding cancelled")
                 spec = replace(spec, access_plan=spec.bind_access(), bind_access=None)
-            except Exception as exc:
-                (slot / "uncertain").touch()
-                raise BootstrapFailed(
-                    redact(f"lazy bind failed: {type(exc).__name__}: {exc}")[:512]
-                ) from exc
-        self._bootstrap_tunnel(slot, spec, host, port, min(create_by, stop_by))
-        if not (d / "release").exists() and time.time() < stop_by:
+            step = "reverse tunnel"
+            self._bootstrap_tunnel(slot, spec, host, port, deadline)
+            step = "bootstrap preflight"
+            if cancelled():
+                raise OSError("AutoDL bootstrap cancelled")
+        except Exception as exc:  # noqa: BLE001 - callbacks and storage URLs can contain credentials
+            (slot / "uncertain").touch()
+            raise BootstrapFailed(f"AutoDL {step} failed ({type(exc).__name__})") from None
+
+        try:
+            # DetachedLease owns bounded SSH retries. Only reconcile a lost acknowledgement.
+            self.start(slot, spec, stop_by, create_by=create_by, cancelled=cancelled)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            detail = redact(f"{type(exc).__name__}: {exc}")[:512]
+            (slot / "uncertain").touch()
             try:
-                # DetachedLease owns bounded SSH retries. Only reconcile a lost acknowledgement.
-                self.start(slot, spec, stop_by, create_by=create_by)
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-                detail = redact(f"{type(exc).__name__}: {exc}")[:512]
-                (slot / "uncertain").touch()
-                try:
-                    state = self.state(slot)
-                except (OSError, subprocess.SubprocessError):
-                    raise PendingVerify(instance_uuid, detail=detail) from exc
-                if state not in ("running", "finished"):
-                    raise BootstrapFailed(detail) from exc
+                state = self.state(slot)
+            except (OSError, subprocess.SubprocessError):
+                raise PendingVerify(instance_uuid, detail=detail) from exc
+            if state not in ("running", "finished"):
+                raise BootstrapFailed(detail) from exc
         with slot_lock(slot.parent):
             if (slot.parent / "release").exists():
                 return
-            if time.time() >= stop_by:
+            if self._bootstrap_cancelled(slot, spec.fence, stop_by):
                 (slot / "uncertain").touch()
-                raise BootstrapFailed("lease expired during bootstrap")
+                raise BootstrapFailed("lease cancelled or expired during bootstrap")
             mark(slot, instance_uuid)
 
     def health_check(

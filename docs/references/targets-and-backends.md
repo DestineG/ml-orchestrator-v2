@@ -67,7 +67,7 @@ Use `[ssh]` for a single target named `ssh` or `[compute.<name>]` with `type = "
 | Lifecycle | Target | What happens at release |
 |---|---|---|
 | `free_attached` | Always-on SSH host with `billing_unit = "NONE"` and `rate_per_hour = 0` | Clean up only the lease's processes and files. Leave the host running. |
-| `paid_attached` | SSH with managed shutdown or a pinned AutoDL instance | Clean up the lease and stop the host. |
+| `paid_attached` | SSH with managed shutdown or a pinned AutoDL instance | Attempt remote cleanup and confirm shutdown. The disk is retained. |
 | `paid_attached` | Externally managed SSH with explicit `release_mode = "cleanup"` | Release the slot only. Host billing can continue. |
 | `paid_ephemeral` | AutoDL without a pinned instance | Destroy the instance by default. Choose `release_mode = "stop"` to retain its disk. |
 
@@ -127,6 +127,10 @@ Make start and stop commands safe to repeat. A stale `stopped` report may preced
 
 **Release.** With a `stop_command`, `auto` selects managed shutdown. Without power commands, a billed target requires explicit `release_mode = "cleanup"`. This mode cleans up the lease and returns its GPU slot. **The host remains running and charges can continue.** Arrange external shutdown and verify billing with the provider.
 
+**Shutdown and retained files.** On managed-shutdown SSH and pinned AutoDL, the controller attempts remote process, sandbox and input cache cleanup before shutdown. This cleanup is best-effort. A failed SSH cleanup does not delay the stop request. For a known running SSH host, the controller checks for `stopped` when a `status_command` is configured. Otherwise it requires a successful stop command. AutoDL verifies the stopped state by UUID.
+
+After shutdown is confirmed and local tunnels have been retired, `device_released=true` can coexist with a `release_unconfirmed` event warning that remote cleanup failed. Read the warning for that lease. Code, inputs, checkpoints and outputs can remain on the retained disk. Inspect the lease directory and clear any residue before transferring the machine. If shutdown or tunnel termination is still uncertain, `device_released` stays false. Check provider inventory and continue reconciliation.
+
 **Balance.** Use `balance_command` to report a finite live balance in the billing unit. The cache lasts 20 seconds by default. Set `usage_cache_ttl_s = 0` to disable it. A failed command or invalid value blocks admission when the Grant sets `min_balance`. Without a command, `account_balance` is an opening estimate for this state database. Admission subtracts all settled charges and outstanding reservations for the wallet across Grants, including after restart. Use live reporting for top-ups or spending outside the controller.
 
 **Loopback storage.** Set `reverse_tunnel = true` to forward explicitly ported IPv4 and IPv6 loopback endpoints in HTTP(S) storage and presigned URLs. The controller records addresses and ports without query parameters. This adds `ssh_tunnel` to the default network zones. If you supply `network_zones` yourself, include `ssh_tunnel` and use `reachable_from = ["ssh_tunnel"]` on the controller's HTTP storage. Forwarding defaults to off.
@@ -170,7 +174,7 @@ release_mode = "stop"
 
 The default for pinned targets is `"stop"` and `"release"` is rejected. Each UUID can belong to only one target in a registry. Other AutoDL targets automatically exclude those UUIDs from inventory adoption. Use `ignore_instance_uuids` to exclude additional machines.
 
-The adapter claims exclusive local ownership, queries the specified instance and calls `POST /api/v1/dev/instance/pro/power_on` with `payload="gpu"` when stopped. An already running GPU instance can be adopted. A running CPU-only instance is busy. A lost power-on response requires verification. On release, the adapter cleans the training processes and sandbox and confirms shutdown before relinquishing ownership. Stopped disks are retained. Check storage charges separately.
+The adapter claims exclusive local ownership, queries the specified instance and calls `POST /api/v1/dev/instance/pro/power_on` with `payload="gpu"` when stopped. An already running GPU instance can be adopted. A running CPU-only instance is busy. A lost power-on response requires verification. On release, the adapter confirms shutdown before relinquishing ownership. Remote cleanup is best-effort. Check the retained disk for leftover sandbox and cache files and verify storage charges separately.
 
 **Shared inputs.** For repeated runs in one center, provision a versioned, read-only dataset once under `/autodl-fs/data/<version>`. Verify that each selected instance sees the same mount and manifest. Pass that worker path directly to the trainer for a pre-provisioned dataset. This bypasses controller sealing, so record the manifest digest in your experiment. To use `input_roots` instead, provide a storage service visible to both controller and worker. A shared POSIX target requires the same paths, a matching `volume_id` in `mounted_volumes` and a common network zone. Keep writable scratch on `/root/autodl-tmp` and publish results through `ML_OUTPUT_DIR`.
 

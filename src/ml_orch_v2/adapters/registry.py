@@ -1,5 +1,6 @@
 """Read optional per-state-directory targets. Importing never contacts a provider."""
 
+import getopt
 import hashlib
 import ipaddress
 import tomllib
@@ -71,48 +72,58 @@ def targets(
         if kind not in kinds or (name == "local" and kind != "local"):
             raise ValueError(f"unknown target type {kind}")
         slot = root / component(name)
-        if kind == "local":
-            result[name] = LocalProcessCompute(slot, provider_id=name, **params)
-        elif kind == "ssh":
-            _resolve_target_paths(params, state_root, "SSH", "ssh_identity")
-            result[name] = SSHAdapter(root=slot, provider_id=name, **params)
-        elif kind == "slurm":
-            result[name] = SlurmAdapter(root=slot, provider_id=name, **params)
-        elif kind == "autodl":
-            _resolve_target_paths(params, state_root, "AutoDL", "token_file", "ssh_identity")
-            result[name] = AutoDLAdapter(root=slot, provider_id=name, **params)
-        else:
-            result[name] = ColabAdapter(root=slot, provider_id=name, **params)
+        match kind:
+            case "local":
+                result[name] = LocalProcessCompute(slot, provider_id=name, **params)
+            case "ssh":
+                _resolve_target_paths(params, state_root, "SSH", "ssh_identity")
+                result[name] = SSHAdapter(root=slot, provider_id=name, **params)
+            case "slurm":
+                result[name] = SlurmAdapter(root=slot, provider_id=name, **params)
+            case "autodl":
+                _resolve_target_paths(params, state_root, "AutoDL", "token_file", "ssh_identity")
+                result[name] = AutoDLAdapter(root=slot, provider_id=name, **params)
+            case "colab":
+                result[name] = ColabAdapter(root=slot, provider_id=name, **params)
     protect_pinned_instances(result, autodl_root=root / "autodl")
     return result
 
 
 def _ssh_endpoint(target: SSHAdapter) -> tuple[str, int]:
     """Compare endpoints without resolving aliases or contacting an SSH client."""
-    host = target.host.rsplit("@", 1)[-1]
-    port = target.port
-    # Preserve the legacy ssh_args forms of the explicit port and HostName settings.
-    args = iter(target.ssh[1:])
-    for arg in args:
-        if arg.startswith("-p"):
-            port = int(arg[2:] or next(args, ""))
-            continue
-        if not arg.startswith("-o"):
-            continue
-        option = arg[2:] or next(args, "")
-        fields = option.replace("=", " ", 1).split(maxsplit=1)
-        if len(fields) == 2 and fields[0].casefold() == "port":
-            port = int(fields[1])
-        elif len(fields) == 2 and fields[0].casefold() == "hostname":
-            host = fields[1]
+    # Keep clustered switches (-vp2203) and arguments that look like switches
+    # (-i -p2222) in their correct positions.
+    flags = "1246AaCfGgKkMNnqsTtVvXxYy"
+    values = "B:b:c:D:E:e:F:I:i:J:L:l:m:O:o:P:p:Q:R:S:W:w:"
+    try:
+        options, positional = getopt.getopt(target.ssh[1:], flags + values)
+    except getopt.GetoptError:
+        raise ValueError("invalid SSH arguments") from None
+    if positional:
+        raise ValueError("unexpected SSH destination in ssh_args")
+    # Match OpenSSH's first value wins rule. The generated -p for target.port
+    # follows ssh_args, which can already have supplied either option.
+    settings: dict[str, str] = {}
+    for key, value in options:
+        if key == "-p":
+            settings.setdefault("port", value)
+        elif key == "-o":
+            fields = value.replace("=", " ", 1).split(maxsplit=1)
+            if len(fields) == 2:
+                settings.setdefault(fields[0].casefold(), fields[1].strip().strip('"'))
+    host = settings.get("hostname", target.host.rsplit("@", 1)[-1])
     host = host.casefold().rstrip(".").removeprefix("[").removesuffix("]")
     try:
         host = str(ipaddress.ip_address(host))
     except ValueError:
         pass
-    if port is not None and not 1 <= port <= 65535:
+    try:
+        port = int(settings.get("port", "22"))
+    except ValueError:
+        raise ValueError("invalid SSH port") from None
+    if not 1 <= port <= 65535:
         raise ValueError("invalid SSH port")
-    return host, port or 22
+    return host, port
 
 
 def _protect_ssh_hosts(compute: dict[str, ComputeAdapter]) -> None:

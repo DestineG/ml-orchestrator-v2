@@ -48,6 +48,13 @@ def balance_bound(prior: float | None, observed: float | None) -> float | None:
     return min(prior, observed)
 
 
+def with_inventory_balance(offer: Offer, balances: dict[Wallet, float | None]) -> Offer:
+    key = wallet(offer)
+    if key not in balances:
+        return offer
+    return replace(offer, account_balance=balance_bound(offer.account_balance, balances[key]))
+
+
 def _revision(conn: sqlite3.Connection, key: Wallet) -> int:
     if key[0] == "NONE":
         return 0
@@ -60,32 +67,55 @@ def _revision(conn: sqlite3.Connection, key: Wallet) -> int:
 
 
 def _requote(
-    provider: ComputeAdapter, needs: HardwareNeeds, offer: Offer, *, bypass: bool, extension: bool
+    compute: dict[str, ComputeAdapter],
+    needs: HardwareNeeds,
+    offer: Offer,
+    *,
+    bypass: bool,
+    extension: bool,
 ) -> Offer:
-    fetch = getattr(provider, "fresh_offers", provider.offers) if bypass else provider.offers
-    for fresh in fetch(needs):
-        if (
-            fresh.provider_id == offer.provider_id
-            and fresh.hardware == offer.hardware
-            and fresh.billing_unit == offer.billing_unit
-            and fresh.billing_account_id == offer.billing_account_id
-        ):
-            if extension:
-                # The lease keeps its contracted rate.
-                return replace(
-                    offer,
-                    account_balance=fresh.account_balance,
-                    balance_refreshable=fresh.balance_refreshable,
-                    wallet_opening_balance=None,
-                )
-            # Never raise a lower bound from a sibling target or warm inspection.
-            return replace(
-                offer,
-                account_balance=balance_bound(offer.account_balance, fresh.account_balance),
-                rate_per_hour=fresh.rate_per_hour,
-                balance_refreshable=fresh.balance_refreshable,
+    """Rebuild the wallet from the selected target and every live contributor."""
+    selected = None
+    live: list[float | None] = []
+    for name in dict.fromkeys((offer.provider_id, *offer.wallet_live_providers)):
+        provider = compute.get(name)
+        if provider is None:
+            raise CapacityUnavailable("wallet provider unavailable")
+        fetch = getattr(provider, "fresh_offers", provider.offers) if bypass else provider.offers
+        matches = [o for o in fetch(needs) if o.provider_id == name and wallet(o) == wallet(offer)]
+        if name == offer.provider_id:
+            selected = next(
+                (
+                    o
+                    for o in matches
+                    if o.hardware == offer.hardware and o.billing_account_id == offer.billing_account_id
+                ),
+                None,
             )
-    raise CapacityUnavailable("assigned offer unavailable" if extension else "offer withdrawn")
+        observations = [o.account_balance for o in matches if o.balance_refreshable]
+        if not observations and name in offer.wallet_live_providers:
+            raise CapacityUnavailable("wallet quote withdrawn")
+        live.extend(observations)
+    if selected is None:
+        raise CapacityUnavailable("assigned offer unavailable" if extension else "offer withdrawn")
+    opening = offer.wallet_opening_balance
+    balance = selected.account_balance
+    if opening is not None:
+        balance = balance_bound(balance, opening)
+    if not selected.balance_refreshable:
+        opening = balance
+    for observed in live:
+        balance = balance_bound(balance, observed)
+    if not extension and offer.account_balance is None:
+        # A missing static estimate from a filtered sibling cannot be refreshed.
+        balance = None
+    return replace(
+        offer,
+        account_balance=balance,
+        wallet_opening_balance=opening,
+        rate_per_hour=offer.rate_per_hour if extension else selected.rate_per_hour,
+        balance_refreshable=selected.balance_refreshable,
+    )
 
 
 class WalletQuotes:
@@ -116,6 +146,28 @@ class WalletQuotes:
             self._observe(key, revision)
         return revisions
 
+    def catalog(
+        self,
+        provider: ComputeAdapter,
+        needs: HardwareNeeds,
+        revisions: dict[Wallet, int],
+        eligible: Callable[[Offer], bool],
+    ) -> list[Offer]:
+        # Check each source before merging. A static target may be selected even
+        # when the only live quote came from an ineligible hardware model.
+        if isinstance(provider, AutoDLAdapter):
+            offers = provider.offers(needs, eligible=eligible)
+        else:
+            offers = provider.offers(needs)
+        if any(self._stale_cache(provider, o, revisions.get(wallet(o), 0)) for o in offers):
+            if isinstance(provider, AutoDLAdapter):
+                return provider.fresh_offers(needs, eligible=eligible)
+            fresh: Callable[[HardwareNeeds], list[Offer]] = getattr(
+                provider, "fresh_offers", provider.offers
+            )
+            return fresh(needs)
+        return offers
+
     def _stale_cache(self, provider: ComputeAdapter, offer: Offer, revision: int) -> bool:
         if not offer.balance_refreshable or not revision or not hasattr(provider, "fresh_offers"):
             return False
@@ -126,10 +178,14 @@ class WalletQuotes:
             return True
         return balance_bound(offer.account_balance, cached[0]) != offer.account_balance
 
+    @staticmethod
+    def current(conn: sqlite3.Connection, offers: list[Offer], revisions: dict[Wallet, int]) -> bool:
+        return all(_revision(conn, key) == revisions.get(key, 0) for key in {wallet(o) for o in offers})
+
     @contextmanager
     def transaction(
         self,
-        provider: ComputeAdapter,
+        compute: dict[str, ComputeAdapter],
         needs: HardwareNeeds,
         offer: Offer,
         *,
@@ -145,14 +201,11 @@ class WalletQuotes:
             with closing(self.db.connect()) as conn:
                 current = _revision(conn, key)
             self._observe(key, current)
-            refresh = fallback and current != revision
-            if not refresh:
-                quote = _requote(provider, needs, offer, bypass=False, extension=extension)
             revision = current
-        refresh = refresh or self._stale_cache(provider, quote, revision)
+            quote = _requote(compute, needs, offer, bypass=bool(current), extension=extension)
         for _ in range(3):
             if refresh:
-                quote = _requote(provider, needs, offer, bypass=True, extension=extension)
+                quote = _requote(compute, needs, offer, bypass=True, extension=extension)
             with self.db.transaction() as conn:
                 current = _revision(conn, key)
                 if current == revision:
@@ -256,7 +309,9 @@ def offers_for(
     prefer: str | None,
     sources: tuple[StorageService, ...],
     warm: bool,
-    task: TaskSpec | None = None,
+    task: TaskSpec | None,
+    quotes: WalletQuotes,
+    revisions: dict[Wallet, int],
 ) -> list[Offer]:
     limits = policy(grant)
     if prefer is None:
@@ -300,40 +355,46 @@ def offers_for(
     offers: list[Offer] = []
     wallet_bounds: dict[Wallet, float | None] = {}
     openings: dict[Wallet, float] = {}
+    live_sources: dict[Wallet, set[str]] = {}
     for provider in providers:
         adapter = compute[provider]
-        if isinstance(adapter, AutoDLAdapter):
-            raw_choices = adapter.offers(needs, eligible=partial(eligible, provider))
-            choices = raw_choices
-        else:
-            raw_choices = adapter.offers(needs)
-            choices = [o for o in raw_choices if eligible(provider, o)]
+        raw_choices = quotes.catalog(adapter, needs, revisions, partial(eligible, provider))
+        choices = (
+            raw_choices
+            if isinstance(adapter, AutoDLAdapter)
+            else [o for o in raw_choices if eligible(provider, o)]
+        )
         for o in raw_choices:
             key = wallet(o)
             prior = wallet_bounds.get(key, o.account_balance)
             wallet_bounds[key] = balance_bound(prior, o.account_balance)
-            if not o.balance_refreshable and o.account_balance is not None:
+            if o.balance_refreshable and o.billing_unit != "NONE":
+                live_sources.setdefault(key, set()).add(provider)
+            elif not o.balance_refreshable and o.account_balance is not None:
                 openings[key] = min(openings.get(key, math.inf), o.account_balance)
         offers.extend(ranked(o, needs) for o in choices)
     offers = [
         replace(
-            o, account_balance=wallet_bounds[wallet(o)], wallet_opening_balance=openings.get(wallet(o))
+            o,
+            account_balance=wallet_bounds[wallet(o)],
+            wallet_opening_balance=openings.get(wallet(o)),
+            wallet_live_providers=tuple(sorted(live_sources.get(wallet(o), ()))),
         )
         for o in offers
     ]
     if not offers and image_error:
         raise image_error
     offers.sort(key=lambda o: (prefs.index(o.hardware) if prefs else 0, -o.speed_rank))
-    if prefer == "cost":
-        # Keep incomparable billing units in their original positions.
-        groups = {
-            unit: iter(
-                sorted((o for o in offers if o.billing_unit == unit), key=lambda o: o.rate_per_hour)
-            )
-            for unit in {o.billing_unit for o in offers}
-        }
-        offers = [next(groups[o.billing_unit]) for o in offers]
-    return offers
+    return _by_cost(offers) if prefer == "cost" else offers
+
+
+def _by_cost(offers: list[Offer]) -> list[Offer]:
+    # Keep incomparable billing units in their original positions.
+    groups = {
+        unit: iter(sorted((o for o in offers if o.billing_unit == unit), key=lambda o: o.rate_per_hour))
+        for unit in {o.billing_unit for o in offers}
+    }
+    return [next(groups[o.billing_unit]) for o in offers]
 
 
 def reused(o: Offer, spec: TaskSpec) -> Offer:
@@ -382,6 +443,19 @@ def warm_matches(
     )
 
 
+def warm_delta(grant: sqlite3.Row, lease: sqlite3.Row, target: float, can_extend: bool) -> float | None:
+    """Return the additional billable seconds, or None if extension is forbidden."""
+    if target <= lease["stop_by"]:
+        return 0.0
+    if not can_extend or (grant["expires_at"] is not None and target > grant["expires_at"]):
+        return None
+    try:
+        policy(grant).check_duration(target - lease["created_at"])
+    except OrchError:
+        return None
+    return float(target - lease["stop_by"])
+
+
 def admissible(
     c: sqlite3.Connection,
     live: sqlite3.Row,
@@ -419,17 +493,11 @@ def admissible(
                 ).fetchone()
                 if not warm_row:
                     continue
-                delta = max(0.0, (now + spec.duration_s) - warm_row["stop_by"])
-                if delta > 0:
-                    if not can_ext or (
-                        live["expires_at"] is not None
-                        and warm_row["stop_by"] + delta > live["expires_at"]
-                    ):
-                        continue
-                    try:
-                        policy(live).check_duration(warm_row["stop_by"] + delta - warm_row["created_at"])
-                    except OrchError:
-                        continue
+                offer = replace(offer, rate_per_hour=warm_row["rate_per_hour"])
+                extra = warm_delta(live, warm_row, now + spec.duration_s, can_ext)
+                if extra is None:
+                    continue
+                delta = extra
             admit(c, live, offer, delta, now=clock())
         except BudgetExceeded as exc:
             rejected = exc

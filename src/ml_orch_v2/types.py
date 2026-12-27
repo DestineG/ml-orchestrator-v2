@@ -510,6 +510,8 @@ class Offer:
     balance_refreshable: bool = True
     # Preserve the opening estimate separately when merging live sibling quotes.
     wallet_opening_balance: float | None = None
+    # Include live targets even when their hardware was filtered out.
+    wallet_live_providers: tuple[str, ...] = ()
 
     @property
     def lifecycle(self) -> LifecycleMode:

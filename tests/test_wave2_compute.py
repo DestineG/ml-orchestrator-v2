@@ -156,6 +156,7 @@ def test_bootstrap_reconciles_once_without_restarting(
     monkeypatch.setattr(adapter, "start", start)
     monkeypatch.setattr(adapter, "state", status)
     spec = EnsureSpec(Offer("autodl", "4090D", 60, 50), TaskSpec(("train",)), "d:1:t")
+    (slot / "task").write_text(spec.fence)
     args = slot, spec, "actual", "example.org", 22, time.time() + 60, time.time() + 120
     if state == "running":
         adapter._bootstrap(*args)

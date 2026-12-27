@@ -35,6 +35,7 @@ from .types import (
     HardwareIneligible,
     HardwareNeeds,
     IdempotencyConflict,
+    InspectResult,
     Json,
     Offer,
     OrchError,
@@ -79,6 +80,62 @@ def retry_root(
     return root
 
 
+def _check_fallback(grant: Json, needs: HardwareNeeds) -> None:
+    if not needs.fallback_stages:
+        return
+    limits = policy(grant)
+    allowed = json.loads(grant["allowed_compute_json"])
+    for stage in needs.fallback_stages:
+        for hw in stage.preferences:
+            if not any(limits.permits(pid, hw) for pid in allowed):
+                raise OrchError(f"fallback stage hardware not permitted by grant: {hw}")
+
+
+def _request_payload(spec: TaskSpec, reuse_device: str | None, parent: str | None) -> tuple[str, str]:
+    fields = asdict(spec)
+    raw = json.dumps(fields, sort_keys=True, allow_nan=False)
+    # Default controls must not invalidate request keys sealed by older masters.
+    for name in (
+        "input_stall_s",
+        "final_ckpt_grace_s",
+        "download_workers",
+        "retry_backoff_s",
+        "heartbeat_interval_s",
+        "checkpoint_keep",
+        "input_roots",
+        "prefer",
+        "reuse_policy",
+        "input_cache",
+        "input_cache_max_bytes",
+        "code_root",
+        "code_refs",
+        "acquire_timeout_s",
+        "auto_resume",
+        "auto_extend_s",
+        "auto_extend_max_s",
+        "auto_extend_lead_s",
+        "image_uuid",
+        "save_image_name",
+        "cuda_v_from",
+    ):
+        if fields[name] == getattr(TaskSpec, name):
+            del fields[name]
+    if isinstance(fields.get("needs"), dict) and not fields["needs"].get("fallback_stages"):
+        fields["needs"].pop("fallback_stages", None)
+    identity = json.dumps(fields, sort_keys=True)
+    digest = hashlib.sha256(json.dumps([identity, reuse_device, parent]).encode()).hexdigest()
+    return raw, digest
+
+
+def _observe_balance(
+    balances: dict[planning.Wallet, float | None], offer: Offer, balance: float | None
+) -> None:
+    # Targets sharing a wallet may have different cache ages. Call order
+    # cannot establish freshness, so keep the lower bound for this pass.
+    key = planning.wallet(offer)
+    balances[key] = _balance_bound(balances.get(key, balance), balance)
+
+
 @dataclass(slots=True)
 class _Round:
     """Admission history that must survive a rejected offer or a cold fallback."""
@@ -87,6 +144,7 @@ class _Round:
     reclaim: str | None
     busy: bool
     rejected: BudgetExceeded | None = None
+    inspected_balances: dict[planning.Wallet, float | None] = field(default_factory=dict)
     skipped_accounts: set[tuple[str, str]] = field(default_factory=set)
     preflighted_caps: set[ComputeCapabilities] = field(default_factory=set)
 
@@ -107,6 +165,7 @@ class _Device:
     gen: int
     stop: float
     deadline: float
+    offer: Offer
     rollback: _WarmRollback | None = None
 
 
@@ -131,12 +190,7 @@ class SchedulerMixin(MasterContext):
         limits = policy(grant)
         if spec.auto_resume != "off" and not limits.allow_auto_resume:
             raise OrchError("grant forbids auto_resume")
-        if spec.needs.fallback_stages:
-            allowed_compute = json.loads(grant["allowed_compute_json"])
-            for stage in spec.needs.fallback_stages:
-                for hw in stage.preferences:
-                    if not any(limits.permits(pid, hw) for pid in allowed_compute):
-                        raise OrchError(f"fallback stage hardware not permitted by grant: {hw}")
+        _check_fallback(grant, spec.needs)
         limits.check_duration(spec.duration_s)
         limits.check_window(spec.keep_warm_s)
         if reuse_device == "":
@@ -173,6 +227,7 @@ class SchedulerMixin(MasterContext):
         prefer: str | None,
         sources: tuple[StorageService, ...],
         warm: bool,
+        revisions: dict[planning.Wallet, int],
         task: TaskSpec | None = None,
         run: str | None = None,
     ) -> list[Offer]:
@@ -180,7 +235,9 @@ class SchedulerMixin(MasterContext):
         # Link provider calls before reservation, including an unavailable
         # wallet. A plan alone is not a provider probe or a task attempt.
         with self.diag.scope(run=run):
-            return planning.offers_for(self.compute, target, grant, needs, prefer, sources, warm, task)
+            return planning.offers_for(
+                self.compute, target, grant, needs, prefer, sources, warm, task, self._wallets, revisions
+            )
 
     def _sources(self, grant: Json, files: tuple[Json, ...]) -> tuple[StorageService, ...]:
         target, base = self.storage.locate(grant["managed_output_prefix"])
@@ -199,6 +256,79 @@ class SchedulerMixin(MasterContext):
                 preflight(items, namespace)
         return tuple(sources.values())
 
+    def _warm_inventory(
+        self, row: Json, offer: Offer, spec: TaskSpec, explicit: str | None
+    ) -> list[InspectResult]:
+        did, gen = row["device_lease_id"], row["generation"]
+        adapter = self.compute[offer.provider_id]
+        if isinstance(adapter, AutoDLAdapter):
+            try:
+                image = adapter.resolve_image(offer.hardware, spec)
+                adapter.warm_endpoint(did, gen, image.image_uuid)
+            except OrchError:
+                if explicit:
+                    raise
+                return []
+        else:
+            default = getattr(adapter, "image_uuid", "") or ""
+            previous = row["previous_image_uuid"] or default
+            if previous.strip() != (spec.image_uuid or default).strip():
+                if explicit:
+                    raise OrchError("warm device image_uuid mismatch")
+                return []
+        # Provider I/O precedes the transaction that fences this generation.
+        try:
+            with transport_guard(partial(self._cancelled, did, gen)):
+                return adapter.inspect(did)
+        except (OSError, subprocess.SubprocessError, OrchError):
+            return []
+
+    def _warm_ready(
+        self,
+        row: Json,
+        offer: Offer,
+        spec: TaskSpec,
+        explicit: str | None,
+        retire_lost: bool,
+        balances: dict[planning.Wallet, float | None],
+    ) -> bool:
+        did, gen = row["device_lease_id"], row["generation"]
+        adapter = self.compute[offer.provider_id]
+        for item in self._warm_inventory(row, offer, spec, explicit):
+            if (
+                item.device_lease_id != did
+                or item.generation not in (None, gen)
+                or item.backend_ref != row["backend_ref"]
+            ):
+                continue
+            # An expiring Colab snapshot can age out between the offer and inventory.
+            if item.balance is not None or (
+                isinstance(adapter, ColabAdapter) and adapter.usage_cache_ttl_s > 0
+            ):
+                _observe_balance(balances, offer, item.balance)
+            if item.state == "finished" or (
+                item.state == "unstarted" and gen >= 2 and row["handoff_until"]
+            ):
+                health = self._health(row)
+                if health.healthy:
+                    return True
+                if health.reason in ("PROBE_UNCERTAIN", "UNREACHABLE"):
+                    continue
+                reason = retirement(health)
+            elif item.state == "lost":
+                reason = "AGENT_LOST"
+            else:
+                continue
+            if retire_lost and (reason != "AGENT_LOST" or explicit or spec.reuse_policy == "prefer"):
+                try:
+                    self.release(did, reason, gen)
+                except StaleLease:
+                    pass
+                cache = getattr(adapter, "_balance_cache", None)
+                if isinstance(cache, tuple) and cache:
+                    _observe_balance(balances, offer, cache[0])
+        return False
+
     def _candidates(
         self,
         grant: Json,
@@ -206,20 +336,12 @@ class SchedulerMixin(MasterContext):
         offers: list[Offer],
         explicit: str | None = None,
         *,
-        retire_lost: bool = False,
-        reclaim: str | None = None,
+        state: _Round | None = None,
     ) -> list[Candidate]:
         result: list[Candidate] = []
-        balances: dict[planning.Wallet, float | None] = {}
-
-        def observe_balance(offer: Offer, balance: float | None) -> None:
-            # Targets sharing a wallet may have different cache ages. Call order
-            # cannot establish freshness, so keep the lower bound for this pass.
-            key = planning.wallet(offer)
-            balances[key] = _balance_bound(balances.get(key, balance), balance)
-
-        for offer in offers:
-            observe_balance(offer, offer.account_balance)
+        # Keep independent inventory evidence separate from replaceable catalog quotes.
+        balances = state.inspected_balances if state else {}
+        reclaim = state.reclaim if state else None
         if (explicit or spec.reuse_policy != "never") and policy(grant).allow_reuse:
             now = self.clock()
             grant_policy = policy(grant)
@@ -238,76 +360,18 @@ class SchedulerMixin(MasterContext):
                         offer, row, spec, grant, grant_policy, now, explicit, reclaim, self.compute
                     ):
                         continue
-                    did, gen = row["device_lease_id"], row["generation"]
-                    adapter = self.compute[offer.provider_id]
-                    if isinstance(adapter, AutoDLAdapter):
-                        try:
-                            image = adapter.resolve_image(offer.hardware, spec)
-                            adapter.warm_endpoint(did, gen, image.image_uuid)
-                        except OrchError:
-                            if explicit:
-                                raise
-                            continue
-                    else:
-                        default = getattr(adapter, "image_uuid", "") or ""
-                        previous = row["previous_image_uuid"] or default
-                        if previous.strip() != (spec.image_uuid or default).strip():
-                            if explicit:
-                                raise OrchError("warm device image_uuid mismatch")
-                            continue
-                    # Provider I/O stays outside the write transaction. Fence the
-                    # inspected generation again at the point of reservation.
-                    try:
-                        with transport_guard(partial(self._cancelled, did, gen)):
-                            inventory = self.compute[offer.provider_id].inspect(did)
-                    except (OSError, subprocess.SubprocessError, OrchError):
-                        continue
-                    for item in inventory:
-                        if (
-                            item.device_lease_id != did
-                            or item.generation not in (None, gen)
-                            or item.backend_ref != row["backend_ref"]
-                        ):
-                            continue
-                        # An expiring Colab snapshot can age out between the
-                        # offer and inventory. Do not revive it on fallback.
-                        if item.balance is not None or (
-                            isinstance(adapter, ColabAdapter) and adapter.usage_cache_ttl_s > 0
-                        ):
-                            observe_balance(offer, item.balance)
-                        if item.state == "finished" or (
-                            item.state == "unstarted" and gen >= 2 and row["handoff_until"]
-                        ):
-                            health = self._health(row)
-                            if health.healthy:
-                                result.append((planning.reused(offer, spec), did, gen))
-                                continue
-                            if health.reason in ("PROBE_UNCERTAIN", "UNREACHABLE"):
-                                continue
-                            reason = retirement(health)
-                        elif item.state == "lost":
-                            reason = "AGENT_LOST"
-                        else:
-                            continue
-                        if retire_lost and (
-                            reason != "AGENT_LOST" or explicit or spec.reuse_policy == "prefer"
-                        ):
-                            try:
-                                self.release(did, reason, gen)
-                            except StaleLease:
-                                pass
-                            cache = getattr(adapter, "_balance_cache", None)
-                            if isinstance(cache, tuple) and cache:
-                                observe_balance(offer, cache[0])
+                    if self._warm_ready(row, offer, spec, explicit, state is not None, balances):
+                        result.append(
+                            (planning.reused(offer, spec), row["device_lease_id"], row["generation"])
+                        )
         if explicit and not result:
             raise StaleLease()
         if not explicit and spec.reuse_policy != "require":
             result.extend((offer, None, None) for offer in offers)
-        # Apply the same bound to warm extensions and cold fallback.
-        for i, (candidate, device, generation) in enumerate(result):
-            key = planning.wallet(candidate)
-            result[i] = (replace(candidate, account_balance=balances[key]), device, generation)
-        return result
+        # Reservations apply these bounds after any required wallet refresh.
+        if state is not None:
+            return result
+        return [(planning.with_inventory_balance(o, balances), did, gen) for o, did, gen in result]
 
     @scoped
     def plan(
@@ -324,36 +388,28 @@ class SchedulerMixin(MasterContext):
             spec = needs
         if spec is None:
             hw_needs = needs if isinstance(needs, HardwareNeeds) else HardwareNeeds()
-            if hw_needs.fallback_stages:
-                limits = policy(grant)
-                allowed_compute = json.loads(grant["allowed_compute_json"])
-                for stage in hw_needs.fallback_stages:
-                    for hw in stage.preferences:
-                        if not any(limits.permits(pid, hw) for pid in allowed_compute):
-                            raise OrchError(f"fallback stage hardware not permitted by grant: {hw}")
-            return self._offers(
-                grant,
-                hw_needs,
-                prefer,
-                sources,
-                False,
+            _check_fallback(grant, hw_needs)
+        else:
+            spec = self._task(grant, spec)
+            hw_needs = spec.needs
+            prefer = prefer if prefer is not None else spec.prefer
+            sources = (*sources, *self._sources(grant, self.files(grant, spec)))
+        for _ in range(3):
+            revisions = self._wallets.snapshot()
+            offers = self._offers(
+                grant, hw_needs, prefer, sources, bool(spec and spec.keep_warm_s), revisions, spec
             )
-        spec = self._task(grant, spec)
-        files = self.files(grant, spec)
-        sources = (*sources, *self._sources(grant, files))
-        offers = self._offers(
-            grant,
-            spec.needs,
-            prefer if prefer is not None else spec.prefer,
-            sources,
-            spec.keep_warm_s > 0,
-            spec,
-        )
-        candidates = self._candidates(grant, spec, offers)
-        with closing(self.db.connect()) as c:
-            c.execute("BEGIN")
-            live = c.execute(GRANT, (grant_id,)).fetchone()
-            return planning.admissible(c, live, spec, candidates, self.compute, self.clock)
+            candidates = self._candidates(grant, spec, offers) if spec is not None else []
+            with closing(self.db.connect()) as c:
+                c.execute("BEGIN")
+                if not self._wallets.current(c, offers, revisions):
+                    # Close the stale snapshot before retrying provider I/O.
+                    continue
+                if spec is None:
+                    return offers
+                live = c.execute(GRANT, (grant_id,)).fetchone()
+                return planning.admissible(c, live, spec, candidates, self.compute, self.clock)
+        raise CapacityUnavailable("wallet changed repeatedly while checking the balance")
 
     _check_new = staticmethod(planning.check_new)
 
@@ -374,38 +430,7 @@ class SchedulerMixin(MasterContext):
             spec = replace(spec, reuse_policy=reuse_policy)
         grant = self.db.one(GRANT, grant_id)
         spec = self._task(grant, spec, reuse_device)
-        fields = asdict(spec)
-        raw = json.dumps(fields, sort_keys=True, allow_nan=False)
-        # Default controls must not invalidate request keys sealed by older masters.
-        for name in (
-            "input_stall_s",
-            "final_ckpt_grace_s",
-            "download_workers",
-            "retry_backoff_s",
-            "heartbeat_interval_s",
-            "checkpoint_keep",
-            "input_roots",
-            "prefer",
-            "reuse_policy",
-            "input_cache",
-            "input_cache_max_bytes",
-            "code_root",
-            "code_refs",
-            "acquire_timeout_s",
-            "auto_resume",
-            "auto_extend_s",
-            "auto_extend_max_s",
-            "auto_extend_lead_s",
-            "image_uuid",
-            "save_image_name",
-            "cuda_v_from",
-        ):
-            if fields[name] == getattr(TaskSpec, name):
-                del fields[name]
-        if isinstance(fields.get("needs"), dict) and not fields["needs"].get("fallback_stages"):
-            fields["needs"].pop("fallback_stages", None)
-        identity = json.dumps(fields, sort_keys=True)
-        digest = hashlib.sha256(json.dumps([identity, reuse_device, parent]).encode()).hexdigest()
+        raw, digest = _request_payload(spec, reuse_device, parent)
 
         # Replay needs neither mutable inputs nor a currently available provider.
         if request_key is not None:
@@ -530,6 +555,7 @@ class SchedulerMixin(MasterContext):
             spec.prefer,
             self._sources(grant, files),
             bool(reuse_device or spec.keep_warm_s),
+            wallet_revisions,
             spec_for_round,
             run,
         )
@@ -540,9 +566,7 @@ class SchedulerMixin(MasterContext):
         ):
             reclaim = self.db.one(TASK, parent)["device_lease_id"]
         state = _Round(wallet_revisions, reclaim, busy)
-        candidates = self._candidates(
-            grant, spec_for_round, offers, reuse_device, retire_lost=True, reclaim=reclaim
-        )
+        candidates = self._candidates(grant, spec_for_round, offers, reuse_device, state=state)
         if not reuse_device:
             self._order_round(q, grant, candidates)
         self._try_candidates(q, grant, files, spec, spec_for_round, candidates, state)
@@ -845,12 +869,13 @@ class SchedulerMixin(MasterContext):
         started = monotonic()
         tid = "t" + secrets.token_hex(10)
         with self._wallets.transaction(
-            self.compute[offer.provider_id],
+            self.compute,
             spec.needs,
             offer,
             snapshot=state.wallet_revisions,
             fallback=q["tried_json"] != "[]" and offer.billing_unit != "NONE",
-        ) as (c, offer):
+        ) as (c, quote):
+            offer = planning.with_inventory_balance(quote, state.inspected_balances)
             now = self.clock()
             acquisition.expire(c, now)
             live = c.execute(acquisition.RUN, (run,)).fetchone()
@@ -896,7 +921,7 @@ class SchedulerMixin(MasterContext):
         ids = {"run": run, "device": did, "generation": gen, "task": tid, "attempt": attempt}
         self.diag.emit("admit", duration_ms=round((monotonic() - started) * 1000), **ids)
         return _Reservation(
-            offer, did, gen, tid, slot.stop, slot.deadline, now, create_window, slot.rollback, ids
+            slot.offer, did, gen, tid, slot.stop, slot.deadline, now, create_window, slot.rollback, ids
         )
 
     def _reserve_warm(
@@ -936,18 +961,13 @@ class SchedulerMixin(MasterContext):
             or offer.billing_unit != original.billing_unit
         ):
             raise StaleLease()
-        delta = 0.0 if reuse_device or did == reclaim else max(0.0, stop - old["stop_by"])
-        if delta > 0:
-            if not can_extend_warm or (
-                g["expires_at"] is not None and old["stop_by"] + delta > g["expires_at"]
-            ):
-                return "skip"
-            try:
-                policy(g).check_duration(old["stop_by"] + delta - old["created_at"])
-            except OrchError:
-                return "skip"
+        target = old["stop_by"] if reuse_device or did == reclaim else stop
+        delta = planning.warm_delta(g, old, target, can_extend_warm)
+        if delta is None:
+            return "skip"
         try:
-            extra = admit(c, g, offer, delta, now=self.clock())
+            contracted = replace(offer, rate_per_hour=old["rate_per_hour"])
+            extra = admit(c, g, contracted, delta, now=self.clock())
         except BudgetExceeded as exc:
             if isinstance(exc, BalanceBelowFloor) and q["tried_json"] != "[]":
                 raise
@@ -980,7 +1000,7 @@ class SchedulerMixin(MasterContext):
                     json.dumps({"reason": "warm_handoff", "seconds": delta, "stop_by": stop}),
                 ),
             )
-        return _Device(did, gen, stop, deadline, warm_rollback)
+        return _Device(did, gen, stop, deadline, contracted, warm_rollback)
 
     def _reserve_cold(
         self,
@@ -1047,7 +1067,7 @@ class SchedulerMixin(MasterContext):
                 now,
             ),
         )
-        return _Device(did, gen, stop, deadline)
+        return _Device(did, gen, stop, deadline, offer)
 
     @staticmethod
     def _reserve_task(c: sqlite3.Connection, q: Json, slot: _Device, tid: str, now: float) -> int:
@@ -1297,6 +1317,53 @@ class SchedulerMixin(MasterContext):
         if stale:
             raise StaleLease()
 
+    def _extension_offer(self, lease: Json) -> Offer:
+        # Some adapters return their own hardware description on activation.
+        # The reservation retains the committed rate and contributing targets.
+        requested = Offer(**json.loads(lease["spec_requested_json"]))
+        current = replace(
+            Offer(**json.loads(lease["spec_actual_json"])),
+            rate_per_hour=lease["rate_per_hour"],
+            wallet_opening_balance=requested.wallet_opening_balance,
+            wallet_live_providers=requested.wallet_live_providers,
+        )
+        provider = self.compute[current.provider_id]
+        if not getattr(provider, "supports_extension", True):
+            raise OrchError("the provider cannot extend the assigned wall time")
+        return current
+
+    @staticmethod
+    def _extension_step(
+        c: sqlite3.Connection,
+        run: str,
+        d: sqlite3.Row,
+        g: sqlite3.Row,
+        seconds: float,
+        cap: tuple[float, float] | None,
+    ) -> tuple[float, float]:
+        step = float(seconds)
+        used_auto = 0.0
+        if cap is not None:
+            expected_stop_by, cap_max_s = cap
+            if d["stop_by"] != expected_stop_by:
+                return 0.0, 0.0
+            used_auto = sum(
+                float(json.loads(r[0]).get("seconds", 0.0))
+                for r in c.execute(
+                    "SELECT payload_json FROM events WHERE event_type='auto_extended' AND run_id=?",
+                    (run,),
+                ).fetchall()
+            )
+            step = min(step, cap_max_s - used_auto)
+            if g["expires_at"] is not None:
+                step = min(step, g["expires_at"] - d["stop_by"])
+            limits = policy(g)
+            if limits.max_duration_s is not None:
+                step = min(step, (d["created_at"] + limits.max_duration_s) - d["stop_by"])
+        elif g["expires_at"] and d["stop_by"] + step > g["expires_at"]:
+            raise StaleLease()
+        return step, used_auto
+
     def extend(
         self,
         run: str,
@@ -1324,12 +1391,9 @@ class SchedulerMixin(MasterContext):
             raise StaleLease()
         if not policy(self.db.one(GRANT, t["grant_id"])).allow_extension:
             raise OrchError("grant forbids extension")
-        current = Offer(**json.loads(lease["spec_actual_json"]))
-        provider = self.compute[current.provider_id]
-        if not getattr(provider, "supports_extension", True):
-            raise OrchError("the provider cannot extend the assigned wall time")
+        current = self._extension_offer(lease)
         needs = TaskSpec.parse(json.loads(t["spec_json"])).needs
-        with self._wallets.transaction(provider, needs, current) as (c, quote):
+        with self._wallets.transaction(self.compute, needs, current) as (c, quote):
             t = c.execute(TASK, (run,)).fetchone()
             # Another attempt could have switched wallets during the quote.
             if (
@@ -1352,29 +1416,9 @@ class SchedulerMixin(MasterContext):
                 or not math.isfinite(seconds)
             ):
                 raise StaleLease()
-            step = float(seconds)
-            used_auto = 0.0
-            if _auto_extend_cap is not None:
-                expected_stop_by, cap_max_s = _auto_extend_cap
-                if d["stop_by"] != expected_stop_by:
-                    return
-                used_auto = sum(
-                    float(json.loads(r[0]).get("seconds", 0.0))
-                    for r in c.execute(
-                        "SELECT payload_json FROM events WHERE event_type='auto_extended' AND run_id=?",
-                        (run,),
-                    ).fetchall()
-                )
-                step = min(step, cap_max_s - used_auto)
-                if g["expires_at"] is not None:
-                    step = min(step, g["expires_at"] - d["stop_by"])
-                limits = policy(g)
-                if limits.max_duration_s is not None:
-                    step = min(step, (d["created_at"] + limits.max_duration_s) - d["stop_by"])
-                if step <= 0:
-                    return
-            elif g["expires_at"] and d["stop_by"] + step > g["expires_at"]:
-                raise StaleLease()
+            step, used_auto = self._extension_step(c, run, d, g, seconds, _auto_extend_cap)
+            if step <= 0:
+                return
             policy(g).check_duration(d["stop_by"] + step - d["created_at"])
             extra = admit(c, g, quote, step, now=now_ext)
             new_stop = d["stop_by"] + step

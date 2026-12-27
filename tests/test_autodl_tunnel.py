@@ -21,8 +21,16 @@ def test_persisted_tunnel_requires_positive_matching_birth(tmp_path, birth, monk
         process_birth=lambda pid: 12,
         terminate_pid=lambda *args: calls.append(args),
     )
-    (tmp_path / "tunnel.json").write_text(json.dumps({"pid": 51515, "birth": birth}))
-    adapter._stop_tunnel_locked(tmp_path)
+    marker = tmp_path / "tunnel.json"
+    raw = json.dumps({"pid": 51515, "birth": birth})
+    marker.write_text(raw)
+    if birth == 11:  # Recycled PID, confirmed by a different positive birth timestamp.
+        adapter._stop_tunnel_locked(tmp_path)
+        assert not marker.exists()
+    else:
+        with pytest.raises(OSError, match="identity"):
+            adapter._stop_tunnel_locked(tmp_path)
+        assert marker.read_text() == raw
     assert not calls
     if birth != 11:
 

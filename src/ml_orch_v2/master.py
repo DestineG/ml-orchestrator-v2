@@ -5,6 +5,7 @@ import json
 import math
 import os
 import random
+import sqlite3
 import sys
 import threading
 import time
@@ -308,6 +309,34 @@ class LocalMaster(SchedulerMixin, ReconcilerMixin, TeardownMixin):
     ) -> Json:
         return self.diag.diagnose(self.db, run, min_level, op, limit)
 
+    def _acquisition_status(self, c: sqlite3.Connection, run: str, q: sqlite3.Row | None) -> Json:
+        extra: Json = {
+            "auto_resumed_to": None,
+            "demoted_hardware": [],
+            "acquisition_state": None,
+            "acquire_by": None,
+        }
+        if q:
+            grant = c.execute(GRANT, (q["grant_id"],)).fetchone()
+            limits = policy(grant)
+            if q["state"] in ("waiting_capacity", "acquiring", "pending_verify"):
+                accounts = {
+                    provider: getattr(self.compute.get(provider), "billing_account_id", None)
+                    or "default"
+                    for provider in json.loads(grant["allowed_compute_json"])
+                }
+                extra["provider_capacity_state"] = acquisition.capacity_status(
+                    c, run, accounts, limits, self.clock()
+                )
+            demoted = recovery.demoted(q["hw_faults_json"], limits, self.clock())
+            extra.update(
+                acquisition_state=q["state"],
+                acquire_by=q["acquire_by"],
+                auto_resumed_to=q["auto_resumed_to"],
+                demoted_hardware=sorted({h for _, h in demoted}),
+            )
+        return extra
+
     def status(self, run: str) -> Json:
         # A rejection ends T before the release proof is recorded. Read the Run
         # and its task in one snapshot so no waiter mistakes that T for a final result.
@@ -316,31 +345,7 @@ class LocalMaster(SchedulerMixin, ReconcilerMixin, TeardownMixin):
             q = c.execute(acquisition.RUN, (run,)).fetchone()
             task = c.execute(TASK, (run,)).fetchone()
             released = bool(c.execute(acquisition.RELEASED, (run,)).fetchone()[0])
-            extra: Json = {
-                "auto_resumed_to": None,
-                "demoted_hardware": [],
-                "acquisition_state": None,
-                "acquire_by": None,
-            }
-            if q:
-                grant = c.execute(GRANT, (q["grant_id"],)).fetchone()
-                limits = policy(grant)
-                if q["state"] in ("waiting_capacity", "acquiring", "pending_verify"):
-                    accounts = {
-                        provider: getattr(self.compute.get(provider), "billing_account_id", None)
-                        or "default"
-                        for provider in json.loads(grant["allowed_compute_json"])
-                    }
-                    extra["provider_capacity_state"] = acquisition.capacity_status(
-                        c, run, accounts, limits, self.clock()
-                    )
-                demoted = recovery.demoted(q["hw_faults_json"], limits, self.clock())
-                extra.update(
-                    acquisition_state=q["state"],
-                    acquire_by=q["acquire_by"],
-                    auto_resumed_to=q["auto_resumed_to"],
-                    demoted_hardware=sorted({h for _, h in demoted}),
-                )
+            extra = self._acquisition_status(c, run, q)
         if q and not q["active_task_lease_id"]:
             ended = q["state"] == "ended"
             return {

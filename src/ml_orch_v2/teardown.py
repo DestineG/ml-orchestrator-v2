@@ -4,12 +4,14 @@ import json
 import math
 import sqlite3
 import threading
+from collections import deque
 from collections.abc import Callable, Hashable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from contextvars import copy_context
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from functools import partial
+from pathlib import Path
 from time import monotonic
 
 from . import acquisition
@@ -39,6 +41,15 @@ class ProbeExpired(TimeoutError):
     """The controller's total verification budget elapsed."""
 
 
+@dataclass(frozen=True, slots=True)
+class InventoryProbe:
+    # A delayed ACK needs a fresh targeted read even during an active full scan.
+    # Neither kind may launch once either call has been abandoned.
+    root: Path
+    provider_id: str
+    targeted: bool
+
+
 _probes = threading.Condition()
 _in_flight: dict[Hashable, bool] = {}
 _DRAIN_SECONDS = 1.0
@@ -52,14 +63,15 @@ def bounded_probe[T](probe: Callable[[], T], timeout: float, *, key: Hashable | 
     identity = key if key is not None else id(probe)
     # A concurrent observer needs its own fresh result after the revision read.
     # Never share an older reply or start another thread behind a wedged call.
+    peer = replace(key, targeted=not key.targeted) if isinstance(key, InventoryProbe) else identity
     with _probes:
-        while identity in _in_flight:
+        while True:
             remaining = deadline - monotonic()
-            if _in_flight[identity] or remaining <= 0:
+            if remaining <= 0 or _in_flight.get(identity) or _in_flight.get(peer):
                 raise ProbeExpired
+            if identity not in _in_flight:
+                break
             _probes.wait(remaining)
-        if monotonic() >= deadline:
-            raise ProbeExpired
         _in_flight[identity] = False
     reply: Future[T] = Future()
 
@@ -90,11 +102,42 @@ def bounded_probe[T](probe: Callable[[], T], timeout: float, *, key: Hashable | 
     return reply.result()
 
 
-def _supervise_io(abandon: threading.Event, work: Callable[[], None]) -> None:
+def _start_io(work: Callable[[], None]) -> threading.Thread:
     # Executor threads are joined at interpreter exit, even with shutdown(wait=False).
-    # Keep provider I/O in a daemon, retaining its servicing slot until work actually exits.
     worker = threading.Thread(target=work, daemon=True)
     worker.start()
+    return worker
+
+
+def map_store_io[T](renew: Callable[[str], T], keys: list[str]) -> list[T]:
+    """Run bindings concurrently inside the supervised renewal's servicing slot."""
+    results: list[Future[T]] = [Future() for _ in keys]
+    jobs = deque(zip(keys, results, strict=True))
+
+    def drain() -> None:
+        while True:
+            try:
+                key, result = jobs.popleft()
+            except IndexError:
+                return
+            try:
+                result.set_result(renew(key))
+            except BaseException as exc:  # noqa: BLE001 - re-raised on the calling thread by result()
+                result.set_exception(exc)
+
+    workers = []
+    try:
+        for _ in range(min(16, len(keys))):
+            workers.append(_start_io(drain))
+    finally:
+        for worker in workers:
+            worker.join()
+    return [result.result() for result in results]
+
+
+def _supervise_io(abandon: threading.Event, work: Callable[[], None]) -> None:
+    # Retain the servicing slot until all provider I/O actually exits.
+    worker = _start_io(work)
     while worker.is_alive() and not abandon.is_set():
         worker.join(timeout=0.05)
 
@@ -606,40 +649,8 @@ class TeardownMixin(MasterContext):
                 ).fetchone()
                 if not changed and not c.execute(DEV, (did,)).fetchone()["device_released"]:
                     return False
-                if changed and changed["release_reason"] != "LATE_CREATE":
-                    c.execute(
-                        """UPDATE run_acquisitions SET state='waiting_capacity',active_task_lease_id=NULL,
-                        next_attempt_at=?,last_reason='HANDOFF_RETRY' WHERE state='acquiring'
-                        AND last_reason='CLEARING' AND NOT cancel_requested AND active_task_lease_id IN
-                        (SELECT task_lease_id FROM task_leases WHERE device_lease_id=? AND generation=?
-                        AND reason_code='HANDOFF_UNSTARTED')""",
-                        (self.clock() + 2, did, d["generation"]),
-                    )
-                    acquisition.expire(c, self.clock())
-                if changed and changed["release_reason"] == "BIND_FAILED":
-                    acquisition.retry_binding(c, did, d["generation"], self.clock(), self.uniform)
-                if changed and changed["release_reason"] == "CREATE_EXPIRED":
-                    settle_expired_create(c, self.clock(), did)
-                if changed and changed["release_reason"] == "CAPACITY_UNAVAILABLE":
-                    # Commit clearance and the durable cursor together. A successor
-                    # can resume this round without repeating its rejected offers.
-                    retry = d["generation"] > 1 or (
-                        changed["creation_state"] != "OBSERVED"
-                        and (proof.actual_cost == 0.0 or changed["creation_state"] == "NEVER_CREATED")
-                    )
-                    c.execute(
-                        """UPDATE run_acquisitions SET last_reason='CAPACITY_UNAVAILABLE',
-                        state=CASE WHEN ? THEN 'acquiring' ELSE 'ended' END,
-                        active_task_lease_id=CASE WHEN ? THEN NULL ELSE active_task_lease_id END,
-                        next_attempt_at=CASE WHEN ? THEN retry_not_before END
-                        WHERE last_reason='CLEARING' AND NOT cancel_requested AND active_task_lease_id IN
-                        (SELECT task_lease_id FROM task_leases WHERE device_lease_id=? AND generation=?)""",
-                        (retry, retry, retry, did, d["generation"]),
-                    )
-                if changed and changed["release_reason"] == "DEADLINE":
-                    arm_recovery(c, did, d["generation"])
                 if changed:
-                    acquisition.wake_waiting(c, d["grant_id"], self.clock())
+                    self._settle_released_run(c, d, changed, proof)
             if changed:
                 # Account movement can include siblings. Keep it separate from provider-attributed cost.
                 delta = (
@@ -660,6 +671,45 @@ class TeardownMixin(MasterContext):
         else:
             self.diag.emit("release", "WARN", error_code="PENDING_VERIFY", duration_ms=elapsed, **ids)
         return proof.clean
+
+    def _settle_released_run(
+        self, c: sqlite3.Connection, d: sqlite3.Row, changed: sqlite3.Row, proof: ReleaseResult
+    ) -> None:
+        # Commit clearance and the durable cursor together. A successor
+        # can resume this round without repeating its rejected offers.
+        did, gen = d["device_lease_id"], d["generation"]
+        reason = changed["release_reason"]
+        if reason != "LATE_CREATE":
+            c.execute(
+                """UPDATE run_acquisitions SET state='waiting_capacity',active_task_lease_id=NULL,
+                next_attempt_at=?,last_reason='HANDOFF_RETRY' WHERE state='acquiring'
+                AND last_reason='CLEARING' AND NOT cancel_requested AND active_task_lease_id IN
+                (SELECT task_lease_id FROM task_leases WHERE device_lease_id=? AND generation=?
+                AND reason_code='HANDOFF_UNSTARTED')""",
+                (self.clock() + 2, did, gen),
+            )
+            acquisition.expire(c, self.clock())
+        if reason == "BIND_FAILED":
+            acquisition.retry_binding(c, did, gen, self.clock(), self.uniform)
+        elif reason == "CREATE_EXPIRED":
+            settle_expired_create(c, self.clock(), did)
+        elif reason == "CAPACITY_UNAVAILABLE":
+            retry = gen > 1 or (
+                changed["creation_state"] != "OBSERVED"
+                and (proof.actual_cost == 0.0 or changed["creation_state"] == "NEVER_CREATED")
+            )
+            c.execute(
+                """UPDATE run_acquisitions SET last_reason='CAPACITY_UNAVAILABLE',
+                state=CASE WHEN ? THEN 'acquiring' ELSE 'ended' END,
+                active_task_lease_id=CASE WHEN ? THEN NULL ELSE active_task_lease_id END,
+                next_attempt_at=CASE WHEN ? THEN retry_not_before END
+                WHERE last_reason='CLEARING' AND NOT cancel_requested AND active_task_lease_id IN
+                (SELECT task_lease_id FROM task_leases WHERE device_lease_id=? AND generation=?)""",
+                (retry, retry, retry, did, gen),
+            )
+        elif reason == "DEADLINE":
+            arm_recovery(c, did, gen)
+        acquisition.wake_waiting(c, d["grant_id"], self.clock())
 
     def _health(self, d: Json, deep: bool = False) -> HealthResult:
         did = d["device_lease_id"]

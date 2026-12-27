@@ -5,7 +5,6 @@ import math
 import sqlite3
 import subprocess
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from http.client import HTTPException
 from time import monotonic
@@ -20,7 +19,7 @@ from .observations import classify, probe_delay, prune_checkpoints, recover_dead
 from .planning import policy
 from .protocols import join_uri
 from .staging import artifact_name
-from .teardown import DEV, GRANT, ProbeExpired, bounded_probe, retirement
+from .teardown import DEV, GRANT, InventoryProbe, ProbeExpired, bounded_probe, map_store_io, retirement
 from .types import (
     MAX_RECEIPT_GRACE_S,
     STRICT_DEADLINE_SQL,
@@ -342,8 +341,7 @@ class ReconcilerMixin(MasterContext):
         renew: Callable[[str], tuple[str, float] | None],
     ) -> None:
         if len(keys) > 1:
-            with ThreadPoolExecutor(max_workers=min(16, len(keys))) as pool:
-                results = list(pool.map(renew, keys))
+            results = map_store_io(renew, keys)
         else:
             results = [renew(keys[0])]
         if not any(results):
@@ -396,6 +394,27 @@ class ReconcilerMixin(MasterContext):
             deadline = min(deadline, d["pending_verify_since"] + timeout)
         return deadline
 
+    @staticmethod
+    def _receipt_grace_expired(
+        c: sqlite3.Connection, d: sqlite3.Row, t: sqlite3.Row, now: float, spec: Json, timeout: float
+    ) -> bool:
+        # A scheduler can confirm completion after provisionally reporting
+        # queued. Bound receipt recovery even when no heartbeat was ever due.
+        until: float | None = t["verify_until"]
+        if until is None:
+            grace = min(spec.get("receipt_grace_s", 15), MAX_RECEIPT_GRACE_S, timeout)
+            until = min(d["stop_by"], now + grace)
+            if t["phase"] == "running":
+                last = t["last_heartbeat_at"] or t["started_at"] or t["created_at"]
+                until = min(until, last + timeout)
+            c.execute(
+                """UPDATE task_leases SET verify_until=?,
+                phase=CASE WHEN phase='queued' THEN 'finalizing' ELSE phase END
+                WHERE task_lease_id=?""",
+                (until, t["task_lease_id"]),
+            )
+        return now >= until
+
     def _expire_unknown(self, did: str, gen: int, now: float, *, terminated: bool = False) -> None:
         # Never infer absence from an inconclusive inventory. Fence the
         # original generation before cleanup, with no speculative successor.
@@ -411,22 +430,7 @@ class ReconcilerMixin(MasterContext):
             spec = json.loads(t["spec_json"])
             timeout = spec.get("heartbeat_timeout_s") or self.heartbeat_timeout_s
             if terminated or t["verify_until"] is not None:
-                # A scheduler can confirm completion after provisionally reporting
-                # queued. Bound receipt recovery even when no heartbeat was ever due.
-                until = t["verify_until"]
-                if until is None:
-                    grace = min(spec.get("receipt_grace_s", 15), MAX_RECEIPT_GRACE_S, timeout)
-                    until = min(d["stop_by"], now + grace)
-                    if t["phase"] == "running":
-                        last = t["last_heartbeat_at"] or t["started_at"] or t["created_at"]
-                        until = min(until, last + timeout)
-                    c.execute(
-                        """UPDATE task_leases SET verify_until=?,
-                        phase=CASE WHEN phase='queued' THEN 'finalizing' ELSE phase END
-                        WHERE task_lease_id=?""",
-                        (until, t["task_lease_id"]),
-                    )
-                if now < until:
+                if not self._receipt_grace_expired(c, d, t, now, spec, timeout):
                     return
                 reason = "AGENT_LOST"
             elif d["phase"] == "acquiring":
@@ -456,9 +460,10 @@ class ReconcilerMixin(MasterContext):
                 if now < self._create_deadline(d):
                     return
                 reason = "CREATE_EXPIRED"
-            elif t["phase"] == "running":
-                if now - (t["last_heartbeat_at"] or t["started_at"] or t["created_at"]) < timeout:
-                    return
+            elif (
+                t["phase"] == "running"
+                and now - (t["last_heartbeat_at"] or t["started_at"] or t["created_at"]) >= timeout
+            ):
                 reason = "AGENT_LOST"
             else:
                 return
@@ -473,7 +478,9 @@ class ReconcilerMixin(MasterContext):
         provider = self.compute[provider_id]
         rev = self.db.one("SELECT coalesce(max(release_rev),0) AS rev FROM device_leases")["rev"]
         rows = bounded_probe(
-            lambda: provider.inspect(did), timeout, key=(self.root, provider_id, "inventory", did)
+            lambda: provider.inspect(did),
+            timeout,
+            key=InventoryProbe(self.root, provider_id, did is not None),
         )
         inventory = {item.device_lease_id: item for item in rows if did in (None, item.device_lease_id)}
         affected: set[tuple[str, int]] = set()
@@ -890,6 +897,23 @@ class ReconcilerMixin(MasterContext):
             if not self._release_if_due(scan, d):
                 self.finish(d, "finished" if terminal else item.state, scan.clock())
 
+    def _lease_poll_delay(self, d: Json, now: float) -> float:
+        if d["release_requested"]:
+            return 1.0
+        deadline = min(d["stop_by"], d["keep_warm_until"] or d["stop_by"])
+        running = self.db.rows(
+            "SELECT spec_json FROM task_leases WHERE device_lease_id=? AND generation=? AND phase='running'",
+            d["device_lease_id"],
+            d["generation"],
+        )
+        if running:
+            spec = json.loads(running[0]["spec_json"])
+            if spec.get("auto_extend_s", 0) > 0:
+                lead_at = d["stop_by"] - spec.get("auto_extend_lead_s", 300.0)
+                if lead_at > now:
+                    deadline = min(deadline, lead_at)
+        return max(0.0, deadline - now)
+
     def poll_delay(self, interval: float | None = None, *, runs: tuple[str, ...] | None = None) -> float:
         if interval is not None and (interval < 0 or not math.isfinite(interval)):
             raise OrchError("invalid poll interval")
@@ -899,22 +923,7 @@ class ReconcilerMixin(MasterContext):
             interval = 0.1 if fast else self.poll_interval_s
         now = self.clock()
         for d in leases:
-            if d["release_requested"]:
-                interval = min(interval, 1.0)
-            else:
-                deadline = min(d["stop_by"], d["keep_warm_until"] or d["stop_by"])
-                interval = min(interval, max(0.0, deadline - now))
-                t_ext = self.db.rows(
-                    "SELECT spec_json FROM task_leases WHERE device_lease_id=? AND generation=? AND phase='running'",
-                    d["device_lease_id"],
-                    d["generation"],
-                )
-                if t_ext:
-                    sp_ext = json.loads(t_ext[0]["spec_json"])
-                    if sp_ext.get("auto_extend_s", 0) > 0:
-                        lead_at = d["stop_by"] - sp_ext.get("auto_extend_lead_s", 300.0)
-                        if lead_at > now:
-                            interval = min(interval, lead_at - now)
+            interval = min(interval, self._lease_poll_delay(d, now))
         # A general scheduler can plan its next wakeup, but a due detached job
         # must not keep an unscoped maintenance loop spinning.
         for q in self.db.rows(
