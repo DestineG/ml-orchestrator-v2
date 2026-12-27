@@ -30,6 +30,7 @@ from ..types import (
     ProviderRateLimited,
     ReleaseResult,
 )
+from ._transport import build_ssh_args
 from .health import TPU_PREFIXES
 from .remote import (
     DetachedLease,
@@ -121,7 +122,11 @@ class ColabAdapter(DetachedLease):
         account = hashlib.sha256((billing_account_id or "default").encode()).hexdigest()
         self._flight_lock = root.parent / ".account_flight" / account
         self.capabilities = ComputeCapabilities(
-            frozenset(protocols), frozenset(network_zones), frozenset(mounted_volumes), "agent"
+            frozenset(protocols),
+            frozenset(network_zones),
+            frozenset(mounted_volumes),
+            "agent",
+            lazy_storage_bind=self.lazy_storage_bind,
         )
         self.remote = RemoteConfig(
             remote_root,
@@ -176,9 +181,12 @@ class ColabAdapter(DetachedLease):
         return float(match[1].replace(",", "")) if match else None
 
     def offers(self, needs: HardwareNeeds) -> list[Offer]:
-        if not self.shapes:
-            return []
-        balance = self._fresh_balance(refresh=True)
+        return self._catalog(self._fresh_balance(refresh=True)) if self.shapes else []
+
+    def fresh_offers(self, needs: HardwareNeeds) -> list[Offer]:
+        return self._catalog(self.snapshot(allow_stale=False)) if self.shapes else []
+
+    def _catalog(self, balance: float | None) -> list[Offer]:
         return [
             Offer(
                 self.provider_id,
@@ -636,9 +644,7 @@ class ColabAdapter(DetachedLease):
         name = "orch-" + did
         command = subprocess.list2cmdline(self.command) if os.name == "nt" else shlex.join(self.command)
         return [
-            *self.remote.ssh(),
-            "-o",
-            "StrictHostKeyChecking=accept-new",
+            *build_ssh_args(self.remote, accept_new=True),
             "-o",
             f"ProxyCommand={command} ssh --proxy-mode -s {name}",
         ], "root@" + name

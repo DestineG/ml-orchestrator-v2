@@ -1,18 +1,21 @@
-"""Offer selection and budget checks. Read queries use the caller's snapshot."""
+"""Offer selection, wallet quote validation and budget checks."""
 
 import json
 import math
 import sqlite3
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from functools import partial
 
 from .adapters.compute_autodl import AutoDLAdapter
+from .db import Database
 from .protocols import ComputeAdapter, StorageService
 from .types import (
     BalanceBelowFloor,
     BudgetExceeded,
+    CapacityUnavailable,
     ConcurrencyLimit,
     GrantPolicy,
     HardwareNeeds,
@@ -31,6 +34,129 @@ WARM = """SELECT d.*, json_extract(t.spec_json,'$.image_uuid') AS previous_image
     AND d.keep_warm_until>? AND d.stop_by>=? AND t.phase='ended' AND t.token_revoked
     AND t.task_result IN ('succeeded','stopped','failed')"""
 type Candidate = tuple[Offer, str | None, int | None]
+type Wallet = tuple[str, str]
+_ACCOUNT = "coalesce(nullif(json_extract(spec_requested_json,'$.billing_account_id'),''),provider_id)"
+
+
+def wallet(offer: Offer) -> Wallet:
+    return offer.billing_unit, offer.billing_account_id or offer.provider_id
+
+
+def balance_bound(prior: float | None, observed: float | None) -> float | None:
+    if prior is None or observed is None or not math.isfinite(prior) or not math.isfinite(observed):
+        return None
+    return min(prior, observed)
+
+
+def _revision(conn: sqlite3.Connection, key: Wallet) -> int:
+    if key[0] == "NONE":
+        return 0
+    row = conn.execute(
+        f"""SELECT coalesce(max(release_rev),0) FROM device_leases
+        WHERE release_rev>0 AND billing_unit=? AND {_ACCOUNT}=?""",
+        key,
+    ).fetchone()
+    return int(row[0])
+
+
+def _requote(
+    provider: ComputeAdapter, needs: HardwareNeeds, offer: Offer, *, bypass: bool, extension: bool
+) -> Offer:
+    fetch = getattr(provider, "fresh_offers", provider.offers) if bypass else provider.offers
+    for fresh in fetch(needs):
+        if (
+            fresh.provider_id == offer.provider_id
+            and fresh.hardware == offer.hardware
+            and fresh.billing_unit == offer.billing_unit
+            and fresh.billing_account_id == offer.billing_account_id
+        ):
+            if extension:
+                # The lease keeps its contracted rate.
+                return replace(offer, account_balance=fresh.account_balance)
+            # Never raise a lower bound from a sibling target or warm inspection.
+            return replace(
+                offer,
+                account_balance=balance_bound(offer.account_balance, fresh.account_balance),
+                rate_per_hour=fresh.rate_per_hour,
+            )
+    raise CapacityUnavailable("assigned offer unavailable" if extension else "offer withdrawn")
+
+
+class WalletQuotes:
+    """Pair provider reads with the ledger revision preceding each read."""
+
+    def __init__(self, db: Database):
+        self.db = db
+        self._observed: dict[Wallet, tuple[int, float]] = {}
+
+    def _observe(self, key: Wallet, revision: int) -> float:
+        previous = self._observed.get(key)
+        if previous is not None and previous[0] == revision:
+            return previous[1]
+        now = time.monotonic()
+        self._observed[key] = (revision, now)
+        return now
+
+    def snapshot(self) -> dict[Wallet, int]:
+        # An adapter may expose several accounts. Their identities become known
+        # only after offers(), so capture the paid wallets together beforehand.
+        rows = self.db.rows(
+            f"""SELECT billing_unit, {_ACCOUNT} AS account, max(release_rev) AS rev
+            FROM device_leases WHERE release_rev>0 AND billing_unit!='NONE'
+            GROUP BY billing_unit, {_ACCOUNT}"""
+        )
+        revisions = {(r["billing_unit"], r["account"]): r["rev"] for r in rows}
+        for key, revision in revisions.items():
+            self._observe(key, revision)
+        return revisions
+
+    def _stale_cache(self, provider: ComputeAdapter, offer: Offer, revision: int) -> bool:
+        if not revision or not hasattr(provider, "fresh_offers"):
+            return False
+        # Adapters stamp the start of a fetch. An older in-flight fetch can
+        # overwrite the cache even after another controller has settled.
+        cached = getattr(provider, "_balance_cache", None)
+        if cached is None or cached[1] <= self._observe(wallet(offer), revision):
+            return True
+        return balance_bound(offer.account_balance, cached[0]) != offer.account_balance
+
+    @contextmanager
+    def transaction(
+        self,
+        provider: ComputeAdapter,
+        needs: HardwareNeeds,
+        offer: Offer,
+        *,
+        snapshot: dict[Wallet, int] | None = None,
+        fallback: bool = False,
+    ) -> Iterator[tuple[sqlite3.Connection, Offer]]:
+        key = wallet(offer)
+        extension = snapshot is None
+        revision = (snapshot or {}).get(key, 0)
+        quote = offer
+        refresh = False
+        if extension or fallback:
+            with closing(self.db.connect()) as conn:
+                current = _revision(conn, key)
+            self._observe(key, current)
+            refresh = fallback and current != revision
+            if not refresh:
+                quote = _requote(provider, needs, offer, bypass=False, extension=extension)
+            revision = current
+        refresh = refresh or self._stale_cache(provider, quote, revision)
+        for _ in range(3):
+            if refresh:
+                quote = _requote(provider, needs, offer, bypass=True, extension=extension)
+            with self.db.transaction() as conn:
+                current = _revision(conn, key)
+                if current == revision:
+                    yield conn, quote
+                    return
+            # The writer lock has been released. Its last read fences the retry.
+            revision = current
+            self._observe(key, revision)
+            refresh = True
+        raise CapacityUnavailable("wallet changed repeatedly while checking the balance")
 
 
 def costs(
@@ -44,13 +170,13 @@ def costs(
     # Inventory can bind a UUID before activation. Without an actual spec,
     # retain the full reservation until attributed cost or non-creation is proven.
     actual, upper = conn.execute(
-        """SELECT total(actual_cost) FILTER (WHERE device_released), total(CASE
+        f"""SELECT total(actual_cost) FILTER (WHERE device_released), total(CASE
         WHEN device_released AND (actual_cost IS NOT NULL OR creation_state='NEVER_CREATED') THEN 0
         ELSE max(CASE WHEN NOT device_released OR backend_ref IS NULL OR spec_actual_json IS NULL
                  THEN worst_case_cost ELSE 0 END,
                  rate_per_hour/3600 * (coalesce(CASE WHEN device_released THEN released_at END,?)-created_at)) END)
         FROM device_leases WHERE billing_unit=? AND (? IS NULL OR grant_id=?)
-        AND (? IS NULL OR coalesce(nullif(json_extract(spec_requested_json,'$.billing_account_id'),''),provider_id)=?)""",
+        AND (? IS NULL OR {_ACCOUNT}=?)""",
         (time.time() if now is None else now, unit, grant_id, grant_id, provider, provider),
     ).fetchone()
     return actual, upper
@@ -155,7 +281,7 @@ def offers_for(
         return True
 
     offers: list[Offer] = []
-    wallet_bounds: dict[tuple[str, str], float | None] = {}
+    wallet_bounds: dict[Wallet, float | None] = {}
     for provider in providers:
         adapter = compute[provider]
         if isinstance(adapter, AutoDLAdapter):
@@ -165,20 +291,11 @@ def offers_for(
             raw_choices = adapter.offers(needs)
             choices = [o for o in raw_choices if eligible(provider, o)]
         for o in raw_choices:
-            wkey = (o.billing_unit, o.billing_account_id or o.provider_id)
-            cur = wallet_bounds.get(wkey, o.account_balance)
-            wallet_bounds[wkey] = (
-                None if cur is None or o.account_balance is None else min(cur, o.account_balance)
-            )
+            key = wallet(o)
+            prior = wallet_bounds.get(key, o.account_balance)
+            wallet_bounds[key] = balance_bound(prior, o.account_balance)
         offers.extend(ranked(o, needs) for o in choices)
-    if wallet_bounds:
-        offers = [
-            replace(
-                o,
-                account_balance=wallet_bounds[(o.billing_unit, o.billing_account_id or o.provider_id)],
-            )
-            for o in offers
-        ]
+    offers = [replace(o, account_balance=wallet_bounds[wallet(o)]) for o in offers]
     if not offers and image_error:
         raise image_error
     offers.sort(key=lambda o: (prefs.index(o.hardware) if prefs else 0, -o.speed_rank))

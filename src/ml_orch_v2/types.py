@@ -1,11 +1,28 @@
 """Wire values are plain JSON. Only the supervisor receives an EnsureSpec."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 type Json = dict[str, Any]
+type LifecycleMode = Literal["free_attached", "paid_attached", "paid_ephemeral"]
+STRICT_DEADLINE_SQL = "(ownership!='attached' OR billing_unit!='NONE' OR rate_per_hour>0)"
 MAX_RECEIPT_GRACE_S = 120
+
+
+def classify_lifecycle(ownership: str, billing_unit: str, rate_per_hour: float) -> LifecycleMode:
+    if ownership != "attached":
+        return "paid_ephemeral"
+    if billing_unit != "NONE" or rate_per_hour > 0:
+        return "paid_attached"
+    return "free_attached"
+
+
+def is_strict_deadline(row: Mapping[str, Any]) -> bool:
+    return (
+        classify_lifecycle(row["ownership"], row["billing_unit"], row["rate_per_hour"])
+        != "free_attached"
+    )
 
 
 class OrchError(Exception):
@@ -123,6 +140,7 @@ class ComputeCapabilities:
     network_zones: frozenset[str] = frozenset({"internet"})
     mounted_volumes: frozenset[str] = frozenset()
     deadline_mode: str = "agent"
+    lazy_storage_bind: bool = False
 
 
 class ReadOnlyViolationError(OrchError):
@@ -488,6 +506,10 @@ class Offer:
     warnings: tuple[str, ...] = ()
     billing_account_id: str | None = None
     speed_rank: float = 0.0
+
+    @property
+    def lifecycle(self) -> LifecycleMode:
+        return classify_lifecycle(self.ownership, self.billing_unit, self.rate_per_hour)
 
 
 @dataclass(frozen=True)

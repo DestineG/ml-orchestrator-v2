@@ -53,6 +53,7 @@ from .protocols import (
 from .staging import ArtifactRow, artifact_name
 from .types import (
     MAX_RECEIPT_GRACE_S,
+    STRICT_DEADLINE_SQL,
     BalanceBelowFloor,
     BudgetExceeded,
     CapacityBusy,
@@ -79,6 +80,7 @@ from .types import (
     TaskSpec,
     WarmDeviceUnavailable,
     WarmHandoffUnstarted,
+    is_strict_deadline,
 )
 
 # Preserve the original helper imports for external callers.
@@ -93,12 +95,6 @@ GRANT = "SELECT * FROM grants WHERE grant_id=?"
 
 class ProbeExpired(TimeoutError):
     """The controller's total verification budget elapsed."""
-
-
-def _balance_bound(prior: float | None, observed: float | None) -> float | None:
-    if prior is None or observed is None or not math.isfinite(prior) or not math.isfinite(observed):
-        return None
-    return min(prior, observed)
 
 
 def bounded_probe[T](probe: Callable[[], T], timeout: float) -> T:
@@ -234,6 +230,7 @@ class LocalMaster:
         ):
             raise OrchError("invalid Drive refresh settings")
         self.db = Database(self.root / "state.db")
+        self._wallets = planning.WalletQuotes(self.db)
         self.diag = Diagnostics(self.root, config.get("diagnostics", {}), diag_level)
         if poll_interval_s is None:
             poll_interval_s = master.get("poll_interval_s", 5.0)
@@ -517,13 +514,13 @@ class LocalMaster:
         reclaim: str | None = None,
     ) -> list[Candidate]:
         result: list[Candidate] = []
-        balances: dict[tuple[str, str], float | None] = {}
+        balances: dict[planning.Wallet, float | None] = {}
 
         def observe_balance(offer: Offer, balance: float | None) -> None:
             # Targets sharing a wallet may have different cache ages. Call order
             # cannot establish freshness, so keep the lower bound for this pass.
-            key = offer.billing_unit, offer.billing_account_id or offer.provider_id
-            balances[key] = _balance_bound(balances.get(key, balance), balance)
+            key = planning.wallet(offer)
+            balances[key] = planning.balance_bound(balances.get(key, balance), balance)
 
         for offer in offers:
             observe_balance(offer, offer.account_balance)
@@ -612,7 +609,7 @@ class LocalMaster:
             result.extend((offer, None, None) for offer in offers)
         # Apply the same bound to warm extensions and cold fallback.
         for i, (candidate, device, generation) in enumerate(result):
-            key = candidate.billing_unit, candidate.billing_account_id or candidate.provider_id
+            key = planning.wallet(candidate)
             result[i] = (replace(candidate, account_balance=balances[key]), device, generation)
         return result
 
@@ -819,8 +816,8 @@ class LocalMaster:
     ) -> float:
         # Fence *all* newly due leases in one write transaction before any I/O.
         now = self.clock()
-        due = """NOT release_requested AND NOT device_released AND
-            (billing_unit!='NONE' OR rate_per_hour>0 OR ownership!='attached') AND
+        due = f"""NOT release_requested AND NOT device_released AND
+            {STRICT_DEADLINE_SQL} AND
             min(stop_by,coalesce(keep_warm_until,stop_by)) <=?"""
         args = (now,)
         if self.db.rows(f"SELECT 1 FROM device_leases WHERE {due} LIMIT 1", *args):
@@ -942,6 +939,7 @@ class LocalMaster:
                 )
         spec_for_round = replace(spec, needs=effective_needs)
         files = self.files(grant, spec)
+        wallet_revisions = self._wallets.snapshot()
         offers = self._offers(
             grant,
             effective_needs,
@@ -1001,31 +999,16 @@ class LocalMaster:
             candidate = [offer.provider_id, offer.hardware, device]
             if candidate in json.loads(q["tried_json"]):
                 continue
-            if q["tried_json"] != "[]" and offer.billing_unit != "NONE":
-                # Admission must use a snapshot obtained after the last cleanup.
-                fresh = next(
-                    (
-                        o
-                        for o in self.compute[offer.provider_id].offers(effective_needs)
-                        if (o.provider_id, o.hardware, o.billing_unit, o.billing_account_id)
-                        == (
-                            offer.provider_id,
-                            offer.hardware,
-                            offer.billing_unit,
-                            offer.billing_account_id,
-                        )
-                    ),
-                    None,
-                )
-                if fresh is None:
-                    raise CapacityUnavailable("offer withdrawn")
-                # A second offers() call may still return the target's own cached balance.
-                balance = _balance_bound(offer.account_balance, fresh.account_balance)
-                offer = replace(offer, account_balance=balance, rate_per_hour=fresh.rate_per_hour)
             started = monotonic()
             tid = "t" + secrets.token_hex(10)
             warm_rollback: tuple[float, float, float, float | None] | None = None
-            with self.db.transaction() as c:
+            with self._wallets.transaction(
+                self.compute[offer.provider_id],
+                effective_needs,
+                offer,
+                snapshot=wallet_revisions,
+                fallback=q["tried_json"] != "[]" and offer.billing_unit != "NONE",
+            ) as (c, offer):
                 now = self.clock()
                 acquisition.expire(c, now)
                 live = c.execute(acquisition.RUN, (run,)).fetchone()
@@ -1822,22 +1805,16 @@ class LocalMaster:
         provider = self.compute[current.provider_id]
         if not getattr(provider, "supports_extension", True):
             raise OrchError("the provider cannot extend the assigned wall time")
-        offers = provider.offers(TaskSpec.parse(json.loads(t["spec_json"])).needs)
-        fresh = next(
-            (
-                o
-                for o in offers
-                if o.hardware == current.hardware
-                and o.billing_unit == current.billing_unit
-                and o.provider_id == current.provider_id
-                and o.billing_account_id == current.billing_account_id
-            ),
-            None,
-        )
-        if not fresh:
-            raise CapacityUnavailable("assigned offer unavailable")
-        with self.db.transaction() as c:
+        needs = TaskSpec.parse(json.loads(t["spec_json"])).needs
+        with self._wallets.transaction(provider, needs, current) as (c, quote):
             t = c.execute(TASK, (run,)).fetchone()
+            # Another attempt could have switched wallets during the quote.
+            if (
+                not t
+                or t["device_lease_id"] != lease["device_lease_id"]
+                or t["generation"] != lease["generation"]
+            ):
+                raise StaleLease()
             d = c.execute(DEV, (t["device_lease_id"],)).fetchone()
             g = c.execute(GRANT, (d["grant_id"],)).fetchone()
             now_ext = self.clock()
@@ -1876,9 +1853,7 @@ class LocalMaster:
             elif g["expires_at"] and d["stop_by"] + step > g["expires_at"]:
                 raise StaleLease()
             policy(g).check_duration(d["stop_by"] + step - d["created_at"])
-            extra = admit(
-                c, g, replace(current, account_balance=fresh.account_balance), step, now=now_ext
-            )
+            extra = admit(c, g, quote, step, now=now_ext)
             new_stop = d["stop_by"] + step
             c.execute(
                 "UPDATE device_leases SET stop_by=?,worst_case_cost=worst_case_cost+? "
@@ -2652,9 +2627,9 @@ class LocalMaster:
         initial_deadline = None
         if now is None:
             initial_deadline = self.db.one(
-                """SELECT min(min(stop_by,coalesce(keep_warm_until,stop_by))) AS due
+                f"""SELECT min(min(stop_by,coalesce(keep_warm_until,stop_by))) AS due
                 FROM device_leases WHERE NOT release_requested AND NOT device_released
-                AND (ownership!='attached' OR billing_unit!='NONE' OR rate_per_hour>0)""",
+                AND {STRICT_DEADLINE_SQL}""",
             )["due"]
         if initial_deadline is None:
             self._reconcile(now, dispatch_due)
@@ -2819,14 +2794,7 @@ class LocalMaster:
             return inventories[provider_id]
 
         def paid_deadline(row: Json) -> bool:
-            return bool(
-                now >= row["stop_by"]
-                and (
-                    row["billing_unit"] != "NONE"
-                    or row["rate_per_hour"] > 0
-                    or row["ownership"] != "attached"
-                )
-            )
+            return now >= row["stop_by"] and is_strict_deadline(row)
 
         def release_if_due(row: Json) -> bool:
             # Provider and storage calls can take longer than a sibling's remaining lease.
@@ -2974,9 +2942,7 @@ class LocalMaster:
                         min(
                             MAX_RECEIPT_GRACE_S, json.loads(task["spec_json"]).get("receipt_grace_s", 15)
                         )
-                        if d["ownership"] == "attached"
-                        and d["billing_unit"] == "NONE"
-                        and d["phase"] == "active"
+                        if not is_strict_deadline(d) and d["phase"] == "active"
                         else 0
                     )
                     if task["stop_requested"] and now >= (d["keep_warm_until"] or 0):

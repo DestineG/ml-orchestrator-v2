@@ -51,7 +51,7 @@ transfer_timeout_s = 300.0
 
 - **Colab (`type = "colab"`)**: named sessions via `colab new` / `colab ssh --proxy-mode` (configure a recognized SSH key) and local `colab usage` / `colab sessions`. `reusable = true` by default (never stays alive unless `keep_warm_s` or `lease handoff` is set). `H100`, `G4`, `L4`, `CPU`, `v5e1`, `v6e1` ignore `high_mem` by default (override via `fixed_ram`). `ram_gb` is host RAM, not GPU VRAM.
 - **Local (`type = "local"`)**: define `[compute.workstation]` with `hardware`, `gpus = [0]` (isolates `CUDA_VISIBLE_DEVICES`), `ram_gb`, `disk_gb`, `network_zones`, `mounted_volumes`, `reusable`, optional `billing_unit`/`rate_per_hour`. Defining any `type = "local"` compute replaces the built-in default `local` slot.
-- **SSH (`type = "ssh"`)**: configure `host`, `gpus = [0]` (or `[]` for CPU-only), `hardware`, `ram_gb`, `disk_gb`, `reusable = true`, optional `remote_root`, `python`, `ssh_args`, `network_zones`, `mounted_volumes`, `billing_unit`, `rate_per_hour`, `billing_account_id`, `account_balance`. Reserves its configured GPU set together; verify non-interactive login and direct storage access.
+- **SSH (`type = "ssh"`)** reserves the configured GPU set together. Use `gpus = []` for CPU-only jobs. Verify non-interactive login and storage access. See [SSH targets](#ssh-targets) for billing, power controls and forwarding.
 - **Slurm (`type = "slurm"`)**: run on a trusted Linux submit host (`sbatch`/`squeue`/`scancel`) with `partition`, `gpu_count` (`0` for CPU jobs), `sbatch_args` (existing `--gres`/`--gpus` are not duplicated), optional `bootstrap_output`, and shared slot directory visible at the same path on submit and worker hosts. Wall time is fixed (no `run extend`). Drive token refresh and opt-in `reusable = true` require `srun --overlap`.
 
 ### Colab acquisition
@@ -59,6 +59,73 @@ transfer_timeout_s = 300.0
 Use `transport = "auto"` or `"cli"`. The adapter runs `colab new` with CLI assignment retries disabled. Keep `assign_request_timeout_s` at 45 or higher to cover a long poll. `timeout` bounds the create command, while `startup_timeout_s` covers supervisor startup. `usage_cache_ttl_s` controls balance caching. Set the same `billing_account_id` on targets sharing an account and state directory to serialize assignment requests and share balance reservations.
 
 The controller tries compatible hardware in preference order. HTTP 412 defers the account, while 429 or repeated fast 503s can trigger `breaker_cooldown_s`. An ambiguous create enters `pending_verify`. Reconcile the original lease before deciding whether another attempt is safe. Read `provider_capacity_state` in `run status RUN` for the failure count, last subcode and cooldown per model. A fallback stage or a newly freed slot can shorten ordinary backoff. Explicit provider retry deadlines still apply.
+
+### SSH targets
+
+Use `[ssh]` for a single target named `ssh` or `[compute.<name>]` with `type = "ssh"` for a named target. Both accept the same options. The default `lifecycle = "auto"` preserves existing configurations.
+
+| Lifecycle | Target | What happens at release |
+|---|---|---|
+| `free_attached` | Always-on SSH host with `billing_unit = "NONE"` and `rate_per_hour = 0` | Clean up only the lease's processes and files. Leave the host running. |
+| `paid_attached` | Billed SSH host or pinned AutoDL instance | Clean up the lease. AutoDL stops the pinned instance. SSH uses the configured release mode. |
+| `paid_ephemeral` | AutoDL without a pinned instance | Destroy the instance by default. Choose `release_mode = "stop"` to retain its disk. |
+
+Paid leases have **no receipt grace after `stop_by`**, including a paid target with a zero hourly rate. A free attached supervisor can finish reporting results during `receipt_grace_s` after the trainer stops.
+
+#### Always-on lab host
+
+```toml
+[ssh]
+host = "trainer@lab.example.org"
+gpus = [0]
+hardware = "L4"
+ram_gb = 64
+disk_gb = 200
+lifecycle = "free_attached"
+release_mode = "cleanup"
+port = 2222
+ssh_identity = "keys/lab_ed25519"
+```
+
+Omit `port` to use the SSH client's settings or choose an integer from 1 to 65535. Relative `ssh_identity` paths resolve against the state directory containing `targets.toml`. Other options include `ssh_args`, `remote_root`, `python`, `mounted_volumes` and `reusable` (default `true`). Free targets reject power-on and stop commands and `release_mode = "stop"`.
+
+#### Metered SSH host
+
+Replace the illustrative `vmctl` commands with controller-side commands for one existing instance. Only enable shutdown on a dedicated machine where you control all workloads.
+
+```toml
+[compute.rental]
+type = "ssh"
+host = "trainer@rental.example.org"
+gpus = [0]
+hardware = "A100"
+ram_gb = 128
+disk_gb = 500
+lifecycle = "paid_attached"
+billing_unit = "CNY"
+rate_per_hour = 6.50
+billing_account_id = "lab-cloud"
+release_mode = "auto"
+power_on_command = ["vmctl", "start", "gpu-17"]
+status_command = ["vmctl", "state", "gpu-17"]
+stop_command = ["vmctl", "stop", "gpu-17"]
+balance_command = ["vmctl", "balance", "lab-cloud"]
+ready_timeout_s = 180.0
+usage_cache_ttl_s = 20.0
+reverse_tunnel = true
+```
+
+**Billing.** SSH infers `paid_attached` when the billing unit differs from `NONE` or the hourly rate is positive. Explicit `paid_attached` requires a unit other than `NONE` and a finite, nonnegative rate. Power controls require a billed target even in `auto`. Set a matching Grant budget such as `budgets.CNY`. Give targets sharing a wallet the same `billing_account_id`.
+
+**Power controls.** All four commands are optional arrays of strings. The controller runs each executable with its arguments directly, without a shell. A single command string is invalid. Keep secrets out of arguments. Have `status_command` print `running`, `booting` or `stopped`. After power-on, the controller waits up to `ready_timeout_s` (180 seconds by default) for the host and Python 3.8 or later before binding storage. Warm handoffs reuse the running host.
+
+Make start and stop commands safe to repeat. If a start acknowledgement is lost, the controller keeps ownership during verification. A stale `stopped` report can precede a delayed start. Keep the target, key path and power controls unchanged until release is confirmed so a restarted controller can verify the lease.
+
+**Release.** SSH `release_mode = "auto"` selects `"stop"` when a `stop_command` is configured and `"cleanup"` otherwise. Explicit `"stop"` requires a stop command. **Cleanup alone leaves the machine running and charges can continue.** Arrange external shutdown and verify billing with the provider.
+
+**Balance.** Use `account_balance` for a fixed amount or have `balance_command` print a finite number in the billing unit. The reporting cache lasts 20 seconds by default. Set `usage_cache_ttl_s = 0` to disable it. A failed command or invalid value leaves the balance unknown, which blocks admission when the Grant sets `min_balance`.
+
+**Loopback storage.** Set `reverse_tunnel = true` to forward the explicit loopback HTTP ports in the access plan. This adds `ssh_tunnel` to the default network zones. If you supply `network_zones` yourself, include `ssh_tunnel` and use `reachable_from = ["ssh_tunnel"]` on the controller's HTTP storage. Forwarding defaults to off.
 
 ### AutoDL Container Instance Pro
 
@@ -69,6 +136,7 @@ This example restricts new instances to one center and GPU shape. Replace the ex
 ```toml
 [compute.pro]
 type = "autodl"
+lifecycle = "paid_ephemeral"
 proxy = "direct"                 # AutoDL control API
 data_center_list = ["beijingDC2"]
 release_mode = "release"         # Destroy an ephemeral instance after cleanup
@@ -88,7 +156,15 @@ Each shape lists the provider GPU specification, GPU count, host RAM in GiB, dis
 
 For `Pro6000` and `5090-32G`, select a private or custom image with CUDA 12.8+ and a framework build supporting `sm_120`. Verify the installed build and driver on the intended hardware. The legacy `base-image-l2t43iu6uk` CUDA 11.8 image is rejected for these models. Raising `cuda_v_from` alone does not update the installed framework. The task can select an image profile or literal UUID with `image_uuid` and override `cuda_v_from` subject to `min_cuda`. Warm reuse requires the same resolved image. Private image discovery uses `POST /api/v1/dev/instance/pro/image/private/list` with validated pagination. A successful task can request `save_image_name` to save the system disk before final release.
 
-**Adopting an existing instance (#34).** For a retained machine, change the main `[compute.pro]` table above to set `pinned_instance_uuid = "REPLACE_WITH_INSTANCE_UUID"` and `release_mode = "stop"`. Remove `data_center_list` and configure the exact existing hardware and image. The default for pinned targets is `"stop"` and `"release"` is rejected. Each UUID can belong to only one target in a registry. Other AutoDL targets automatically exclude those UUIDs from inventory adoption. Use `ignore_instance_uuids` to exclude additional machines.
+**Adopting an existing instance (#34).** AutoDL's default `lifecycle = "auto"` selects `paid_attached` with `pinned_instance_uuid` and `paid_ephemeral` without it. Explicit lifecycle values must match the pin. To adopt a retained machine, remove `data_center_list` from `[compute.pro]`, replace the lifecycle and release settings with the following lines and configure the exact existing hardware and image.
+
+```toml
+lifecycle = "paid_attached"
+pinned_instance_uuid = "REPLACE_WITH_INSTANCE_UUID"
+release_mode = "stop"
+```
+
+The default for pinned targets is `"stop"` and `"release"` is rejected. Each UUID can belong to only one target in a registry. Other AutoDL targets automatically exclude those UUIDs from inventory adoption. Use `ignore_instance_uuids` to exclude additional machines.
 
 The adapter claims exclusive local ownership, queries the specified instance and calls `POST /api/v1/dev/instance/pro/power_on` with `payload="gpu"` when stopped. An already running GPU instance can be adopted. A running CPU-only instance is busy. A lost power-on response requires verification. On release, the adapter cleans the training processes and sandbox and confirms shutdown before relinquishing ownership. Stopped disks are retained. Check storage charges separately.
 

@@ -32,6 +32,19 @@ def settings(root: Path) -> Json:
     return tomllib.loads(path.read_text(encoding="utf8")) if path.exists() else {}
 
 
+def _resolve_target_paths(params: Json, state_root: Path | None, provider: str, *keys: str) -> None:
+    for key in keys:
+        value = params.get(key)
+        if not isinstance(value, str) or not value:
+            continue
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            if state_root is None:
+                raise ValueError(f"relative {provider} {key} requires state_root")
+            path = (state_root / path).resolve()
+        params[key] = str(path)
+
+
 def targets(
     root: Path, config: Json | None = None, *, state_root: Path | None = None
 ) -> dict[str, ComputeAdapter]:
@@ -60,18 +73,12 @@ def targets(
         if kind == "local":
             result[name] = LocalProcessCompute(slot, provider_id=name, **params)
         elif kind == "ssh":
+            _resolve_target_paths(params, state_root, "SSH", "ssh_identity")
             result[name] = SSHAdapter(root=slot, provider_id=name, **params)
         elif kind == "slurm":
             result[name] = SlurmAdapter(root=slot, provider_id=name, **params)
         elif kind == "autodl":
-            for path_key in ("token_file", "ssh_identity"):
-                if isinstance(val := params.get(path_key), str) and val:
-                    p = Path(val).expanduser()
-                    if not p.is_absolute():
-                        if state_root is None:
-                            raise ValueError(f"relative AutoDL {path_key} requires state_root")
-                        p = (state_root / p).resolve()
-                    params[path_key] = str(p)
+            _resolve_target_paths(params, state_root, "AutoDL", "token_file", "ssh_identity")
             result[name] = AutoDLAdapter(root=slot, provider_id=name, **params)
         else:
             result[name] = ColabAdapter(root=slot, provider_id=name, **params)
