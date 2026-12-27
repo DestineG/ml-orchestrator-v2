@@ -335,24 +335,26 @@ init=json.loads(data)
 if digest:=init.pop("manifest_sha256",None):
     raw=Path("manifest.json").read_bytes()
     if hashlib.sha256(raw).hexdigest()!=digest: raise SystemExit("invalid manifest")
-    for plan,items in zip(init["access_plan"]["stores"],json.loads(raw),strict=True):
+    stores,groups=init["access_plan"]["stores"],json.loads(raw)
+    if len(stores)!=len(groups): raise SystemExit("invalid manifest length")
+    for plan,items in zip(stores,groups):
         plan["reads"]=items
     data=json.dumps(init).encode()
-    del raw
+    del raw,stores,groups
 del init
 listener=None
 if {reusable!r}:
     listener=Listener()
     Path("handoff").write_text(listener.address)
-with tempfile.NamedTemporaryFile(dir=".",suffix=".py",delete_on_close=False) as source:
-    source.write({AGENT.read_bytes()!r})
-    source.close()
+with tempfile.TemporaryDirectory(dir=slot) as directory:
+    source=Path(directory)/"node_agent.py"
+    source.write_bytes({AGENT.read_bytes()!r})
     flags=getattr(subprocess,"CREATE_NO_WINDOW",0)
     while True:
         try: boot=(slot/"agent_boot.log").open("ab")
         except OSError: boot=open(os.devnull,"ab")
         with boot:
-            rc=subprocess.run([sys.executable,"-I",source.name],cwd=slot,input=data,stderr=boot,creationflags=flags).returncode
+            rc=subprocess.run([sys.executable,"-I",str(source)],cwd=slot,input=data,stderr=boot,creationflags=flags).returncode
         if rc or not listener or not (slot/"clean").exists(): sys.exit(rc)
         while True:
             with listener.accept() as conn, (slot.parent/".lock").open("a+b") as lock:

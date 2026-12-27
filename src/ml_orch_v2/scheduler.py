@@ -90,7 +90,7 @@ class _Round:
     rejected: BudgetExceeded | None = None
 
 
-type _WarmRollback = tuple[float, float, float, float | None]
+type _WarmRollback = tuple[float, float, float, float | None, float | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -869,6 +869,7 @@ class SchedulerMixin(MasterContext):
                     old["stop_by"],
                     old["worst_case_cost"],
                     old["keep_warm_until"],
+                    old["handoff_until"],
                 )
                 gen, stop = old["generation"] + 1, old["stop_by"] + delta
                 deadline = min(deadline, stop)
@@ -977,18 +978,17 @@ class SchedulerMixin(MasterContext):
             exc
         )
         if gen >= 2 and warm_rollback is not None:
-            old_create_by, old_stop_by, old_worst, old_handoff_until = warm_rollback
+            old_create_by, old_stop_by, old_worst, old_warm_until, old_handoff_until = warm_rollback
             now_fail = self.clock()
-            release_idle = old_handoff_until is None or old_handoff_until <= now_fail
+            release_idle = old_warm_until is None or old_warm_until <= now_fail
             restored_warm = (
-                None
-                if old_handoff_until is None or release_idle
-                else min(old_handoff_until, old_stop_by)
+                None if old_warm_until is None or release_idle else min(old_warm_until, old_stop_by)
             )
             with self.db.transaction() as c:
+                # An earlier aborted generation still needs its handoff fence for reuse.
                 rolled = c.execute(
                     """UPDATE device_leases SET generation=?,phase='active',
-                    create_by=?,stop_by=?,worst_case_cost=?,keep_warm_until=?,handoff_until=NULL
+                    create_by=?,stop_by=?,worst_case_cost=?,keep_warm_until=?,handoff_until=?
                     WHERE device_lease_id=? AND generation=?
                     AND phase='acquiring' AND NOT release_requested""",
                     (
@@ -997,6 +997,7 @@ class SchedulerMixin(MasterContext):
                         old_stop_by,
                         old_worst,
                         restored_warm,
+                        old_handoff_until,
                         did,
                         gen,
                     ),
