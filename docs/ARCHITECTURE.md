@@ -12,9 +12,27 @@ CLI / MCP → LocalMaster → Compute.ensure / inspect / send_control / release
 
 每个输入和输出命名空间独立计算 Storage offers ∩ Compute capabilities ∩ Grant → AccessPlan。协议、可达网络域或挂载卷不匹配时返回 `NO_COMPATIBLE_ACCESS`。例如节点直接从 Drive 读取数据并向自建 HTTP 存储提交结果。用户可以在本机或远端运行独立的存储服务器。节点必须能直接访问服务器。
 
-控制端使用 Python 3.12+。`staging.py` 解析输入、生成封存记录并检查暂存路径，`planning.py` 选择候选并按调用方的数据库快照核算预算。`LocalMaster` 控制事务边界，网络调用在写事务外进行。单文件 `node_agent.py` 仅依赖 Python 3.8+ 标准库。
+## 一、控制面与适配器
 
-SSH、AutoDL 和 Colab 通过短连接启动独立会话，Slurm 提交批作业。本机代理也可在 CLI 退出后独立完成任务。`--no-wait` 在首轮派发后返回。控制连接中断不证明设备死亡，重连后按持久化状态对账。定期运行 `reconcile`，尤其是付费设备回收和短效凭据刷新。释放和续签使用独立线程池。节点截止时间限制训练进程，云服务停费取决于提供商确认。
+控制端使用 Python 3.12+。CLI、MCP 和工作流共用 `master.py` 中的 `LocalMaster`。它负责初始化、授权、输入封存与访问、状态查询、等待、日志和产物下载。`staging.py` 解析输入、生成封存记录并检查暂存路径。单文件 `node_agent.py` 仅依赖 Python 3.8+ 标准库。
+
+三个混入类通过同一个 `LocalMaster` 实例协作，共享数据库、时钟和适配器注册表。`_master_context.py` 声明跨模块调用所需的类型，三个模块都不反向导入 `master.py`。
+
+| 模块 | 职责与事务边界 |
+|---|---|
+| `scheduler.py` | 计划、提交、派发、续跑、延期和热机交接。调用 `planning.py` 核算预算。`_reserve_candidate` 在同一写事务内复核钱包版本、预留设备、绑定任务并更新申请记录。存储绑定在提交后进行，失败由 `_handle_bind_failure` 恢复热机或发起释放。 |
+| `reconciler.py` | 激活、凭据刷新、终态判定和轮询。每轮从 `master.sync` 取得存储同步函数。`_inventory` 在调用提供商前读取已提交的最大 `release_rev`，再将该值作为 `observed_rev` 传给 `acquisition.freeze_late`，防止用旧观测推翻更晚的释放确认。 |
+| `teardown.py` | 撤销授权、停止任务、释放设备、处理镜像保存和检查设备健康。先提交释放意图，再调用后端，取得清场证明后才确认释放。截止时间维护为释放和续签各保留一个独立的四线程池。 |
+
+数据库写事务由 `Database.transaction()` 执行 `BEGIN IMMEDIATE`，钱包报价通过 `WalletQuotes.transaction()` 复用同一写锁。`plan`、`status` 和 `evaluate_auto_resume` 分别用显式读事务取得一致快照。提供商和存储网络调用都在写事务外进行。
+
+`adapters/compute_autodl.py` 中的 `AutoDLAdapter` 管理租约归属、实例启动、巡检与回收，并组合三个组件。
+
+- `autodl_client.py` 的 `AutoDLClient` 负责 OpenAPI 鉴权、错误分类、余额快照、分页清单和实例操作。
+- `autodl_images.py` 解析镜像配置并核对热机端点。`AutoDLImageManager` 负责同名镜像互斥、保存和中断恢复，每次按注册表设置的 `image_lock_root` 定位锁目录。
+- `_transport.py` 为 SSH、AutoDL 和 Colab 构造 SSH 参数，提供远端 Python 探测和租约清理。SSH 与 AutoDL 使用其中的 `ReverseTunnelManager` 管理反向隧道。
+
+SSH、AutoDL 和 Colab 通过短连接启动独立会话，Slurm 提交批作业。本机代理也可在 CLI 退出后独立完成任务。`--no-wait` 在首轮派发后返回。控制连接中断不证明设备死亡，重连后按持久化状态对账。定期运行 `reconcile`，尤其是付费设备回收和短效凭据刷新。节点截止时间限制训练进程，云服务停费取决于提供商确认。
 
 ## 二、核心领域模型（5 个一等概念）
 
