@@ -12,6 +12,7 @@ from . import acquisition
 from .diagnostics import LEVELS
 from .master import GRANT, TASK, LocalMaster
 from .planning import policy
+from .teardown import renewal_pending
 from .types import Budget, Grant, Json, OrchError, TaskSpec, envelope
 from .workflow import WorkflowEngine
 
@@ -127,7 +128,11 @@ def execute(m: LocalMaster, args: argparse.Namespace) -> Any:
             return m.leases()
         case "reconcile":
             m.reconcile(dispatch_due=getattr(args, "dispatch_due", False))
-            return m.leases()
+            leases = m.leases()
+            for row in leases:
+                if renewal_pending(m.root, row):
+                    row["renewal_pending"] = True
+            return leases
         case "diagnose":
             return m.diagnose(key, args.min_level, args.op, args.limit)
         case "events":

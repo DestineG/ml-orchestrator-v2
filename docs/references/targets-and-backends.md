@@ -133,7 +133,11 @@ After shutdown is confirmed and local tunnels have been retired, `device_release
 
 **Balance.** Use `balance_command` to report a finite live balance in the billing unit. The cache lasts 20 seconds by default. Set `usage_cache_ttl_s = 0` to disable it. A failed command or invalid value blocks admission when the Grant sets `min_balance`. Without a command, `account_balance` is an opening estimate for this state database. Admission subtracts all settled charges and outstanding reservations for the wallet across Grants, including after restart. Use live reporting for top-ups or spending outside the controller.
 
+All configured targets sharing the billing unit and account can contribute live balances, even when the task cannot use their hardware or storage. Warm handoffs retain the lower opening estimate and require every live source committed to the lease. Restore any missing sources before retrying a handoff.
+
 **Loopback storage.** Set `reverse_tunnel = true` to forward explicitly ported IPv4 and IPv6 loopback endpoints in HTTP(S) storage and presigned URLs. The controller records addresses and ports without query parameters. This adds `ssh_tunnel` to the default network zones. If you supply `network_zones` yourself, include `ssh_tunnel` and use `reachable_from = ["ssh_tunnel"]` on the controller's HTTP storage. Forwarding defaults to off.
+
+SSH and AutoDL record tunnel startup in `tunnel_pending.json` before launching SSH. A blocked launcher cannot hold up authorized shutdown indefinitely. The worker reaps late process handles. The controller retains the lease until it can confirm tunnel cleanup. A PID without a verified creation time cannot authorize a signal. Keep the lease markers intact and repeat reconciliation after the launcher returns.
 
 ### AutoDL Container Instance Pro
 

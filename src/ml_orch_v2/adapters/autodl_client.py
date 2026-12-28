@@ -20,6 +20,7 @@ from ._transport import HOST_RE
 from .remote import validate_number
 
 type APICall = Callable[[str, str, Json | None, float], Json]
+type RequestTimeout = float | Callable[[], float]
 type BalanceCache = tuple[float | None, float]
 type Shape = tuple[str, int, float, float, float]
 
@@ -286,10 +287,12 @@ class AutoDLClient:
         path: str,
         body: Json | None = None,
         *,
-        timeout: float | None = None,
+        timeout: RequestTimeout | None = None,
     ) -> Json:
         with span("autodl") as fields:
-            eff_timeout = timeout if timeout is not None else min(self._settings.control_timeout_s, 30.0)
+            eff_timeout = timeout() if callable(timeout) else timeout
+            if eff_timeout is None:
+                eff_timeout = min(self._settings.control_timeout_s, 30.0)
             token: str | None = None
             if self._api_client is not None:
                 payload = self._api_client(method, path, body, eff_timeout)
@@ -301,6 +304,9 @@ class AutoDLClient:
                     "Authorization": token,
                     "Content-Type": "application/json",
                 }
+                # Token I/O can outlive the lease. Recheck the claim and remaining budget at dispatch.
+                if callable(timeout):
+                    eff_timeout = timeout()
                 try:
                     with request(
                         method,
@@ -446,7 +452,7 @@ class AutoDLClient:
             snap["status"] = self.instance_status(instance_uuid)
         return snap
 
-    def create_instance(self, body: Json, *, timeout: float) -> str:
+    def create_instance(self, body: Json, *, timeout: RequestTimeout) -> str:
         data = self._api("POST", "/api/v1/dev/instance/pro/create", body, timeout=timeout).get("data")
         if isinstance(data, str) and data:
             return data
@@ -454,7 +460,7 @@ class AutoDLClient:
             return uid
         raise OSError("AutoDL create did not return instance_uuid")
 
-    def power_on(self, instance_uuid: str, *, timeout: float) -> None:
+    def power_on(self, instance_uuid: str, *, timeout: RequestTimeout) -> None:
         self._api(
             "POST",
             "/api/v1/dev/instance/pro/power_on",

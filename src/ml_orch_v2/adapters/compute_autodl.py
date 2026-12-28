@@ -690,7 +690,7 @@ class AutoDLAdapter(DetachedLease):
                     # power_on never masquerades as an adopted GPU instance.
                     write_marker(slot / "powering_on", str(time.time() + self.pending_verify_timeout_s))
                     write_marker(slot / "instance_uuid", uid)
-                    timeout = self._provision_timeout(slot, spec.fence, deadline)
+                    timeout = partial(self._provision_timeout, slot, spec.fence, deadline)
                     self._client.power_on(uid, timeout=timeout)
                 else:
                     write_marker(slot / "instance_uuid", uid)
@@ -857,7 +857,7 @@ class AutoDLAdapter(DetachedLease):
         if self.data_center_list:
             body["data_center_list"] = list(self.data_center_list)
         try:
-            timeout = self._provision_timeout(slot, spec.fence, deadline)
+            timeout = partial(self._provision_timeout, slot, spec.fence, deadline)
             instance_uuid = self._client.create_instance(body, timeout=timeout)
             with slot_lock(d):
                 self._remember_uuid(d, instance_uuid)
@@ -996,7 +996,7 @@ class AutoDLAdapter(DetachedLease):
         with slot_lock(slot.parent):
             if (slot.parent / "release").exists():
                 return
-            if self._bootstrap_cancelled(slot, spec.fence, stop_by):
+            if cancelled():
                 (slot / "uncertain").touch()
                 raise BootstrapFailed("lease cancelled or expired during bootstrap")
             mark(slot, instance_uuid)

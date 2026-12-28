@@ -110,18 +110,39 @@ def _start_io(work: Callable[[], None]) -> threading.Thread:
 
 
 _renewal_lock = threading.Lock()
-_renewing: set[tuple[Path, str, str]] = set()
-_RENEWAL_WAIT_SECONDS = 1.0
+# A device and generation identify exactly one task within a database.
+_renewing: set[tuple[Path, str, int, str]] = set()
+_RENEWAL_WAIT_SECONDS = 20.0
+_renewal_budget = ContextVar[float | None]("renewal_budget", default=None)
 _supervised_renewal = ContextVar("supervised_renewal", default=False)
 
 
-def map_store_io(root: Path, tid: str, renew: Callable[[str], None], keys: list[str]) -> None:
-    """Bound one batch, retaining each binding's slot until its actual I/O exits."""
+@contextmanager
+def renewal_budget() -> Iterator[None]:
+    """Share the foreground wait cap across all devices in this pass."""
+    token = _renewal_budget.set(_RENEWAL_WAIT_SECONDS)
+    try:
+        yield
+    finally:
+        _renewal_budget.reset(token)
+
+
+def renewal_pending(root: Path, row: Json) -> bool:
+    task = (root, row["device_lease_id"], row["generation"])
     with _renewal_lock:
-        keys = [key for key in dict.fromkeys(keys) if (root, tid, key) not in _renewing]
+        return any(binding[:3] == task for binding in _renewing)
+
+
+def map_store_io(
+    root: Path, row: Json, renew: Callable[[str], None], keys: list[str], store_timeout: float
+) -> bool:
+    """Bound one batch, retaining each binding's slot until its actual I/O exits."""
+    task = (root, row["device_lease_id"], row["generation"])
+    with _renewal_lock:
+        keys = [key for key in dict.fromkeys(keys) if (*task, key) not in _renewing]
         if not keys:
-            return
-        _renewing.update((root, tid, key) for key in keys)
+            return True
+        _renewing.update((*task, key) for key in keys)
     results: list[Future[None]] = [Future() for _ in keys]
     jobs = deque(zip(keys, results, strict=True))
 
@@ -131,31 +152,40 @@ def map_store_io(root: Path, tid: str, renew: Callable[[str], None], keys: list[
                 if not jobs:
                     return
                 key, result = jobs.popleft()
+            error = None
             try:
                 renew(key)
-                result.set_result(None)
             except BaseException as exc:  # noqa: BLE001 - re-raised on the calling thread by result()
-                result.set_exception(exc)
-            finally:
-                with _renewal_lock:
-                    _renewing.remove((root, tid, key))
+                error = exc
+            with _renewal_lock:
+                _renewing.remove((*task, key))
+            if error is None:
+                result.set_result(None)
+            else:
+                result.set_exception(error)
 
     # A single binding can wedge just as easily as one of several. Never run
     # provider callbacks on the controller or wait serially for each binding.
     try:
         for _ in range(min(16, len(keys))):
             _start_io(partial(copy_context().run, drain))
-    except RuntimeError:
+    except BaseException:
         with _renewal_lock:
-            _renewing.difference_update((root, tid, key) for key, _ in jobs)
+            _renewing.difference_update((*task, key) for key, _ in jobs)
             jobs.clear()
         raise
     # Maintenance already runs inside _supervise_io. Its daemon retains one of
     # four slots until the batch exits, even after the supervisor detaches.
-    timeout = None if _supervised_renewal.get() else _RENEWAL_WAIT_SECONDS
-    done, _ = wait(results, timeout=timeout)
+    remaining = _renewal_budget.get()
+    cap = _RENEWAL_WAIT_SECONDS if remaining is None else remaining
+    timeout = None if _supervised_renewal.get() else min(store_timeout, cap)
+    started = monotonic()
+    done, pending = wait(results, timeout=timeout)
+    if remaining is not None:
+        _renewal_budget.set(max(0.0, remaining - (monotonic() - started)))
     for result in done:
         result.result()
+    return not pending
 
 
 def _supervise_io(abandon: threading.Event, work: Callable[[], None]) -> None:
@@ -364,8 +394,56 @@ class TeardownMixin(MasterContext):
                 if did in self._releasing:
                     continue
                 self._servicing.add((did, release))
-                pending.add(executor.submit(_supervise_io, abandon, partial(work, row, release)))
+            pending.add(
+                self._submit_service(executor, abandon, row, release, partial(work, row, release))
+            )
         return delay
+
+    def _submit_service(
+        self,
+        executor: ThreadPoolExecutor,
+        abandon: threading.Event,
+        row: Json,
+        release: bool,
+        work: Callable[[], None],
+    ) -> Future[None]:
+        # Exactly one of rollback and the daemon can take this reservation.
+        # A late supervisor failure must not discard a newer scan's slot.
+        reserved = True
+
+        def rollback() -> None:
+            nonlocal reserved
+            with self._maintenance_lock:
+                if reserved:
+                    reserved = False
+                    self._servicing.discard((row["device_lease_id"], release))
+
+        def run() -> None:
+            nonlocal reserved
+            with self._maintenance_lock:
+                if not reserved:
+                    return
+                reserved = False
+            work()  # Owns the slot through actual I/O, even after supervisor detach.
+
+        def supervise() -> None:
+            try:
+                _supervise_io(abandon, run)
+            except Exception as exc:  # noqa: BLE001 - failed futures are otherwise silently dropped
+                rollback()
+                self.db.event("maintenance_error", row, error=type(exc).__name__)
+
+        def finished(job: Future[None]) -> None:
+            if job.cancelled() or job.exception() is not None:
+                rollback()
+
+        try:
+            future = executor.submit(supervise)
+        except BaseException:
+            rollback()
+            raise
+        future.add_done_callback(finished)
+        return future
 
     def _cancelled(self, did: str, gen: int, tid: str | None = None) -> bool:
         return not self.db.rows(

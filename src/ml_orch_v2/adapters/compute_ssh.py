@@ -359,9 +359,11 @@ class SSHAdapter(DetachedLease):
         ready_until = time.time() + self.ready_timeout_s
         ready_by = min(deadline, ready_until)
         try:
-            timeout = self.transport_timeout(did, 0, ready_by)
+            self.transport_timeout(did, 0, ready_by)
             write_marker(slot / "powering_on", str(ready_until))
+            timeout = self.transport_timeout(did, 0, ready_by)
         except OSError as exc:
+            (slot / "powering_on").unlink(missing_ok=True)
             raise BootstrapFailed(f"SSH power-on preflight failed ({type(exc).__name__})") from None
         try:
             self._command(self.power_on_command, timeout)
@@ -460,8 +462,11 @@ class SSHAdapter(DetachedLease):
                 continue
             active = (slot / "active").exists()
             if not active and not self._owns_claim(slot):
-                continue
-            if not active and not (slot / "uncertain").exists() and pending(slot):
+                # A lost owner file is not proof that an unacknowledged startup failed.
+                if not (slot / "uncertain").exists() and not self._tunnels.has_evidence(d):
+                    continue
+                state = "unknown"
+            elif not active and not (slot / "uncertain").exists() and pending(slot):
                 if gen == 1 and not (slot / "powering_on").exists():
                     continue
                 state = "unknown"
@@ -514,7 +519,9 @@ class SSHAdapter(DetachedLease):
     def _release_unowned(self, d: Path, backend_ref: str | None) -> ReleaseResult:
         # Release can win between claim() and acquisition of the GPU slot.
         first = d / "1"
-        if not (d / "released").exists() and self._has_started(first):
+        if not (d / "released").exists() and (
+            self._has_started(first) or self._tunnels.has_evidence(d) or any(d.glob("*/uncertain"))
+        ):
             return ReleaseResult(False, warning="SSH lease owner mismatch")
         if first.exists():
             (d / "released").touch()

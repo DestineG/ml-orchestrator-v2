@@ -34,6 +34,8 @@ CLI / MCP → LocalMaster → Compute.ensure / inspect / send_control / release
 
 SSH、AutoDL 和 Colab 通过短连接启动独立会话，Slurm 提交批作业。本机代理也可在 CLI 退出后独立完成任务。`--no-wait` 在首轮派发后返回。控制连接中断不证明设备死亡，重连后按持久化状态对账。定期运行 `reconcile`，尤其是付费设备回收和短效凭据刷新。节点截止时间限制训练进程，云服务停费取决于提供商确认。
 
+前台对账按存储超时等待凭据续签。每轮所有设备共享 20 秒的等待上限。超时后记录 `refresh_pending` 事件，CLI 的 `reconcile` 和 `run status` 在续签仍未完成时返回 `renewal_pending=true`。短命令退出可能中断后台工作，应再次对账确认续签。
+
 ## 二、核心领域模型（5 个一等概念）
 
 | 概念 | 最小职责与核心不变量 |
@@ -68,7 +70,7 @@ SSH、AutoDL 和 Colab 通过短连接启动独立会话，Slurm 提交批作业
 
 **关机确认与磁盘残留**。控制器管理关机的 SSH 主机和按 UUID 固定的 AutoDL 实例均尽力清理远端沙箱与输入缓存。即使 SSH 清理失败，也会继续关机以停止算力计费。确认关机且本地隧道等释放条件均已满足后，`device_released=true` 仍可伴随 `release_unconfirmed` 清理告警。请按设备租约号核对告警内容。保留的磁盘上可能仍有代码、输入或输出，转交机器前应检查并清理残留。关机或本地隧道终止尚未确认时，租约仍待释放，应继续执行 `reconcile`。
 
-付费设备到达 `stop_by` 即发起释放。免费常驻机可留出回执上传时间。共享钱包使用相同的 `billing_account_id`。动态余额在结算版本变化后重新获取。静态 `account_balance` 视为该账本的期初余额，校验 `min_balance` 时扣除跨 Grant 已结算费用和未结清预留。
+付费设备到达 `stop_by` 即发起释放。免费常驻机可留出回执上传时间。共享钱包使用相同的计价单位和 `billing_account_id`。控制器核对所有已配置的同钱包动态余额来源，即使其硬件或存储条件不符合任务要求。结算版本变化后重新获取动态余额。静态 `account_balance` 视为该账本的期初余额，校验 `min_balance` 时扣除跨 Grant 已结算费用和未结清预留。热机交接保留前代承诺的余额来源及较低的期初余额上限。所需来源缺失时拒绝交接。
 
 **Colab** 使用 CLI，`transport="auto"` 等同于 `"cli"`。同一计费账户的目标应设置相同的 `billing_account_id`，让共享注册目录的控制器串行申请会话。每次使用 SSH 代理前都重新查询会话，查询失败或查不到目标时停止连接。
 
@@ -92,6 +94,8 @@ AutoDL 固定按 CNY 计费。指定 `pinned_instance_uuid` 时，请按现有�
 
 ## 四、信任边界
 
-SSH 与 AutoDL 共用 `adapters/_transport.py` 的 `ReverseTunnelManager`。它为存储地址和预签名 URL 中显式指定端口的 IPv4、IPv6 回环端点建立独立隧道，记录转发端点时丢弃签名参数。终止前后通过 `adapters/_process.py` 核对 PID 和进程创建时间。终止未确认时保留 `tunnel.json` 供重试，仍继续执行已授权的关机或销毁。
+SSH 与 AutoDL 共用 `adapters/_transport.py` 的 `ReverseTunnelManager`。它为存储地址和预签名 URL 中显式指定端口的 IPv4、IPv6 回环端点建立独立隧道，记录转发端点时丢弃签名参数。
+
+每个设备租约最多同时运行一个隧道进程操作。启动前先写入 `tunnel_pending.json`，取得进程句柄后记录 PID，绑定成功且核实进程创建时间后才发布 `tunnel.json`。控制器限时等待启动线程，超时后仍可执行已授权的关机或销毁。线程负责回收迟到的进程句柄。重启后的控制器仅凭 PID 不能向进程发信号，必须核对创建时间。清理未确认时保留相应标记和租约，供后续对账重试。
 
 每次尝试拥有独立命名空间。Master 仅接收当前 D、gen、T 全部匹配且没有被撤销的状态。过期或迟到的旧任务不能覆盖后续代次。节点进程只在内存中接收 AccessPlan，训练子进程仅继承白名单环境。普通文件权限与用户级沙箱不提供同 UID 恶意代码隔离。只在可信节点执行可信训练程序，按最小权限配置存储账户。Drive 短效 OAuth 令牌的实际权限由账户授权决定。

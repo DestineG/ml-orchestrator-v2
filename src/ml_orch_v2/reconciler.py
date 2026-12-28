@@ -19,7 +19,16 @@ from .observations import classify, probe_delay, prune_checkpoints, recover_dead
 from .planning import policy
 from .protocols import join_uri
 from .staging import artifact_name
-from .teardown import DEV, GRANT, InventoryProbe, ProbeExpired, bounded_probe, map_store_io, retirement
+from .teardown import (
+    DEV,
+    GRANT,
+    InventoryProbe,
+    ProbeExpired,
+    bounded_probe,
+    map_store_io,
+    renewal_budget,
+    retirement,
+)
 from .types import (
     MAX_RECEIPT_GRACE_S,
     STRICT_DEADLINE_SQL,
@@ -52,6 +61,14 @@ class _StorageEvidence:
     terminal: bool
     failed: bool = False
     transient: bool = False
+
+
+def _store_timeout(service: object) -> float:
+    for name in ("store_timeout", "api_timeout_s", "timeout"):
+        value = getattr(service, name, None)
+        if isinstance(value, (int, float)) and 0 < value < math.inf:
+            return float(value)
+    return 5.0
 
 
 class ReconcilerMixin(MasterContext):
@@ -322,7 +339,8 @@ class ReconcilerMixin(MasterContext):
             self.compute[d["provider_id"]].send_control(did, gen, message)
             return key, expiry
 
-        self._renew_stores(d, tid, now, expiries, list(groups), renew)
+        timeout = max(_store_timeout(service) for service, _ in groups.values())
+        self._renew_stores(d | {"run_id": t["run_id"]}, tid, now, expiries, list(groups), renew, timeout)
 
     def _renew_stores(
         self,
@@ -332,6 +350,7 @@ class ReconcilerMixin(MasterContext):
         expiries: dict[str, float],
         keys: list[str],
         renew: Callable[[str], tuple[str, float] | None],
+        store_timeout: float = 5.0,
     ) -> None:
         def isolated(key: str) -> None:
             try:
@@ -343,7 +362,16 @@ class ReconcilerMixin(MasterContext):
             except Exception as exc:  # noqa: BLE001 - isolate failures by binding
                 self.db.event("refresh_error", d, error=type(exc).__name__)
 
-        map_store_io(self.root, tid, isolated, keys)
+        if not map_store_io(self.root, d, isolated, keys, store_timeout):
+            self.db.event("refresh_pending", d | {"task_lease_id": tid}, error="TIMEOUT")
+            self.diag.emit(
+                "oauth",
+                "WARN",
+                device=d["device_lease_id"],
+                generation=d["generation"],
+                task=tid,
+                error_code="TIMEOUT",
+            )
 
     def _record_renewal(self, d: Json, tid: str, now: float, expiries: dict[str, float]) -> None:
         with self.db.transaction() as c:
@@ -365,6 +393,7 @@ class ReconcilerMixin(MasterContext):
             )
 
     @scoped
+    @renewal_budget()
     def reconcile(self, now: float | None = None, *, dispatch_due: bool = False) -> None:
         initial_deadline = None
         if now is None:

@@ -562,6 +562,15 @@ def _import_roots(node: ast.AST, imports: dict[str, str]) -> set[str]:
     return set()
 
 
+def _function_scope(args: ast.arguments, scope: dict[str, str]) -> dict[str, str]:
+    local = scope.copy()
+    for arg in ast.iter_child_nodes(args):
+        if isinstance(arg, ast.arg):
+            # A bare TYPE_CHECKING otherwise still looks like a type-only guard.
+            local[arg.arg] = "<local>"
+    return local
+
+
 def _scoped_nodes(
     body: Iterable[ast.AST], postponed: bool, scope: dict[str, str], runtime: bool = True
 ) -> Iterator[tuple[ast.AST, dict[str, str], bool]]:
@@ -581,6 +590,15 @@ def _scoped_nodes(
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
             imports[node.id] = "<local>"
         yield node, imports, active
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Lambda):
+            # Evaluate defaults and call arguments before resolving the immediate body.
+            function = node.func
+            yield from visit(function.args, imports, active)
+            for argument in (*node.args, *node.keywords):
+                yield from visit(argument, imports, active)
+            local = _function_scope(function.args, scope)
+            yield from _scoped_nodes([function.body], postponed, local, active)
+            return
         if isinstance(node, ast.If) and _qualified(node.test, imports) in {
             "TYPE_CHECKING",
             "typing.TYPE_CHECKING",
@@ -637,11 +655,7 @@ def _scoped_nodes(
     for statement in body:
         yield from visit(statement, scope, runtime)
     for function, active in functions:
-        local = scope.copy()
-        for arg in ast.iter_child_nodes(function.args):
-            if isinstance(arg, ast.arg):
-                # A bare TYPE_CHECKING otherwise still looks like a type-only guard.
-                local[arg.arg] = "<local>"
+        local = _function_scope(function.args, scope)
         statements = [function.body] if isinstance(function, ast.Lambda) else function.body
         yield from _scoped_nodes(statements, postponed, local, active)
 
@@ -695,9 +709,8 @@ def _check_python38(name: str, source: str) -> None:
         if not isinstance(node, (ast.stmt, ast.expr)):
             continue
         roots = _import_roots(node, imports)
-        # The agent and its nested launch programs ship alone, including type-only code.
-        if name.startswith("node_agent."):
-            assert not roots & {"", "ml_orch_v2"}, f"{name}:{node.lineno} {ast.unparse(node)}"
+        # Every remote program ships alone, including its type-only code.
+        assert not roots & {"", "ml_orch_v2"}, f"{name}:{node.lineno} {ast.unparse(node)}"
         if runtime and (
             roots & {"graphlib", "zoneinfo", "tomllib", "annotationlib", "compression"}
             or _incompatible(node, imports)
@@ -895,11 +908,33 @@ def test_python38_rejects_runtime_regressions(source: str) -> None:
         _check_python38("node_agent.py", source)
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from collections import deque as Q\n(lambda: Q[int])()\nfrom typing import Deque as Q",
+        "from importlib import import_module as load\n(lambda: load('zoneinfo'))()\nload = None",
+        "from importlib import import_module as load\n(lambda: load('ml_orch_v2'))()\nload = None",
+    ],
+    ids=("generic-alias", "dynamic-import", "controller-import"),
+)
+def test_python38_rejects_immediate_lambda_before_rebinding(source: str) -> None:
+    with pytest.raises(AssertionError, match="remote.bootstrap:2"):
+        _check_python38("remote.bootstrap", source)
+
+
+@pytest.mark.parametrize("source", ["import ml_orch_v2.types", "from . import types"])
+def test_python38_rejects_controller_dependencies_in_remote_scripts(source: str) -> None:
+    with pytest.raises(AssertionError, match="health.source:1"):
+        _check_python38("health.source", source)
+
+
 def test_python38_definition_time_and_late_globals() -> None:
     _check_python38(
         "probe",
         """from typing import Deque as Q
 from collections import deque as Late
+(lambda: Q[int])()
+(lambda Late: Late[int])(Q)
 g = lambda Q=Q: (Q[int], Late[int])
 @wrap(Q[int])
 def f(Q: Q[int] = Q[int]) -> Q[int]:

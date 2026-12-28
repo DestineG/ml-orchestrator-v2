@@ -911,7 +911,8 @@ def test_a2_counterexample_7_refresh_after_shared_wallet_settlement(tmp_path, op
     )
     providers = {"mock": cloud, "ssh": ssh}
     with (
-        closing(LocalMaster(tmp_path, providers)) as peer,
+        # Register the SSH balance command only on the controller racing settlement.
+        closing(LocalMaster(tmp_path, {"mock": cloud})) as peer,
         closing(LocalMaster(tmp_path, providers)) as master,
     ):
         peer.create_grant(Grant("B", ("mock",), budgets={"CU": Budget()}))

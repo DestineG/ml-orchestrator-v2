@@ -105,12 +105,14 @@ def test_filtered_autodl_wallet_bounds_static_ssh(tmp_path, monkeypatch, order):
     offline = Mock(side_effect=AssertionError("unrelated wallet contacted"))
     monkeypatch.setattr(live, "balance", quote)
     monkeypatch.setattr(other, "balance", offline)
-    master = LocalMaster(tmp_path, {"mock": settled, "ssh": ssh, "autodl": live, "other": other})
-    master.create_grant(Grant("old", ("mock",), budgets={"CNY": Budget()}))
+    # Reserve before the AutoDL wallet is registered, then seed its pre-settlement cache.
+    original = LocalMaster(tmp_path, {"mock": settled})
+    original.create_grant(Grant("old", ("mock",), budgets={"CNY": Budget()}))
+    previous = original.submit("old", TaskSpec(("train",)))
+    master = LocalMaster(tmp_path, {"ssh": ssh, "autodl": live, "other": other})
     master.create_grant(Grant("g", (*order, "other"), budgets={"CNY": Budget(min_balance=6)}))
-    previous = master.submit("old", TaskSpec(("train",)))
     assert live.snapshot() == 10
-    assert master.stop(previous["run"])
+    assert original.stop(previous["run"])
     assert master.db.one(DEV, previous["device_lease"])["actual_cost"] == 3
     task = TaskSpec(("train",), needs=HardwareNeeds(("L4",)), duration_s=3600)
     for operation in (master.plan, master.submit):

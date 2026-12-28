@@ -967,7 +967,7 @@ class SchedulerMixin(MasterContext):
         if delta is None:
             return "skip"
         try:
-            contracted = replace(offer, rate_per_hour=old["rate_per_hour"])
+            contracted = planning.warm_quote(offer, old, self.compute)
             extra = admit(c, g, contracted, delta, now=self.clock())
         except BudgetExceeded as exc:
             if isinstance(exc, BalanceBelowFloor) and q["tried_json"] != "[]":

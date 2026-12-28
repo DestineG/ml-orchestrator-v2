@@ -41,6 +41,7 @@ from .teardown import (
     ProbeExpired,
     TeardownMixin,
     bounded_probe,
+    renewal_pending,
     retire_unstarted,
     retirement,
     settle_expired_create,
@@ -375,6 +376,8 @@ class LocalMaster(SchedulerMixin, ReconcilerMixin, TeardownMixin):
         if not task:
             raise OrchError("Unknown id")
         t = dict(task)
+        if t["phase"] == "running" and renewal_pending(self.root, t):
+            extra["renewal_pending"] = True
         observed = json.loads(t["status_json"] or "{}")
         if "trainer_started" in observed:
             extra.update(

@@ -11,7 +11,7 @@ from functools import partial
 
 from .adapters.compute_autodl import AutoDLAdapter
 from .adapters.compute_colab import ColabAdapter
-from .adapters.compute_ssh import SSHAdapter
+from .adapters.compute_local import LocalProcessCompute
 from .adapters.remote import validate_number
 from .db import Database
 from .protocols import ComputeAdapter, StorageService
@@ -81,6 +81,37 @@ def _revision(conn: sqlite3.Connection, key: Wallet) -> int:
     return int(row[0])
 
 
+def _matches_catalog(provider: ComputeAdapter, eligible: Callable[[Offer], bool]) -> bool:
+    """Rule out unrelated targets using local descriptions before any wallet I/O."""
+    if isinstance(provider, ColabAdapter):
+        return any(map(eligible, provider._catalog(None)))
+    slot = getattr(provider, "offer", None)
+    if isinstance(slot, Offer):
+        return eligible(slot)
+    catalog = getattr(provider, "catalog", None)
+    if isinstance(catalog, (list, tuple)) and all(isinstance(o, Offer) for o in catalog):
+        return any(map(eligible, catalog))
+    # AutoDL applies the predicate itself. Other dynamic catalogs need a read.
+    return True
+
+
+def _committed_quote(
+    quote: Offer, previous: Offer, rate: float, compute: dict[str, ComputeAdapter]
+) -> Offer:
+    """Keep the lease's committed rate, opening bound and required live sources."""
+    missing = set(previous.wallet_live_providers).difference(quote.wallet_live_providers)
+    if missing:
+        if missing.difference(compute):
+            raise CapacityUnavailable("wallet provider unavailable")
+        raise CapacityUnavailable("wallet quote withdrawn")
+    opening = quote.wallet_opening_balance
+    balance = quote.account_balance
+    if (prior := previous.wallet_opening_balance) is not None:
+        opening = prior if opening is None else min(prior, opening)
+        balance = balance_bound(balance, opening)
+    return replace(quote, rate_per_hour=rate, wallet_opening_balance=opening, account_balance=balance)
+
+
 def _legacy_extension_quote(
     compute: dict[str, ComputeAdapter], needs: HardwareNeeds, offer: Offer
 ) -> Offer:
@@ -88,11 +119,7 @@ def _legacy_extension_quote(
     key = wallet(offer)
     catalogs = {}
     for name, provider in compute.items():
-        # Skip unrelated remote balance commands when the account is known
-        # without fetching a catalog. Generic providers can expose many wallets.
-        if isinstance(provider, SSHAdapter) and wallet(provider.offer) != key:
-            continue
-        if isinstance(provider, ColabAdapter) and ("CU", provider.billing_account_id or name) != key:
+        if not _matches_catalog(provider, lambda o: wallet(o) == key):
             continue
         if isinstance(provider, AutoDLAdapter):
             rows = provider.fresh_offers(needs, eligible=lambda o: wallet(o) == key)
@@ -109,9 +136,7 @@ def _legacy_extension_quote(
         ):
             # Merge the entire wallet, including hardware ineligible for this task.
             (quote,) = _merge_wallets([selected], catalogs)
-            if not set(offer.wallet_live_providers).issubset(quote.wallet_live_providers):
-                raise CapacityUnavailable("wallet quote withdrawn")
-            return replace(quote, rate_per_hour=offer.rate_per_hour)
+            return _committed_quote(quote, offer, offer.rate_per_hour, compute)
     raise CapacityUnavailable("assigned offer unavailable")
 
 
@@ -409,7 +434,12 @@ def offers_for(
     catalogs: dict[str, list[Offer]] = {}
     for provider in providers:
         adapter = compute[provider]
-        raw_choices = quotes.catalog(adapter, needs, revisions, partial(eligible, provider))
+        select = partial(eligible, provider)
+        if not _matches_catalog(adapter, select):
+            continue
+        raw_choices = quotes.catalog(adapter, needs, revisions, select)
+        if isinstance(adapter, AutoDLAdapter) and not raw_choices:
+            continue
         catalogs[provider] = raw_choices
         choices = (
             raw_choices
@@ -420,18 +450,36 @@ def offers_for(
     if not offers and image_error:
         raise image_error
 
-    # AutoDL filters before doing wallet I/O. After all candidates are known,
-    # fetch only matching siblings, without adding their hardware to the plan.
-    wallets = {wallet(o) for o in offers}
-    for provider in allowed:
-        sibling = compute.get(provider)
-        if isinstance(sibling, AutoDLAdapter) and not catalogs.get(provider) and wallets:
-            catalogs[provider] = quotes.catalog(
-                sibling, needs, revisions, lambda o: wallet(o) in wallets
-            )
+    _wallet_siblings(compute, providers, offers, catalogs, quotes, needs, revisions)
     offers = _merge_wallets(offers, catalogs)
     offers.sort(key=lambda o: (prefs.index(o.hardware) if prefs else 0, -o.speed_rank))
     return _by_cost(offers) if prefer == "cost" else offers
+
+
+def _wallet_siblings(
+    compute: dict[str, ComputeAdapter],
+    providers: list[str],
+    offers: list[Offer],
+    catalogs: dict[str, list[Offer]],
+    quotes: WalletQuotes,
+    needs: HardwareNeeds,
+    revisions: dict[Wallet, int],
+) -> None:
+    # Grants and storage constrain hardware choices. Any configured target
+    # may report a live balance, even if we cannot run the task there.
+    wallets = {wallet(o) for o in offers if o.billing_unit != "NONE"}
+    if not wallets:
+        return
+    for name, sibling in compute.items():
+        if name in catalogs or type(sibling) is LocalProcessCompute:
+            continue
+
+        def contributes(o: Offer, include_static: bool = name in providers) -> bool:
+            return wallet(o) in wallets and (o.balance_refreshable or include_static)
+
+        if _matches_catalog(sibling, contributes):
+            rows = quotes.catalog(sibling, needs, revisions, contributes)
+            catalogs[name] = [o for o in rows if contributes(o)]
 
 
 def _merge_wallets(offers: list[Offer], catalogs: dict[str, list[Offer]]) -> list[Offer]:
@@ -440,6 +488,8 @@ def _merge_wallets(offers: list[Offer], catalogs: dict[str, list[Offer]]) -> lis
     live_sources: dict[Wallet, set[str]] = {}
     for provider, catalog in catalogs.items():
         for o in catalog:
+            if o.provider_id != provider:
+                continue
             key = wallet(o)
             prior = wallet_bounds.get(key, o.account_balance)
             wallet_bounds[key] = balance_bound(prior, o.account_balance)
@@ -513,6 +563,11 @@ def warm_matches(
     )
 
 
+def warm_quote(offer: Offer, lease: sqlite3.Row, compute: dict[str, ComputeAdapter]) -> Offer:
+    previous = Offer(**json.loads(lease["spec_requested_json"]))
+    return _committed_quote(offer, previous, lease["rate_per_hour"], compute)
+
+
 def warm_delta(grant: sqlite3.Row, lease: sqlite3.Row, target: float, can_extend: bool) -> float | None:
     """Return the additional billable seconds, or None if extension is forbidden."""
     if target <= lease["stop_by"]:
@@ -563,10 +618,10 @@ def admissible(
                 ).fetchone()
                 if not warm_row:
                     continue
-                offer = replace(offer, rate_per_hour=warm_row["rate_per_hour"])
                 extra = warm_delta(live, warm_row, now + spec.duration_s, can_ext)
                 if extra is None:
                     continue
+                offer = warm_quote(offer, warm_row, compute)
                 delta = extra
             admit(c, live, offer, delta, now=clock())
         except BudgetExceeded as exc:
