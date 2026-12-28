@@ -63,6 +63,7 @@ from .autodl_client import (
     AutoDLClient,
     BalanceCache,
     InstanceProof,
+    ProvisionTimeout,
     is_managed_row,
     is_not_found_error,
     is_saving_image_error,
@@ -627,15 +628,16 @@ class AutoDLAdapter(DetachedLease):
                 )
             time.sleep(min(3.0, max(0.2, deadline - time.time())))
 
-    def _power_on_pending(self, slot: Path) -> bool:
-        marker = slot / "powering_on"
+    def _provision_pending(self, slot: Path, observed_at: float) -> bool:
+        marker = slot / ("powering_on" if self.pinned_instance_uuid else "pending")
         try:
             value = marker.read_text(encoding="utf-8").strip()
-            # Older controllers wrote an empty file before the POST.
-            deadline = float(value) if value else marker.stat().st_mtime + self.pending_verify_timeout_s
+            # Older controllers wrote an empty powering_on file before the POST.
+            if not value and self.pinned_instance_uuid:
+                return observed_at < marker.stat().st_mtime + self.pending_verify_timeout_s
         except FileNotFoundError:
             return False
-        return time.time() < deadline
+        return observed_at < float(value)
 
     def _reject_pinned_locked(self, slot: Path) -> None:
         """Drop a claim that never started the machine, without stopping an external boot."""
@@ -646,12 +648,32 @@ class AutoDLAdapter(DetachedLease):
             if self._owner() == slot.parent.name:
                 (self.root / "owner").unlink()
 
-    def _provision_timeout(self, slot: Path, fence: str, deadline: float) -> float:
-        """Check the claim after request preparation, immediately before a paid POST."""
-        remaining = 0.0 if self._bootstrap_cancelled(slot, fence, deadline) else deadline - time.time()
-        if remaining <= 0:
-            raise CapacityUnavailable("lease cancelled or expired before AutoDL provisioning")
-        return min(self.control_timeout_s, remaining)
+    def _provision_timeout(
+        self,
+        slot: Path,
+        fence: str,
+        deadline: float,
+        *,
+        visibility_limit: float = float("inf"),
+    ) -> ProvisionTimeout:
+        """Re-arm visibility at dispatch, then check the claim after the marker write."""
+
+        def refresh() -> None:
+            nonlocal deadline
+            # Token I/O and connection setup can consume the entire original window.
+            # stop_by forbids a new POST, but cannot prove an earlier POST had no effect.
+            marker = "powering_on" if self.pinned_instance_uuid else "pending"
+            until = min(visibility_limit, time.time() + self.pending_verify_timeout_s)
+            write_marker(slot / marker, str(until))
+            deadline = min(deadline, until)
+
+        def remaining() -> float:
+            left = 0.0 if self._bootstrap_cancelled(slot, fence, deadline) else deadline - time.time()
+            if left <= 0:
+                raise CapacityUnavailable("lease cancelled or expired before AutoDL provisioning")
+            return min(self.control_timeout_s, left)
+
+        return ProvisionTimeout(remaining, refresh)
 
     def _power_on_pinned(
         self, slot: Path, spec: EnsureSpec, uid: str, deadline: float, profile: ImageProfile
@@ -690,7 +712,7 @@ class AutoDLAdapter(DetachedLease):
                     # power_on never masquerades as an adopted GPU instance.
                     write_marker(slot / "powering_on", str(time.time() + self.pending_verify_timeout_s))
                     write_marker(slot / "instance_uuid", uid)
-                    timeout = partial(self._provision_timeout, slot, spec.fence, deadline)
+                    timeout = self._provision_timeout(slot, spec.fence, deadline)
                     self._client.power_on(uid, timeout=timeout)
                 else:
                     write_marker(slot / "instance_uuid", uid)
@@ -768,7 +790,7 @@ class AutoDLAdapter(DetachedLease):
                 instance_uuid = self.pinned_instance_uuid
                 installed = self._power_on_pinned(slot, spec, instance_uuid, deadline, profile)
             else:
-                instance_uuid, closed = self._create_instance(slot, spec, profile, deadline)
+                instance_uuid, closed = self._create_instance(slot, spec, profile, create_by, stop_by)
                 if closed:
                     return EnsureResult(instance_uuid, spec.offer)
             endpoint = self._first_endpoint(slot, instance_uuid, spec, profile, installed, deadline)
@@ -837,7 +859,7 @@ class AutoDLAdapter(DetachedLease):
         return instance_uuid, host, port
 
     def _create_instance(
-        self, slot: Path, spec: EnsureSpec, profile: ImageProfile, deadline: float
+        self, slot: Path, spec: EnsureSpec, profile: ImageProfile, create_by: float, stop_by: float
     ) -> tuple[str, bool]:
         """Return the acknowledged UUID and whether release raced the create."""
         d, did = slot.parent, slot.parent.name
@@ -857,7 +879,9 @@ class AutoDLAdapter(DetachedLease):
         if self.data_center_list:
             body["data_center_list"] = list(self.data_center_list)
         try:
-            timeout = partial(self._provision_timeout, slot, spec.fence, deadline)
+            timeout = self._provision_timeout(
+                slot, spec.fence, min(create_by, stop_by), visibility_limit=create_by + 120
+            )
             instance_uuid = self._client.create_instance(body, timeout=timeout)
             with slot_lock(d):
                 self._remember_uuid(d, instance_uuid)
@@ -1104,7 +1128,7 @@ class AutoDLAdapter(DetachedLease):
         terminal_statuses: frozenset[str],
     ) -> InspectResult | None:
         did = slot.parent.name
-        powering_on = bool(self.pinned_instance_uuid) and self._power_on_pending(slot)
+        powering_on = bool(self.pinned_instance_uuid) and self._provision_pending(slot, time.time())
         if (
             not (slot / "active").exists()
             and not (slot.parent / "release").exists()
@@ -1332,6 +1356,9 @@ class AutoDLAdapter(DetachedLease):
             (d / "released").touch()
             return ReleaseResult(True, never_created=True)
 
+        # Compare the latest intent with the start of the probe. A slow reply
+        # can carry a stale observation across the end of the visibility window.
+        observed_at = time.time()
         inventory = [] if self.pinned_instance_uuid else self.list_instances()
         if any(
             is_managed_row(r, did) and row_uuid(r) not in self.ignore_instance_uuids for r in inventory
@@ -1348,7 +1375,7 @@ class AutoDLAdapter(DetachedLease):
         if proof.state == "ABSENT":
             if self.pinned_instance_uuid:
                 return ReleaseResult(False, warning="AutoDL pinned instance missing")
-            if pending(first) and not proof.uid:
+            if not proof.uid and self._provision_pending(first, observed_at):
                 return ReleaseResult(False, warning="AutoDL creation still pending")
             never_created = not (proof.uid or backend_ref or any(d.glob("*/active")))
             (d / "released").touch()
@@ -1357,7 +1384,11 @@ class AutoDLAdapter(DetachedLease):
         (d / "released").unlink(missing_ok=True)
         # A stale shutdown snapshot does not cancel a power_on. During its
         # visibility window require a fresh running -> power_off -> stopped proof.
-        if self.pinned_instance_uuid and proof.status != "running" and self._power_on_pending(first):
+        if (
+            self.pinned_instance_uuid
+            and proof.status != "running"
+            and self._provision_pending(first, observed_at)
+        ):
             return ReleaseResult(False, warning="AutoDL power_on still pending")
         warning = self._cleanup_pinned(did, proof.status)
         failure = self._release_one_instance(did, proof.uid, proof.status)

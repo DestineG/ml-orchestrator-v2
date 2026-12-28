@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from . import acquisition, recovery
 from ._master_context import MasterContext, SyncFn
 from .adapters.compute_autodl import AutoDLAdapter
+from .adapters.storage_gdrive import drive_observation
 from .agent.node_agent import redact
 from .diagnostics import scoped
 from .observations import classify, probe_delay, prune_checkpoints, recover_deadlines
@@ -26,6 +27,7 @@ from .teardown import (
     ProbeExpired,
     bounded_probe,
     map_store_io,
+    pending_bindings,
     renewal_budget,
     retirement,
 )
@@ -38,6 +40,14 @@ from .types import (
     TaskSpec,
     is_strict_deadline,
 )
+
+# Check the same task before delivery and again before recording the acknowledgement.
+_RENEWABLE = """t.task_lease_id=? AND t.device_lease_id=? AND t.generation=?
+    AND t.phase='running' AND NOT t.token_revoked AND NOT t.stop_requested
+    AND EXISTS(SELECT 1 FROM device_leases d JOIN grants g USING(grant_id)
+        WHERE d.device_lease_id=t.device_lease_id AND d.generation=t.generation
+        AND d.grant_id=t.grant_id AND g.status!='revoked' AND d.phase='active'
+        AND NOT d.release_requested AND NOT d.device_released AND d.stop_by>?)"""
 
 
 @dataclass(slots=True)
@@ -327,13 +337,9 @@ class ReconcilerMixin(MasterContext):
             message: Json = {"storage_id": key, "access_token": token}
             if expiry:
                 message["expires_at"] = expiry
-            # OAuth can block past cancellation, expiry or a generation change.
+            # A warm device can outlive its task without a generation change.
             if not self.db.rows(
-                """SELECT 1 FROM device_leases WHERE device_lease_id=? AND generation=?
-                AND phase='active' AND NOT release_requested AND stop_by>?""",
-                did,
-                gen,
-                self.clock(),
+                f"SELECT 1 FROM task_leases t WHERE {_RENEWABLE}", tid, did, gen, self.clock()
             ):
                 return None
             self.compute[d["provider_id"]].send_control(did, gen, message)
@@ -384,11 +390,8 @@ class ReconcilerMixin(MasterContext):
             for key, previous in json.loads(prior[0] or "{}").items():
                 expiries[key] = max(previous, expiries.get(key, 0))
             c.execute(
-                """UPDATE task_leases SET refreshed_at=max(coalesce(refreshed_at,?1),?1),token_expiries_json=?2
-                WHERE task_lease_id=?3 AND device_lease_id=?4 AND generation=?5
-                AND phase='running' AND NOT token_revoked AND NOT stop_requested
-                AND EXISTS(SELECT 1 FROM device_leases WHERE device_lease_id=?4 AND generation=?5
-                    AND phase='active' AND NOT release_requested AND NOT device_released AND stop_by>?6)""",
+                f"""UPDATE task_leases AS t SET refreshed_at=max(coalesce(refreshed_at,?1),?1),
+                token_expiries_json=?2 WHERE {_RENEWABLE}""",
                 (now, json.dumps(expiries), tid, d["device_lease_id"], d["generation"], self.clock()),
             )
 
@@ -697,7 +700,10 @@ class ReconcilerMixin(MasterContext):
             gen,
         )
         try:
-            with self.diag.scope(device=did, generation=gen):
+            with (
+                self.diag.scope(device=did, generation=gen),
+                drive_observation(pending_bindings(self.root, d)),
+            ):
                 terminal = bool(verification and verification[0]["receipt_ref"]) or scan.sync(
                     self.db, self.storage, d, self.diag, clock=scan.clock
                 )

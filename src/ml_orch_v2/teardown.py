@@ -88,10 +88,14 @@ def bounded_probe[T](probe: Callable[[], T], timeout: float, *, key: Hashable | 
         finally:
             forget()
 
+    thread = None
     try:
-        threading.Thread(target=copy_context().run, args=(worker,), daemon=True).start()
-    except RuntimeError:
-        forget()
+        thread = threading.Thread(target=copy_context().run, args=(worker,), daemon=True)
+        thread.start()
+    except Exception:
+        # A started worker owns the slot, even if start() reports a late failure.
+        if thread is None or thread.ident is None:
+            forget()
         raise
     if not wait([reply], timeout=max(0, deadline - monotonic())).done:
         with _probes:
@@ -128,9 +132,13 @@ def renewal_budget() -> Iterator[None]:
 
 
 def renewal_pending(root: Path, row: Json) -> bool:
+    return bool(pending_bindings(root, row))
+
+
+def pending_bindings(root: Path, row: Json) -> frozenset[str]:
     task = (root, row["device_lease_id"], row["generation"])
     with _renewal_lock:
-        return any(binding[:3] == task for binding in _renewing)
+        return frozenset(binding[3] for binding in _renewing if binding[:3] == task)
 
 
 def map_store_io(
@@ -171,8 +179,13 @@ def map_store_io(
             _start_io(partial(copy_context().run, drain))
     except BaseException:
         with _renewal_lock:
+            unstarted = {result for _, result in jobs}
             _renewing.difference_update((*task, key) for key, _ in jobs)
             jobs.clear()
+        # The maintenance daemon owns the device slot until all claimed jobs
+        # finish. Foreground callers still detach on a startup failure.
+        if _supervised_renewal.get():
+            wait(set(results) - unstarted)
         raise
     # Maintenance already runs inside _supervise_io. Its daemon retains one of
     # four slots until the batch exits, even after the supervisor detaches.

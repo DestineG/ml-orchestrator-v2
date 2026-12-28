@@ -342,24 +342,15 @@ class ReverseTunnelManager:
         operation: Callable[[float], T],
         *,
         late: Callable[[Future[T]], None] | None = None,
+        abandoned: threading.Event | None = None,
         timeout: float = float("inf"),
     ) -> T:
         result: Future[T] = Future()
         deadline = time.monotonic() + min(timeout, self._process_timeout)
-        abandoned = delivered = False
+        deferred = abandoned or threading.Event()
+        delivered = False
 
-        def run() -> None:
-            nonlocal delivered
-            try:
-                result.set_result(operation(deadline))
-            except BaseException as exc:  # noqa: BLE001 - re-raise on the calling thread
-                result.set_exception(exc)
-            # Transfer the handle or retain the reservation through late cleanup.
-            with _worker_lock:
-                if not abandoned:
-                    _active_leases.discard(key)
-                    delivered = True
-                    return
+        def retire() -> None:
             try:
                 if late is not None:
                     with suppress(Exception):
@@ -368,23 +359,53 @@ class ReverseTunnelManager:
                 with _worker_lock:
                     _active_leases.discard(key)
 
-        # Never register the worker with an executor that joins it at exit.
-        worker = threading.Thread(
-            target=copy_context().run, args=(run,), name="ssh-tunnel-process", daemon=True
-        )
-        key = _check_idle(d, reserve=True)
-        try:
-            worker.start()
-        except BaseException:
+        def run() -> None:
+            nonlocal delivered
+            try:
+                result.set_result(operation(deadline))
+            except BaseException as exc:  # noqa: BLE001 - re-raise on the calling thread
+                result.set_exception(exc)
             with _worker_lock:
-                _active_leases.discard(key)
-            raise
-        worker.join(timeout=max(0, deadline - time.monotonic()))
+                if not deferred.is_set():
+                    delivered = True
+                    return
+            retire()
+
+        def start(target: Callable[[], None]) -> threading.Thread:
+            # Never register the worker with an executor that joins it at exit.
+            try:
+                worker = threading.Thread(
+                    target=copy_context().run, args=(target,), name="ssh-tunnel-process", daemon=True
+                )
+                worker.start()
+                return worker
+            except BaseException:
+                with _worker_lock:
+                    _active_leases.discard(key)
+                raise
+
+        key = _check_idle(d, reserve=True)
+        worker = start(run)
+        interrupted: BaseException | None = None
+        try:
+            worker.join(timeout=max(0, deadline - time.monotonic()))
+        except BaseException as exc:  # noqa: BLE001 - first transfer ownership to late cleanup
+            interrupted = exc
+        # The reservation belongs to the worker until the caller accepts the result.
         with _worker_lock:
-            if not delivered:
-                abandoned = True
-                raise _TunnelTimeout("SSH reverse tunnel operation timed out")
-        return result.result(timeout=0)
+            if delivered and interrupted is None:
+                _active_leases.discard(key)
+            else:
+                deferred.set()
+        if not deferred.is_set():
+            return result.result(timeout=0)
+        if delivered:
+            # An interrupt raced the worker's return. The caller holds the
+            # device lock, so a fresh daemon must perform the pending cleanup.
+            start(retire)
+        if interrupted is not None:
+            raise interrupted
+        raise _TunnelTimeout("SSH reverse tunnel operation timed out")
 
     def _stop_process(
         self, proc: subprocess.Popen[bytes] | None, meta: Json | None, deadline: float
@@ -476,17 +497,18 @@ class ReverseTunnelManager:
 
         startup: Json = {"pending": True, "id": uuid4().hex}
         write_marker(d / _PENDING, json.dumps(startup))
+        abandoned = threading.Event()
         try:
             proc = self._supervise(
                 d,
                 lambda end: self._launch(d, host, port, ordered, end, cancelled),
                 timeout=_remaining(d, deadline, cancelled),
                 late=lambda result: self._retire_late(d, startup, result),
+                abandoned=abandoned,
             )
-        except _TunnelTimeout:
-            raise
         except BaseException:
-            (d / _PENDING).unlink(missing_ok=True)
+            if not abandoned.is_set():
+                (d / _PENDING).unlink(missing_ok=True)
             raise
         self._bind(d, proc, desired, startup, deadline, cancelled)
 
@@ -498,6 +520,9 @@ class ReverseTunnelManager:
                 return
             if identity is None:
                 (d / _PENDING).unlink()
+                key = d.resolve()
+                if (cached := self._procs.get(key)) and cached[0] == startup["id"]:
+                    self._procs.pop(key)
             else:
                 write_marker(d / _PENDING, json.dumps(startup | identity))
 
@@ -528,6 +553,17 @@ class ReverseTunnelManager:
         if type(birth) is not int or birth <= 0 or proc.poll() is not None:
             raise OSError("SSH reverse tunnel has no verifiable birth timestamp")
         return {"pid": proc.pid, "birth": birth}
+
+    def _late_identity(
+        self, d: Path, startup: Json, proc: subprocess.Popen[bytes], reply: Future[Json]
+    ) -> None:
+        if reply.exception() is None:
+            survivor: Json | None = reply.result()
+        else:
+            # Only this worker still owns a handle. A peer seeing the pending
+            # PID alone could never safely signal this failed startup.
+            survivor = self._discard_startup(proc, time.monotonic() + self._process_timeout)
+        self._finish_late(d, startup, survivor)
 
     def _bind(
         self,
@@ -568,7 +604,7 @@ class ReverseTunnelManager:
             identity = self._supervise(
                 d,
                 lambda _: self._bound_identity(proc),
-                late=lambda reply: self._finish_late(d, startup, reply.result()),
+                late=lambda reply: self._late_identity(d, startup, proc, reply),
             )
             _remaining(d, deadline, cancelled)
             write_marker(d / "tunnel.json", json.dumps(desired | identity))

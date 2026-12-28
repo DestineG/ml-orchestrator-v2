@@ -12,6 +12,7 @@ import threading
 import time
 from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from copy import copy
 from datetime import datetime
 from io import BytesIO
@@ -33,6 +34,18 @@ from ..protocols import (
 )
 from ..types import ComputeCapabilities, Json, ObjectMeta, ReadOnlyViolationError
 from .remote import slot_lock
+
+_pending_credentials = ContextVar[frozenset[str]]("pending_drive_credentials", default=frozenset())
+
+
+@contextmanager
+def drive_observation(pending: frozenset[str]) -> Iterator[None]:
+    """Use cached credentials for bindings still renewing after the foreground wait."""
+    token = _pending_credentials.set(pending)
+    try:
+        yield
+    finally:
+        _pending_credentials.reset(token)
 
 
 def _folder_lock_dir(remote: str) -> Path:
@@ -229,12 +242,18 @@ class GDriveAdapter(Service):
     def token_expires_at(self) -> float:
         return self.expiry(self.remote)
 
-    def token(self, remote: str = "", min_ttl: float = 60) -> str:
-        remote = remote or self.remote
+    def _cached_token(self, remote: str, min_ttl: float) -> str | None:
         with self._lock:
             if self.expiry(remote) > time.time() + min_ttl:
                 return self._tokens[remote][0]
-        return self.refresh_token(remote)
+        pending = _pending_credentials.get()
+        if self.storage_id in pending or f"{self.storage_id}:{remote}" in pending:
+            raise TimeoutError("Drive credential renewal pending")
+        return None
+
+    def token(self, remote: str = "", min_ttl: float = 60) -> str:
+        remote = remote or self.remote
+        return self._cached_token(remote, min_ttl) or self.refresh_token(remote)
 
     @retry_api
     def exists(self, uri: str) -> bool:
@@ -358,11 +377,16 @@ class GDriveAdapter(Service):
         )
 
     def read_small(self, uri: str) -> bytes:
+        # rclone metadata can itself try OAuth. Defer the whole read when
+        # this binding has no usable credential and a refresh is in flight.
+        remote = urlsplit(uri).netloc
+        if _pending_credentials.get():
+            self._cached_token(remote, 60)
         m = self.stat(uri)
         if m.size_bytes >= SMALL:
             raise ValueError("oversized control object")
         url = drive_url(self.api, "/drive/v3/files/" + m.file_id, alt="media")
-        token = self.token(urlsplit(uri).netloc)
+        token = self.token(remote)
 
         @retry_api
         def read() -> bytes:

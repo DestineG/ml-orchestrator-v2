@@ -52,6 +52,13 @@ from .remote import (
 
 __all__ = ["SSHAdapter", "cleanup_lease"]
 
+_DISPATCH = "bootstrap_dispatched"
+
+
+def _mark_active(slot: Path) -> None:
+    mark(slot, slot.parent.name)
+    (slot / _DISPATCH).unlink(missing_ok=True)
+
 
 def _argv(name: str, args: tuple[str, ...]) -> tuple[str, ...]:
     if (
@@ -407,6 +414,28 @@ class SSHAdapter(DetachedLease):
         except Exception as exc:  # noqa: BLE001 - callbacks can fail with credential-bearing errors
             raise BootstrapFailed(f"SSH {step} failed ({type(exc).__name__})") from None
 
+    def start(
+        self,
+        slot: Path,
+        spec: EnsureSpec,
+        stop_by: float,
+        gpus: tuple[int, ...] | None = None,
+        *,
+        create_by: float | None = None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> None:
+        # A crash after dispatch may leave neither an ACK nor an exception.
+        # A claim or completed preflight alone does not establish dispatch.
+        try:
+            write_marker(slot / _DISPATCH, "")
+        except OSError as exc:
+            raise BootstrapFailed(f"SSH dispatch marker failed ({type(exc).__name__})") from None
+        try:
+            super().start(slot, spec, stop_by, gpus, create_by=create_by, cancelled=cancelled)
+        except (ControlNotStarted, BootstrapFailed):
+            (slot / _DISPATCH).unlink(missing_ok=True)
+            raise
+
     def ensure(
         self,
         device_lease_id: str,
@@ -435,7 +464,7 @@ class SSHAdapter(DetachedLease):
             self.start(slot, spec, stop_by, self.gpus, create_by=create_by)
             with slot_lock(d):
                 if not (d / "release").exists():
-                    mark(slot, did)
+                    _mark_active(slot)
         except (OSError, subprocess.SubprocessError) as exc:
             if ready_by is None:
                 raise
@@ -461,13 +490,15 @@ class SSHAdapter(DetachedLease):
             if (d / "release").exists() or (slot / "rejected").exists():
                 continue
             active = (slot / "active").exists()
+            dispatched = (slot / _DISPATCH).exists()
+            uncertain = (slot / "uncertain").exists()
             if not active and not self._owns_claim(slot):
                 # A lost owner file is not proof that an unacknowledged startup failed.
-                if not (slot / "uncertain").exists() and not self._tunnels.has_evidence(d):
+                if not dispatched and not uncertain and not self._tunnels.has_evidence(d):
                     continue
                 state = "unknown"
-            elif not active and not (slot / "uncertain").exists() and pending(slot):
-                if gen == 1 and not (slot / "powering_on").exists():
+            elif not active and not uncertain and pending(slot):
+                if gen == 1 and not dispatched and not (slot / "powering_on").exists():
                     continue
                 state = "unknown"
             else:
@@ -507,20 +538,21 @@ class SSHAdapter(DetachedLease):
         if not active and state in ("running", "finished"):
             with slot_lock(d):
                 if not (d / "release").exists():
-                    mark(slot, d.name)
+                    _mark_active(slot)
         return state
 
     @staticmethod
-    def _has_started(first: Path) -> bool:
+    def _has_started(d: Path) -> bool:
         # Acknowledged shutdown can precede both supervisor activation and
         # provider STOPPED. Keep this distinct from a never-powered claim.
-        return any((first / name).exists() for name in ("powering_on", "active", "stop_sent"))
+        markers = ("powering_on", "active", "stop_sent")
+        return any((d / "1" / name).exists() for name in markers) or any(d.glob(f"*/{_DISPATCH}"))
 
     def _release_unowned(self, d: Path, backend_ref: str | None) -> ReleaseResult:
         # Release can win between claim() and acquisition of the GPU slot.
         first = d / "1"
         if not (d / "released").exists() and (
-            self._has_started(first) or self._tunnels.has_evidence(d) or any(d.glob("*/uncertain"))
+            self._has_started(d) or self._tunnels.has_evidence(d) or any(d.glob("*/uncertain"))
         ):
             return ReleaseResult(False, warning="SSH lease owner mismatch")
         if first.exists():
@@ -547,7 +579,7 @@ class SSHAdapter(DetachedLease):
             except Exception as exc:  # noqa: BLE001 - custom termination must not block paid shutdown
                 warnings.append(f"SSH tunnel cleanup failed ({type(exc).__name__})")
             tunnel_pending = bool(warnings)
-            never_powered = bool(self.power_on_command) and not self._has_started(first)
+            never_powered = bool(self.power_on_command) and not self._has_started(d)
         # SSH cleanup is fenced by the lease ID. It may overlap a peer's retry.
         if not never_powered and not (first / "stop_sent").exists():
             try:

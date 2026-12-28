@@ -125,6 +125,8 @@ reverse_tunnel = true
 
 Make start and stop commands safe to repeat. A stale `stopped` report may precede a delayed start. After a lost start acknowledgement, a failed stop keeps the slot reserved even if the readiness window has elapsed. Without a status command, an uncertain start may require manual verification. Keep the target, key path and power controls unchanged until release is confirmed.
 
+Immediately before invoking the SSH bootstrap, the controller writes `bootstrap_dispatched` in the generation directory. It removes the marker on confirmed activation or proof that the command never started. If the controller loses the acknowledgement and the target's `owner` file disappears, the marker keeps the lease unresolved. Preserve the lease directory for reconciliation. A contender that never acquired the slot writes no dispatch marker.
+
 **Release.** With a `stop_command`, `auto` selects managed shutdown. Without power commands, a billed target requires explicit `release_mode = "cleanup"`. This mode cleans up the lease and returns its GPU slot. **The host remains running and charges can continue.** Arrange external shutdown and verify billing with the provider.
 
 **Shutdown and retained files.** On managed-shutdown SSH and pinned AutoDL, the controller attempts remote process, sandbox and input cache cleanup before shutdown. This cleanup is best-effort. A failed SSH cleanup does not delay the stop request. For a known running SSH host, the controller checks for `stopped` when a `status_command` is configured. Otherwise it requires a successful stop command. AutoDL verifies the stopped state by UUID.
@@ -133,11 +135,17 @@ After shutdown is confirmed and local tunnels have been retired, `device_release
 
 **Balance.** Use `balance_command` to report a finite live balance in the billing unit. The cache lasts 20 seconds by default. Set `usage_cache_ttl_s = 0` to disable it. A failed command or invalid value blocks admission when the Grant sets `min_balance`. Without a command, `account_balance` is an opening estimate for this state database. Admission subtracts all settled charges and outstanding reservations for the wallet across Grants, including after restart. Use live reporting for top-ups or spending outside the controller.
 
-All configured targets sharing the billing unit and account can contribute live balances, even when the task cannot use their hardware or storage. Warm handoffs retain the lower opening estimate and require every live source committed to the lease. Restore any missing sources before retrying a handoff.
+Each paid `run extend` checks all configured targets sharing the billing unit and account for live balances, including newly added targets outside the Grant or with incompatible hardware or storage. Extensions and warm handoffs keep the committed rate, the lowest recorded opening estimate and all required live sources. The controller saves changes to `wallet_live_providers` and `wallet_opening_balance` in the same transaction as the new deadline and reservation. If an extension lowers the opening estimate from 20 to 8, restarting with 20 leaves that lease capped at 8.
+
+For older leases that lack both `wallet_opening_balance` and `balance_refreshable`, the controller recovers the stored `account_balance` as an opening estimate only for an SSH target configured for static balance. Historical live quotes remain separate.
+
+If a required source disappears, restore it before extending or reusing that lease. Planning and dispatch can still select an eligible candidate on a different wallet. An explicit device request stays tied to that device.
 
 **Loopback storage.** Set `reverse_tunnel = true` to forward explicitly ported IPv4 and IPv6 loopback endpoints in HTTP(S) storage and presigned URLs. The controller records addresses and ports without query parameters. This adds `ssh_tunnel` to the default network zones. If you supply `network_zones` yourself, include `ssh_tunnel` and use `reachable_from = ["ssh_tunnel"]` on the controller's HTTP storage. Forwarding defaults to off.
 
-SSH and AutoDL record tunnel startup in `tunnel_pending.json` before launching SSH. A blocked launcher cannot hold up authorized shutdown indefinitely. The worker reaps late process handles. The controller retains the lease until it can confirm tunnel cleanup. A PID without a verified creation time cannot authorize a signal. Keep the lease markers intact and repeat reconciliation after the launcher returns.
+SSH and AutoDL keep the requested endpoints in `tunnel_desired.json`. Before launching SSH they write `tunnel_pending.json` with a startup ID and add the PID when a handle arrives. A timeout or interruption leaves the pending record with the cleanup worker. If a late process identity lookup fails, that worker uses its original handle to attempt termination. The pending record can retain the verified identity of a surviving process.
+
+After a successful bind, `tunnel.json` contains the endpoints and verified process identity. After a failed bind, it can instead contain only `pid` and `birth` for a surviving process. That record authorizes cleanup only after a matching creation-time check. It does not establish a usable forward. Authorized shutdown can proceed while cleanup is pending, but the controller retains the lease until cleanup is confirmed. Keep the markers intact and repeat reconciliation. A PID alone never authorizes a signal.
 
 ### AutoDL Container Instance Pro
 
@@ -180,6 +188,8 @@ The default for pinned targets is `"stop"` and `"release"` is rejected. Each UUI
 
 The adapter claims exclusive local ownership, queries the specified instance and calls `POST /api/v1/dev/instance/pro/power_on` with `payload="gpu"` when stopped. An already running GPU instance can be adopted. A running CPU-only instance is busy. A lost power-on response requires verification. On release, the adapter confirms shutdown before relinquishing ownership. Remote cleanup is best-effort. Check the retained disk for leftover sandbox and cache files and verify storage charges separately.
 
+For both create and power-on requests, the adapter prepares the token and opens the HTTP connection before refreshing the visibility deadline and checking cancellation, lease identity and remaining time one last time. A release during connection setup prevents the paid POST. After dispatch, an empty inventory or stale `shutdown` observation from within the verification window cannot establish that the request had no effect. The window starts at dispatch. The adapter sets `pending_verify_timeout_s` to the greater of 330 seconds and `ready_timeout_s + 30`. For ephemeral creation the window also ends no later than 120 seconds after `create_by`.
+
 **Shared inputs.** For repeated runs in one center, provision a versioned, read-only dataset once under `/autodl-fs/data/<version>`. Verify that each selected instance sees the same mount and manifest. Pass that worker path directly to the trainer for a pre-provisioned dataset. This bypasses controller sealing, so record the manifest digest in your experiment. To use `input_roots` instead, provide a storage service visible to both controller and worker. A shared POSIX target requires the same paths, a matching `volume_id` in `mounted_volumes` and a common network zone. Keep writable scratch on `/root/autodl-tmp` and publish results through `ML_OUTPUT_DIR`.
 
 **Loopback storage.** For an HTTP service on the controller, specify an explicit loopback port. AutoDL opens SSH reverse forwarding for the ports in the access plan. Keep the service running for the lifetime of the task. This example restricts reachability to targets that advertise `autodl_tunnel`.
@@ -207,13 +217,17 @@ HTTP and Google Drive storage accept `proxy = "auto"` (default) or `proxy = "dir
 
 For controller downloads, `transfer_timeout_s` covers connection setup, retries and the media body, including slow trickles. Each read has at most 60 seconds and is also bounded by the remaining total time. Set this high enough for the largest artifact. Drive metadata and OAuth use separate limits. Worker input stalls use `input_stall_s`.
 
+**Credential renewal.** Foreground reconciliation waits up to the storage timeout for a batch of renewals, with a shared 20-second wait limit across all devices in the pass. A timeout records `refresh_pending`. While the same binding is renewing, Drive reads use a valid cached token or report temporary unavailability for that scan. The controller rechecks the running task, device generation, deadline, stop and revocation flags before sending credentials and recording delivery. A warm device cannot receive renewals for its previous task.
+
+The CLI reports `renewal_pending=true` in `reconcile` and `run status` while renewal is still outstanding for a running task. Run reconciliation again if a short-lived command exits before delivery. Background maintenance services up to four devices concurrently for renewal. If a worker fails to start, the device keeps its slot until the other bindings already in progress finish.
+
 ## Default tuning parameters
 
 | Scope | Key | Default | Notes |
 |---|---|---|---|
 | `[master]` | `poll_interval_s` | `5.0` | Remote wait cadence (use `10–20s` for long Colab runs) |
 | `[master]` | `heartbeat_timeout_s` | `180.0` | Keep comfortably above `heartbeat_interval_s` |
-| `[master]` | `drive_refresh_lead_s` / `interval_s` | `600` / `2100` | Drive 1h token proactive refresh thresholds |
+| `[master]` | `drive_refresh_lead_s` / `drive_refresh_interval_s` | `600` / `2100` | Drive 1h token proactive refresh thresholds |
 | `Grant` | `max_concurrent_devices` / `max_retries_per_run` | `2` / `3` | Retry limit applies to run failures, never 0-CU capacity queuing |
 | `Grant` | `max_handoff_s` / `default_acquire_timeout_s` | `900` / `0` | Set `default_acquire_timeout_s = 1800`–`3600` for contested GPUs |
 | `TaskSpec` | `download_workers` / `input_stall_s` | `4` (1–16) / `120` | Parallel input staging and per-stream stall timeout |

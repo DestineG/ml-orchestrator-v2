@@ -608,15 +608,24 @@ class SchedulerMixin(MasterContext):
             )
             else "exponential"
         )
+        unavailable: dict[planning.Wallet, planning.WalletUnavailable] = {}
         for index, choice in enumerate(candidates):
             quoted, device, _ = choice
+            if planning.wallet(quoted) in unavailable:
+                continue
             acct_key = (quoted.provider_id, quoted.billing_account_id or "default")
             if device is None and acct_key in state.skipped_accounts:
                 continue
             later_warm = device is None and any(d is not None for _, d, _ in candidates[index + 1 :])
-            reservation = self._reserve_candidate(
-                q, spec_for_round, choice, state, later_warm=later_warm
-            )
+            try:
+                reservation = self._reserve_candidate(
+                    q, spec_for_round, choice, state, later_warm=later_warm
+                )
+            except planning.WalletUnavailable as exc:
+                if q["reuse_device"]:
+                    raise
+                unavailable[planning.wallet(quoted)] = exc
+                continue
             if reservation == "skip":
                 continue
             if reservation == "cancelled":
@@ -647,6 +656,8 @@ class SchedulerMixin(MasterContext):
                 probe_profile=probe_profile,
             )
             return
+        if unavailable:
+            raise next(iter(unavailable.values()))
         if state.rejected:
             raise state.rejected
         if spec.reuse_policy == "require":
@@ -1312,11 +1323,10 @@ class SchedulerMixin(MasterContext):
         if stale:
             raise StaleLease()
 
-    def _extension_offer(self, lease: Json) -> tuple[Offer, bool]:
+    def _extension_offer(self, lease: Json) -> Offer:
         # Some adapters return their own hardware description on activation.
         # The reservation retains the committed rate and contributing targets.
-        persisted = json.loads(lease["spec_requested_json"])
-        requested = Offer(**persisted)
+        requested = planning.reserved_offer(lease["spec_requested_json"], self.compute)
         current = replace(
             Offer(**json.loads(lease["spec_actual_json"])),
             rate_per_hour=lease["rate_per_hour"],
@@ -1325,27 +1335,25 @@ class SchedulerMixin(MasterContext):
             wallet_opening_balance=requested.wallet_opening_balance,
             wallet_live_providers=requested.wallet_live_providers,
         )
-        provider = self.compute[current.provider_id]
+        provider = self.compute.get(current.provider_id)
+        if provider is None:
+            raise planning.WalletUnavailable("wallet provider unavailable")
         if not getattr(provider, "supports_extension", True):
             raise OrchError("the provider cannot extend the assigned wall time")
-        return current, current.billing_unit != "NONE" and "wallet_live_providers" not in persisted
+        return current
 
     @staticmethod
-    def _upgrade_wallet(c: sqlite3.Connection, lease: Json, quote: Offer) -> None:
-        # Persist only the missing wallet metadata. Future extensions must still
-        # require these contributors if a target disappears after this upgrade.
-        requested = json.loads(lease["spec_requested_json"])
+    def _extension_request(raw: str, quote: Offer) -> str:
+        # Only update the wallet evidence. Keep the original hardware and rate.
+        if quote.billing_unit == "NONE":
+            return raw
+        requested = json.loads(raw)
         requested.update(
             balance_refreshable=quote.balance_refreshable,
             wallet_opening_balance=quote.wallet_opening_balance,
             wallet_live_providers=quote.wallet_live_providers,
         )
-        changed = c.execute(
-            "UPDATE device_leases SET spec_requested_json=? WHERE device_lease_id=? AND spec_requested_json=?",
-            (json.dumps(requested), lease["device_lease_id"], lease["spec_requested_json"]),
-        )
-        if not changed.rowcount:
-            raise StaleLease()
+        return json.dumps(requested)
 
     @staticmethod
     def _extension_step(
@@ -1406,9 +1414,9 @@ class SchedulerMixin(MasterContext):
             raise StaleLease()
         if not policy(self.db.one(GRANT, t["grant_id"])).allow_extension:
             raise OrchError("grant forbids extension")
-        current, legacy = self._extension_offer(lease)
+        current = self._extension_offer(lease)
         needs = TaskSpec.parse(json.loads(t["spec_json"])).needs
-        with self._wallets.transaction(self.compute, needs, current, legacy=legacy) as (c, quote):
+        with self._wallets.transaction(self.compute, needs, current) as (c, quote):
             t = c.execute(TASK, (run,)).fetchone()
             # Another attempt could have switched wallets during the quote.
             if (
@@ -1422,6 +1430,7 @@ class SchedulerMixin(MasterContext):
             now_ext = self.clock()
             if (
                 d["generation"] != t["generation"]
+                or d["spec_requested_json"] != lease["spec_requested_json"]
                 or d["stop_by"] <= now_ext
                 or d["release_requested"]
                 or t["phase"] != "running"
@@ -1436,13 +1445,12 @@ class SchedulerMixin(MasterContext):
                 return
             policy(g).check_duration(d["stop_by"] + step - d["created_at"])
             extra = admit(c, g, quote, step, now=now_ext)
-            if legacy:
-                self._upgrade_wallet(c, lease, quote)
+            requested = self._extension_request(d["spec_requested_json"], quote)
             new_stop = d["stop_by"] + step
             c.execute(
-                "UPDATE device_leases SET stop_by=?,worst_case_cost=worst_case_cost+? "
+                "UPDATE device_leases SET stop_by=?,worst_case_cost=worst_case_cost+?,spec_requested_json=? "
                 "WHERE device_lease_id=?",
-                (new_stop, extra, d["device_lease_id"]),
+                (new_stop, extra, requested, d["device_lease_id"]),
             )
             c.execute(
                 "UPDATE task_leases SET deadline_changed=1 WHERE task_lease_id=?", (t["task_lease_id"],)

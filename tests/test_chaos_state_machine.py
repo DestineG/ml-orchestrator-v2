@@ -571,6 +571,32 @@ def _function_scope(args: ast.arguments, scope: dict[str, str]) -> dict[str, str
     return local
 
 
+def _lambda_scope(
+    args: ast.arguments, call: ast.Call, scope: dict[str, str], imports: dict[str, str]
+) -> dict[str, str]:
+    # Defaults and arguments resolve at the call site, even in a class body.
+    # Free variables in the lambda still use the enclosing lexical scope.
+    local = _function_scope(args, scope)
+    positional = [*args.posonlyargs, *args.args]
+    defaults = positional[len(positional) - len(args.defaults) :]
+    values = {arg.arg: value for arg, value in zip(defaults, args.defaults, strict=True)}
+    for arg, default in zip(args.kwonlyargs, args.kw_defaults, strict=True):
+        if default is not None:
+            values[arg.arg] = default
+    for arg, value in zip(positional, call.args, strict=False):
+        if isinstance(value, ast.Starred):
+            break
+        values[arg.arg] = value
+    keyword_names = {arg.arg for arg in (*args.args, *args.kwonlyargs)}
+    for kw in call.keywords:
+        if kw.arg is not None and kw.arg in keyword_names:
+            values[kw.arg] = kw.value
+    for name, value in values.items():
+        if isinstance(value, (ast.Name, ast.Attribute)):
+            local[name] = _qualified(value, imports)
+    return local
+
+
 def _scoped_nodes(
     body: Iterable[ast.AST], postponed: bool, scope: dict[str, str], runtime: bool = True
 ) -> Iterator[tuple[ast.AST, dict[str, str], bool]]:
@@ -596,7 +622,7 @@ def _scoped_nodes(
             yield from visit(function.args, imports, active)
             for argument in (*node.args, *node.keywords):
                 yield from visit(argument, imports, active)
-            local = _function_scope(function.args, scope)
+            local = _lambda_scope(function.args, node, scope, imports)
             yield from _scoped_nodes([function.body], postponed, local, active)
             return
         if isinstance(node, ast.If) and _qualified(node.test, imports) in {
@@ -922,6 +948,22 @@ def test_python38_rejects_immediate_lambda_before_rebinding(source: str) -> None
         _check_python38("remote.bootstrap", source)
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from collections import deque as Q\n(lambda T: T[int])(Q)",
+        "from collections import deque as Q\n(lambda T: T[int])(T=Q)",
+        "from importlib import import_module as load\n(lambda load=load: load('ml_orch_v2'))()",
+        "import importlib as lib\n(lambda *, load=lib.import_module: load('zoneinfo'))()",
+        "from collections import deque as Q\n(lambda **kw: Q[int])(Q=int)",
+    ],
+    ids=("positional", "keyword", "default", "keyword-only-default", "free-variable"),
+)
+def test_python38_rejects_immediate_lambda_aliases(source: str) -> None:
+    with pytest.raises(AssertionError, match="remote.bootstrap:2"):
+        _check_python38("remote.bootstrap", source)
+
+
 @pytest.mark.parametrize("source", ["import ml_orch_v2.types", "from . import types"])
 def test_python38_rejects_controller_dependencies_in_remote_scripts(source: str) -> None:
     with pytest.raises(AssertionError, match="health.source:1"):
@@ -935,6 +977,7 @@ def test_python38_definition_time_and_late_globals() -> None:
 from collections import deque as Late
 (lambda: Q[int])()
 (lambda Late: Late[int])(Q)
+(lambda T=Late: T[int])(T=Q)
 g = lambda Q=Q: (Q[int], Late[int])
 @wrap(Q[int])
 def f(Q: Q[int] = Q[int]) -> Q[int]:
