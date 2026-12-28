@@ -219,6 +219,12 @@ class StorageRegistry:
         self.services, self.root = services, root
 
     def locate(self, uri: str) -> tuple[StorageService, str]:
+        service, path = self._locate(uri)
+        if isinstance(service, GDriveAdapter):
+            service = service.for_observation()
+        return service, path
+
+    def _locate(self, uri: str) -> tuple[StorageService, str]:
         path = canonical(uri)
         if isinstance(path, str) and path.startswith("store://"):
             u = urlsplit(path)

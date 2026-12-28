@@ -61,6 +61,7 @@ def bounded_probe[T](probe: Callable[[], T], timeout: float, *, key: Hashable | 
         raise TimeoutError
     deadline = monotonic() + timeout
     identity = key if key is not None else id(probe)
+    reply: Future[T] = Future()
     # A concurrent observer needs its own fresh result after the revision read.
     # Never share an older reply or start another thread behind a wedged call.
     peer = replace(key, targeted=not key.targeted) if isinstance(key, InventoryProbe) else identity
@@ -73,36 +74,40 @@ def bounded_probe[T](probe: Callable[[], T], timeout: float, *, key: Hashable | 
                 break
             _probes.wait(remaining)
         _in_flight[identity] = False
-    reply: Future[T] = Future()
 
-    def forget() -> None:
-        with _probes:
-            del _in_flight[identity]
-            _probes.notify_all()
+    disarmed = False
 
     def worker() -> None:
+        # A late bootstrap after start() was interrupted before ident was
+        # published must not run the probe or clear a successor's reservation.
+        with _probes:
+            if disarmed:
+                return
         try:
             reply.set_result(probe())
-        except Exception as exc:  # noqa: BLE001 - propagate to the controller thread
+        except BaseException as exc:  # noqa: BLE001 - propagate to the controller thread
             reply.set_exception(exc)
         finally:
-            forget()
+            with _probes:
+                del _in_flight[identity]
+                _probes.notify_all()
 
     thread = None
     try:
         thread = threading.Thread(target=copy_context().run, args=(worker,), daemon=True)
         thread.start()
-    except Exception:
-        # A started worker owns the slot, even if start() reports a late failure.
-        if thread is None or thread.ident is None:
-            forget()
-        raise
-    if not wait([reply], timeout=max(0, deadline - monotonic())).done:
+        if not wait([reply], timeout=max(0, deadline - monotonic())).done:
+            raise ProbeExpired
+    except BaseException:
         with _probes:
-            if not reply.done() and identity in _in_flight:
+            if thread is None or thread.ident is None:
+                disarmed = True
+                del _in_flight[identity]
+            elif not reply.done():
+                # Block both kinds of inventory until the abandoned worker exits.
                 _in_flight[identity] = True
-                _probes.notify_all()
-        raise ProbeExpired
+            _probes.notify_all()
+        raise
     return reply.result()
 
 
@@ -135,9 +140,11 @@ def renewal_pending(root: Path, row: Json) -> bool:
     return bool(pending_bindings(root, row))
 
 
-def pending_bindings(root: Path, row: Json) -> frozenset[str]:
-    task = (root, row["device_lease_id"], row["generation"])
+def pending_bindings(root: Path, row: Json | None = None) -> frozenset[str]:
     with _renewal_lock:
+        if row is None:
+            return frozenset(binding[3] for binding in _renewing if binding[0] == root)
+        task = (root, row["device_lease_id"], row["generation"])
         return frozenset(binding[3] for binding in _renewing if binding[:3] == task)
 
 

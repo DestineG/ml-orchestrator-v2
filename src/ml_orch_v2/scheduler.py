@@ -144,6 +144,7 @@ class _Round:
     reclaim: str | None
     busy: bool
     rejected: BudgetExceeded | None = None
+    warm_candidates: list[Candidate] = field(default_factory=list)
     inspected_balances: dict[planning.Wallet, float | None] = field(default_factory=dict)
     skipped_accounts: set[tuple[str, str]] = field(default_factory=set)
     preflighted_caps: set[ComputeCapabilities] = field(default_factory=set)
@@ -568,8 +569,6 @@ class SchedulerMixin(MasterContext):
             reclaim = self.db.one(TASK, parent)["device_lease_id"]
         state = _Round(wallet_revisions, reclaim, busy)
         candidates = self._candidates(grant, spec_for_round, offers, reuse_device, state=state)
-        if not reuse_device:
-            self._order_round(q, grant, candidates)
         self._try_candidates(q, grant, files, spec, spec_for_round, candidates, state)
 
     def _order_round(self, q: Json, grant: Json, candidates: list[Candidate]) -> None:
@@ -598,17 +597,28 @@ class SchedulerMixin(MasterContext):
         candidates: list[Candidate],
         state: _Round,
     ) -> None:
-        probe_profile = (
-            "long_poll"
-            if any(
-                device is None
-                and getattr(self.compute[offer.provider_id], "probe_profile", "exponential")
-                == "long_poll"
-                for offer, device, _ in candidates
-            )
-            else "exponential"
-        )
         unavailable: dict[planning.Wallet, planning.WalletUnavailable] = {}
+        state.warm_candidates = [item for item in candidates if item[1] is not None]
+        if state.warm_candidates:
+            with closing(self.db.connect()) as c:
+                unavailable = planning.unavailable_wallets(
+                    c,
+                    q["grant_id"],
+                    self.clock(),
+                    state.warm_candidates,
+                    self.compute,
+                    explicit=q["reuse_device"],
+                )
+            if unavailable and q["reuse_device"]:
+                raise next(iter(unavailable.values()))
+            candidates = [item for item in candidates if planning.wallet(item[0]) not in unavailable]
+        if not q["reuse_device"]:
+            self._order_round(q, grant, candidates)
+        long_poll = any(
+            device is None
+            and getattr(self.compute[offer.provider_id], "probe_profile", "exponential") == "long_poll"
+            for offer, device, _ in candidates
+        )
         for index, choice in enumerate(candidates):
             quoted, device, _ = choice
             if planning.wallet(quoted) in unavailable:
@@ -653,7 +663,7 @@ class SchedulerMixin(MasterContext):
                 if isinstance(state.rejected, ConcurrencyLimit)
                 else "CAPACITY_UNAVAILABLE",
                 busy=True,
-                probe_profile=probe_profile,
+                probe_profile="long_poll" if long_poll else "exponential",
             )
             return
         if unavailable:
@@ -919,6 +929,17 @@ class SchedulerMixin(MasterContext):
                     raise ConcurrencyLimit("predecessor cleanup pending")
             if g["status"] != "active" or (g["expires_at"] is not None and now >= g["expires_at"]):
                 raise OrchError("inactive grant")
+            unavailable = planning.unavailable_wallets(
+                c,
+                grant_id,
+                now,
+                state.warm_candidates,
+                self.compute,
+                explicit=q["reuse_device"],
+                selected=offer,
+            )
+            if unavailable:
+                raise next(iter(unavailable.values()))
             window = _Window(now, stop, deadline)
             slot: _Device | Literal["skip", "limit"]
             if device is not None:
@@ -1326,7 +1347,9 @@ class SchedulerMixin(MasterContext):
     def _extension_offer(self, lease: Json) -> Offer:
         # Some adapters return their own hardware description on activation.
         # The reservation retains the committed rate and contributing targets.
-        requested = planning.reserved_offer(lease["spec_requested_json"], self.compute)
+        requested = planning.reserved_offer(
+            lease["spec_requested_json"], self.compute, lease["spec_actual_json"]
+        )
         current = replace(
             Offer(**json.loads(lease["spec_actual_json"])),
             rate_per_hour=lease["rate_per_hour"],
@@ -1406,17 +1429,25 @@ class SchedulerMixin(MasterContext):
         if request_key is not None:
             raise OrchError("extension keys require acquire_timeout_s")
         assert seconds is not None
+        self._extend_device(run, seconds, _auto_extend_cap)
+
+    def _extend_device(self, run: str, seconds: float, cap: tuple[float, float] | None) -> None:
         if self._unbound(run):
             raise StaleLease()
         t = self.db.one(TASK, run)
         lease = self.db.one(DEV, t["device_lease_id"])
         if not lease["spec_actual_json"]:
             raise StaleLease()
-        if not policy(self.db.one(GRANT, t["grant_id"])).allow_extension:
+        grant = self.db.one(GRANT, t["grant_id"])
+        if not policy(grant).allow_extension:
             raise OrchError("grant forbids extension")
-        current = self._extension_offer(lease)
+        offer = self._extension_offer(lease)
         needs = TaskSpec.parse(json.loads(t["spec_json"])).needs
-        with self._wallets.transaction(self.compute, needs, current) as (c, quote):
+        allowed = set(json.loads(grant["allowed_compute_json"]))
+        with self._wallets.transaction(self.compute, needs, offer, allowed_compute=allowed) as (
+            c,
+            quote,
+        ):
             t = c.execute(TASK, (run,)).fetchone()
             # Another attempt could have switched wallets during the quote.
             if (
@@ -1440,7 +1471,7 @@ class SchedulerMixin(MasterContext):
                 or not math.isfinite(seconds)
             ):
                 raise StaleLease()
-            step, used_auto = self._extension_step(c, run, d, g, seconds, _auto_extend_cap)
+            step, used_auto = self._extension_step(c, run, d, g, seconds, cap)
             if step <= 0:
                 return
             policy(g).check_duration(d["stop_by"] + step - d["created_at"])
@@ -1455,7 +1486,7 @@ class SchedulerMixin(MasterContext):
             c.execute(
                 "UPDATE task_leases SET deadline_changed=1 WHERE task_lease_id=?", (t["task_lease_id"],)
             )
-            if _auto_extend_cap is not None:
+            if cap is not None:
                 c.execute(
                     """INSERT INTO events(ts,grant_id,run_id,device_lease_id,task_lease_id,generation,event_type,payload_json)
                     VALUES(?,?,?,?,?,?,'auto_extended',?)""",

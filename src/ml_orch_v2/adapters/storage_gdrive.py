@@ -10,7 +10,7 @@ import re
 import subprocess
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from copy import copy
@@ -35,12 +35,13 @@ from ..protocols import (
 from ..types import ComputeCapabilities, Json, ObjectMeta, ReadOnlyViolationError
 from .remote import slot_lock
 
-_pending_credentials = ContextVar[frozenset[str]]("pending_drive_credentials", default=frozenset())
+type PendingBindings = Callable[[], frozenset[str]]
+_pending_credentials = ContextVar[PendingBindings | None]("pending_drive_credentials", default=None)
 
 
 @contextmanager
-def drive_observation(pending: frozenset[str]) -> Iterator[None]:
-    """Use cached credentials for bindings still renewing after the foreground wait."""
+def drive_observation(pending: PendingBindings) -> Iterator[None]:
+    """Check live binding reservations, including renewals started during metadata I/O."""
     token = _pending_credentials.set(pending)
     try:
         yield
@@ -170,6 +171,7 @@ class RcloneTransport:
 
 class GDriveAdapter(Service):
     driver = "gdrive"
+    _pending: PendingBindings | None = None
 
     def __init__(
         self,
@@ -242,30 +244,48 @@ class GDriveAdapter(Service):
     def token_expires_at(self) -> float:
         return self.expiry(self.remote)
 
+    def for_observation(self) -> "GDriveAdapter":
+        # Deadline recovery passes this service to a detached reader. Carry
+        # the lookup across that thread boundary while sharing the token cache.
+        pending = _pending_credentials.get()
+        if pending is None:
+            return self
+        reader = copy(self)
+        reader._pending = pending
+        return reader
+
     def _cached_token(self, remote: str, min_ttl: float) -> str | None:
         with self._lock:
             if self.expiry(remote) > time.time() + min_ttl:
                 return self._tokens[remote][0]
-        pending = _pending_credentials.get()
-        if self.storage_id in pending or f"{self.storage_id}:{remote}" in pending:
-            raise TimeoutError("Drive credential renewal pending")
+        if current := self._pending or _pending_credentials.get():
+            pending = current()
+            if self.storage_id in pending or f"{self.storage_id}:{remote}" in pending:
+                raise TimeoutError("Drive credential renewal pending")
         return None
 
     def token(self, remote: str = "", min_ttl: float = 60) -> str:
         remote = remote or self.remote
         return self._cached_token(remote, min_ttl) or self.refresh_token(remote)
 
+    def _metadata_read(self, uri: str, *flags: str) -> bytes:
+        # rclone may initiate OAuth on any metadata read, including retries.
+        path = self.path(uri)
+        if self._pending or _pending_credentials.get():
+            self._cached_token(urlsplit(uri).netloc, 60)
+        return self.transport.call("lsjson", *flags, path)
+
     @retry_api
     def exists(self, uri: str) -> bool:
         try:
-            row = json.loads(self.transport.call("lsjson", "--stat", self.path(uri)))
+            row = json.loads(self._metadata_read(uri, "--stat"))
             return not bool(row.get("IsDir"))
         except RemoteObjectNotFoundError:
             return False
 
     @retry_api
     def stat(self, uri: str) -> ObjectMeta:
-        row = json.loads(self.transport.call("lsjson", "--stat", "--hash", self.path(uri)))
+        row = json.loads(self._metadata_read(uri, "--stat", "--hash"))
         return self.metadata(uri, row)
 
     @staticmethod
@@ -279,9 +299,7 @@ class GDriveAdapter(Service):
 
     @retry_api
     def list_tree(self, root_uri: str) -> list[ObjectMeta]:
-        rows = json.loads(
-            self.transport.call("lsjson", "-R", "--files-only", "--hash", self.path(root_uri))
-        )
+        rows = json.loads(self._metadata_read(root_uri, "-R", "--files-only", "--hash"))
         return [self.metadata(join_uri(root_uri, *r["Path"].split("/")), r) for r in rows]
 
     @retry_write
@@ -377,10 +395,9 @@ class GDriveAdapter(Service):
         )
 
     def read_small(self, uri: str) -> bytes:
-        # rclone metadata can itself try OAuth. Defer the whole read when
-        # this binding has no usable credential and a refresh is in flight.
+        # Defer before entering stat's retry loop if renewal is already pending.
         remote = urlsplit(uri).netloc
-        if _pending_credentials.get():
+        if self._pending or _pending_credentials.get():
             self._cached_token(remote, 60)
         m = self.stat(uri)
         if m.size_bytes >= SMALL:

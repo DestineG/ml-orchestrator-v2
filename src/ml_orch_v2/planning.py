@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from functools import partial
+from time import sleep
 
 from .adapters.compute_autodl import AutoDLAdapter
 from .adapters.compute_colab import ColabAdapter
@@ -100,31 +101,50 @@ class WalletUnavailable(CapacityUnavailable):
     """A required live contributor is missing from this wallet's quote."""
 
 
-def reserved_offer(raw: str, compute: dict[str, ComputeAdapter]) -> Offer:
+def reserved_offer(raw: str, compute: dict[str, ComputeAdapter], actual_raw: str | None = None) -> Offer:
     persisted = json.loads(raw)
     offer = Offer(**persisted)
     provider = compute.get(offer.provider_id)
-    # The old SSH adapter stored its configured estimate directly. A live
-    # provider's historical observation cannot serve as a ledger opening.
     if (
         "wallet_opening_balance" not in persisted
         and "balance_refreshable" not in persisted
         and isinstance(provider, SSHAdapter)
         and not provider.balance_command
     ):
-        return replace(offer, balance_refreshable=False, wallet_opening_balance=offer.account_balance)
+        # Legacy SSH returned its configured estimate on activation. The
+        # requested balance may already include a live sibling's observation.
+        opening = offer.account_balance
+        if actual_raw:
+            actual = json.loads(actual_raw)
+            if (
+                actual.get("provider_id") == offer.provider_id
+                and actual.get("hardware") == offer.hardware
+                and actual.get("billing_unit") == offer.billing_unit
+                and actual.get("billing_account_id") == offer.billing_account_id
+                and not actual.get("balance_refreshable")
+                and actual.get("account_balance") is not None
+            ):
+                opening = actual["account_balance"]
+        return replace(offer, balance_refreshable=False, wallet_opening_balance=opening)
     return offer
+
+
+def _missing_source(
+    quote: Offer, required: set[str], compute: dict[str, ComputeAdapter]
+) -> WalletUnavailable | None:
+    if required.difference(compute):
+        return WalletUnavailable("wallet provider unavailable")
+    if required.difference(quote.wallet_live_providers):
+        return WalletUnavailable("wallet quote withdrawn")
+    return None
 
 
 def _committed_quote(
     quote: Offer, previous: Offer, rate: float, compute: dict[str, ComputeAdapter]
 ) -> Offer:
     """Keep the lease's committed rate, opening bound and required live sources."""
-    missing = set(previous.wallet_live_providers).difference(quote.wallet_live_providers)
-    if missing:
-        if missing.difference(compute):
-            raise WalletUnavailable("wallet provider unavailable")
-        raise WalletUnavailable("wallet quote withdrawn")
+    if error := _missing_source(quote, set(previous.wallet_live_providers), compute):
+        raise error
     opening = quote.wallet_opening_balance
     balance = quote.account_balance
     if (prior := previous.wallet_opening_balance) is not None:
@@ -133,26 +153,31 @@ def _committed_quote(
     return replace(quote, rate_per_hour=rate, wallet_opening_balance=opening, account_balance=balance)
 
 
-def _extension_quote(compute: dict[str, ComputeAdapter], needs: HardwareNeeds, offer: Offer) -> Offer:
-    """Include matching targets added since admission, even outside the grant."""
+def _wallet_filter(wallets: set[Wallet], include_static: bool) -> Callable[[Offer], bool]:
+    return lambda o: wallet(o) in wallets and (o.balance_refreshable or include_static)
+
+
+def _extension_quote(
+    compute: dict[str, ComputeAdapter], needs: HardwareNeeds, offer: Offer, allowed_compute: set[str]
+) -> Offer:
+    """Include new live sources even outside the grant, as at admission."""
     key = wallet(offer)
     catalogs = {}
     for name, provider in compute.items():
-        # Only the built-in slot has a fixed wallet. Subclasses may expose a catalog.
-        if type(provider) is LocalProcessCompute:
-            account = provider.billing_account_id or provider.provider_id
-            if (provider.billing_unit, account) != key:
-                continue
-        if not _matches_catalog(provider, lambda o: wallet(o) == key):
+        assigned = name == offer.provider_id
+        if not assigned and type(provider) is LocalProcessCompute:
+            continue
+        contributes = _wallet_filter({key}, assigned or name in allowed_compute)
+        if not _matches_catalog(provider, contributes):
             continue
         if isinstance(provider, AutoDLAdapter):
-            rows = provider.fresh_offers(needs, eligible=lambda o: wallet(o) == key)
+            rows = provider.fresh_offers(needs, eligible=contributes)
         else:
             fresh: Callable[[HardwareNeeds], list[Offer]] = getattr(
                 provider, "fresh_offers", provider.offers
             )
             rows = fresh(needs)
-        catalogs[name] = [o for o in rows if o.provider_id == name and wallet(o) == key]
+        catalogs[name] = [o for o in rows if o.provider_id == name and contributes(o)]
     for selected in catalogs.get(offer.provider_id, ()):
         if (
             selected.hardware == offer.hardware
@@ -289,31 +314,33 @@ class WalletQuotes:
         *,
         snapshot: dict[Wallet, int] | None = None,
         fallback: bool = False,
+        allowed_compute: set[str] | None = None,
     ) -> Iterator[tuple[sqlite3.Connection, Offer]]:
         key = wallet(offer)
         extension = snapshot is None
         revision = (snapshot or {}).get(key, 0)
         quote = offer
-        if extension or fallback:
-            with closing(self.db.connect()) as conn:
-                revision = _revision(conn, key)
-            self._observe(key, revision)
         for attempt in range(3):
+            if attempt:
+                # Let concurrent releases settle outside the writer. A revision
+                # read in the previous transaction may already be out of date.
+                sleep(0.01 * attempt)
+            if extension or fallback or attempt:
+                with closing(self.db.connect()) as conn:
+                    revision = _revision(conn, key)
+                self._observe(key, revision)
             if extension and key[0] != "NONE":
                 # Discover outside the writer, after the revision read, on each retry.
-                quote = _extension_quote(compute, needs, quote)
+                assert allowed_compute is not None
+                quote = _extension_quote(compute, needs, quote, allowed_compute)
             elif extension or fallback or attempt:
                 quote = _requote(
                     compute, needs, offer, bypass=bool(revision or attempt), extension=extension
                 )
             with self.db.transaction() as conn:
-                current = _revision(conn, key)
-                if current == revision:
+                if _revision(conn, key) == revision:
                     yield conn, quote
                     return
-            # The writer lock has been released. Its last read fences the retry.
-            revision = current
-            self._observe(key, revision)
         raise CapacityUnavailable("wallet changed repeatedly while checking the balance")
 
 
@@ -497,9 +524,7 @@ def _wallet_siblings(
         if name in catalogs or type(sibling) is LocalProcessCompute:
             continue
 
-        def contributes(o: Offer, include_static: bool = name in providers) -> bool:
-            return wallet(o) in wallets and (o.balance_refreshable or include_static)
-
+        contributes = _wallet_filter(wallets, name in providers)
         if _matches_catalog(sibling, contributes):
             rows = quotes.catalog(sibling, needs, revisions, contributes)
             catalogs[name] = [o for o in rows if contributes(o)]
@@ -587,8 +612,47 @@ def warm_matches(
 
 
 def warm_quote(offer: Offer, lease: sqlite3.Row, compute: dict[str, ComputeAdapter]) -> Offer:
-    previous = reserved_offer(lease["spec_requested_json"], compute)
+    previous = reserved_offer(lease["spec_requested_json"], compute, lease["spec_actual_json"])
     return _committed_quote(offer, previous, lease["rate_per_hour"], compute)
+
+
+def unavailable_wallets(
+    c: sqlite3.Connection,
+    grant_id: str,
+    now: float,
+    candidates: list[Candidate],
+    compute: dict[str, ComputeAdapter],
+    *,
+    explicit: str | None = None,
+    selected: Offer | None = None,
+) -> dict[Wallet, WalletUnavailable]:
+    """Check all inspected warm generations before ranking, then the selected wallet under lock."""
+    warm = {
+        (device, generation): offer
+        for offer, device, generation in candidates
+        if device is not None and (selected is None or wallet(offer) == wallet(selected))
+    }
+    unavailable: dict[Wallet, WalletUnavailable] = {}
+    if not warm:
+        return unavailable
+    # An explicit request probes only one device. Its siblings still contribute
+    # required sources to the same wallet without any extra provider calls.
+    requested = next(iter(warm.values())) if explicit else None
+    if target := selected or requested:
+        rows = c.execute(
+            WARM + f" AND d.billing_unit=? AND {_ACCOUNT}=?",
+            (grant_id, now, now, *wallet(target)),
+        )
+    else:
+        rows = c.execute(WARM, (grant_id, now, now))
+    for row in rows:
+        offer = warm.get((row["device_lease_id"], row["generation"]), requested)
+        if offer is None:
+            continue
+        required = json.loads(row["spec_requested_json"]).get("wallet_live_providers", ())
+        if error := _missing_source(selected or offer, set(required), compute):
+            unavailable[wallet(offer)] = error
+    return unavailable
 
 
 def warm_delta(grant: sqlite3.Row, lease: sqlite3.Row, target: float, can_extend: bool) -> float | None:
@@ -614,11 +678,11 @@ def admissible(
 ) -> list[Offer]:
     grant_id = live["grant_id"]
     eligible: list[Offer] = []
-    unavailable: dict[Wallet, WalletUnavailable] = {}
     rejected = None
     now = clock()
     if live["status"] != "active" or (live["expires_at"] is not None and now >= live["expires_at"]):
         raise OrchError("inactive grant")
+    unavailable = unavailable_wallets(c, grant_id, now, candidates, compute)
     for offer, device, generation in candidates:
         if wallet(offer) in unavailable:
             continue
@@ -650,8 +714,6 @@ def admissible(
                 offer = warm_quote(offer, warm_row, compute)
                 delta = extra
             admit(c, live, offer, delta, now=clock())
-        except WalletUnavailable as exc:
-            unavailable[wallet(offer)] = exc
         except BudgetExceeded as exc:
             rejected = exc
         else:

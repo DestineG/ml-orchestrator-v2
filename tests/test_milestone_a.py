@@ -243,6 +243,9 @@ def test_linux_bootstrap_replay_and_dead_fence(tmp_path, monkeypatch):
     plan = spec.access_plan["stores"][0]
     plan.pop("access_token")
     plan["namespace"] = root + "/outputs"
+    # Exercise replay after the local claim, as in SSHAdapter.ensure().
+    (slot / "task").write_text(spec.fence)
+    (ssh.root / "owner").write_text(spec.fence)
     monkeypatch.setattr(remote.time, "sleep", lambda _: None)
     ssh.start(slot, spec, time.time() + 60)
     monkeypatch.undo()

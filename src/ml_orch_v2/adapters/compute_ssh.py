@@ -122,6 +122,8 @@ def _release_mode(offer: Offer, lifecycle: str, mode: str, power: bool, stop: bo
 
 
 class SSHAdapter(DetachedLease):
+    exclusive_slot = True
+
     def __init__(
         self,
         host: str,
@@ -274,12 +276,14 @@ class SSHAdapter(DetachedLease):
             }
         )
 
-    def _matches_policy(self, d: Path) -> bool:
+    def _matches_policy(self, d: Path, *, allow_legacy: bool = True) -> bool:
         try:
             return (d / "policy.json").read_text() == self._policy
         except FileNotFoundError:
             # Pre-upgrade leases never authorized power management.
-            return not (self.power_on_command or self.stop_command or (d / "1/powering_on").exists())
+            return allow_legacy and not (
+                self.power_on_command or self.stop_command or (d / "1/powering_on").exists()
+            )
 
     def connection(self, did: str) -> tuple[list[str], str]:
         if not self._matches_policy(lease(self.root, did)):
@@ -353,7 +357,9 @@ class SSHAdapter(DetachedLease):
                 (slot / "uncertain").touch()
                 raise PendingVerify(d.name, detail=redact(f"{type(exc).__name__}: {exc}")[:512]) from exc
         with slot_lock(self.root):
-            if owner.exists() and owner.read_text().split(":")[0] != d.name:
+            if (owner.exists() and owner.read_text().partition(":")[0] != d.name) or any(
+                self._unresolved(other) for other in self.root.iterdir() if other != d and other.is_dir()
+            ):
                 (slot / "pending").unlink(missing_ok=True)
                 (slot / "rejected").touch()
                 raise CapacityBusy("GPU slot occupied")
@@ -426,10 +432,23 @@ class SSHAdapter(DetachedLease):
     ) -> None:
         # A crash after dispatch may leave neither an ACK nor an exception.
         # A claim or completed preflight alone does not establish dispatch.
+        d = slot.parent
         try:
-            write_marker(slot / _DISPATCH, "")
+            with slot_lock(d), slot_lock(self.root):
+                # Storage binding and tunnel setup run without the owner lock.
+                # Only the current generation may turn its claim into dispatch.
+                if (
+                    not self._matches_policy(d, allow_legacy=slot.name != "1")
+                    or slots(self.root, d.name) != [slot]
+                    or (slot / "task").read_text() != spec.fence
+                    or (self.root / "owner").read_text() != spec.fence
+                    or (slot / "aborted").exists()
+                    or (d / "release").exists()
+                ):
+                    raise BootstrapFailed("SSH bootstrap ownership changed")
+                write_marker(slot / _DISPATCH, "")
         except OSError as exc:
-            raise BootstrapFailed(f"SSH dispatch marker failed ({type(exc).__name__})") from None
+            raise BootstrapFailed(f"SSH dispatch preflight failed ({type(exc).__name__})") from None
         try:
             super().start(slot, spec, stop_by, gpus, create_by=create_by, cancelled=cancelled)
         except (ControlNotStarted, BootstrapFailed):
@@ -545,15 +564,22 @@ class SSHAdapter(DetachedLease):
     def _has_started(d: Path) -> bool:
         # Acknowledged shutdown can precede both supervisor activation and
         # provider STOPPED. Keep this distinct from a never-powered claim.
-        markers = ("powering_on", "active", "stop_sent")
-        return any((d / "1" / name).exists() for name in markers) or any(d.glob(f"*/{_DISPATCH}"))
+        # Check intent before its replacement, so promotion to active cannot
+        # slip between the two reads during a concurrent ownership scan.
+        markers = (_DISPATCH, "active", "powering_on", "ready", "reached", "stop_sent")
+        return any(
+            (slot / name).exists() for slot in d.iterdir() if slot.name.isdecimal() for name in markers
+        )
+
+    def _unresolved(self, d: Path) -> bool:
+        return not (d / "released").exists() and (
+            self._has_started(d) or self._tunnels.has_evidence(d) or any(d.glob("*/uncertain"))
+        )
 
     def _release_unowned(self, d: Path, backend_ref: str | None) -> ReleaseResult:
         # Release can win between claim() and acquisition of the GPU slot.
         first = d / "1"
-        if not (d / "released").exists() and (
-            self._has_started(d) or self._tunnels.has_evidence(d) or any(d.glob("*/uncertain"))
-        ):
+        if self._unresolved(d):
             return ReleaseResult(False, warning="SSH lease owner mismatch")
         if first.exists():
             (d / "released").touch()

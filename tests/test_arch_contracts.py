@@ -85,7 +85,15 @@ def test_orchestration_function_limits() -> None:
         branch = isinstance(node, (ast.If, ast.For, ast.While, ast.With, ast.Try, ast.Match))
         return int(branch) + max((depth(child) for child in ast.iter_child_nodes(node)), default=0)
 
-    for module in (*CONTROLLER, compute_ssh, compute_autodl, autodl_client, autodl_images, _transport):
+    for module in (
+        *CONTROLLER,
+        _master_context,
+        compute_ssh,
+        compute_autodl,
+        autodl_client,
+        autodl_images,
+        _transport,
+    ):
         tree = ast.parse(inspect.getsource(module))
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):

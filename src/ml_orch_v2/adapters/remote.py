@@ -16,7 +16,7 @@ from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 from urllib.parse import urlsplit
 
 from ..agent.node_agent import lock_agent, redact
@@ -32,6 +32,9 @@ from ..types import (
 )
 from . import _process, health
 from .compute_local import AGENT, control
+
+if TYPE_CHECKING:
+    from ._transport import ReverseTunnelManager
 
 
 def validate_number(name: str, value: object, *, allow_zero: bool = False) -> None:
@@ -457,6 +460,7 @@ def bootstrap(
     *,
     remote_root: str = "~/.ml-orch-v2",
     create_by: float | None = None,
+    forwarded_hosts: tuple[str, ...] = (),
 ) -> str:
     return f"""import os,sys,time,fcntl,subprocess
 from pathlib import Path
@@ -493,6 +497,10 @@ fence.write_text({spec.fence!r})
 (slot/'launching').touch()
 r,w=os.pipe()
 null=subprocess.DEVNULL
+forwarded={forwarded_hosts!r}
+if forwarded:
+    prior=(os.environ.get('NO_PROXY'),os.environ.get('no_proxy'))
+    os.environ['NO_PROXY']=os.environ['no_proxy']=','.join(filter(None,(*prior,*forwarded)))
 try: boot=(slot/"agent_boot.log").open("ab")
 except OSError: boot=open(os.devnull,"ab")
 with boot:
@@ -685,11 +693,24 @@ class DetachedLease:
             if int(slot.name) == 1 and self.remote.startup_timeout_s > 0
             else None
         )
+        # AutoDL always sets up forwards. SSH targets opt in and Colab has no tunnel manager.
+        tunnels: ReverseTunnelManager | None = getattr(self, "_tunnels", None)
+        forwarded = (
+            tunnels.proxy_bypass_hosts(spec.access_plan)
+            if tunnels is not None and getattr(self, "reverse_tunnel", True)
+            else ()
+        )
         try:
             self.execute(
                 did,
                 bootstrap(
-                    slot, spec, stop_by, gpus, remote_root=self.remote.remote_root, create_by=create_by
+                    slot,
+                    spec,
+                    stop_by,
+                    gpus,
+                    remote_root=self.remote.remote_root,
+                    create_by=create_by,
+                    forwarded_hosts=forwarded,
                 ),
                 cancelled=cancelled,
                 retry=True,

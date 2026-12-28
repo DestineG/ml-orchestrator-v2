@@ -3,6 +3,7 @@
 import json
 import subprocess
 import threading
+from concurrent.futures import Future
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -90,7 +91,7 @@ def test_confirmed_bootstrap_clears_dispatch(tmp_path: Path, lost_ack: bool) -> 
 
 @pytest.mark.parametrize("delivered", [False, True])
 @pytest.mark.parametrize("error", [KeyboardInterrupt, SystemExit])
-def test_interrupted_join_retains_launch_until_late_cleanup(
+def test_interrupted_result_wait_retains_launch_until_late_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delivered: bool, error: type[BaseException]
 ) -> None:
     entered, unblock = threading.Event(), threading.Event()
@@ -98,7 +99,13 @@ def test_interrupted_join_retains_launch_until_late_cleanup(
     workers: list[threading.Thread] = []
     proc = Mock(pid=55, stdout=None, stderr=None)
     proc.poll.return_value = None
-    join = threading.Thread.join
+    wait = Future.exception
+    start = threading.Thread.start
+
+    def start_once(worker: threading.Thread) -> None:
+        if workers:
+            raise RuntimeError("cannot start a replacement worker")
+        start(worker)
 
     def spawn(argv: list[str]) -> subprocess.Popen[bytes]:
         workers.append(threading.current_thread())
@@ -106,12 +113,17 @@ def test_interrupted_join_retains_launch_until_late_cleanup(
         assert unblock.wait(6)
         return proc
 
-    def interrupt(worker: threading.Thread, timeout: float) -> None:
+    def interrupt(
+        result: Future[subprocess.Popen[bytes]], timeout: float | None = None
+    ) -> BaseException | None:
+        if timeout is None:
+            return wait(result)
         assert entered.wait(2)
         if delivered:
             unblock.set()
-            join(worker, 2)
-            assert not worker.is_alive()
+            # The launch has returned, but its worker still owns the handle
+            # until the caller acknowledges receipt.
+            assert wait(result, 2) is None and result.result() is proc
         raise error
 
     def terminate() -> None:
@@ -128,7 +140,8 @@ def test_interrupted_join_retains_launch_until_late_cleanup(
     pending = tmp_path / "tunnel_pending.json"
     try:
         with monkeypatch.context() as patch, pytest.raises(error):
-            patch.setattr(threading.Thread, "join", interrupt)
+            patch.setattr(threading.Thread, "start", start_once)
+            patch.setattr(Future, "exception", interrupt)
             manager.ensure(tmp_path, "lab", 22, (7100,))
         assert pending.exists()
         unblock.set()
@@ -143,6 +156,7 @@ def test_interrupted_join_retains_launch_until_late_cleanup(
             worker.join(2)
     proc.terminate.assert_called_once()
     proc.wait.assert_called_once()
+    assert workers[0] is workers[1] and not workers[0].is_alive()
     assert not pending.exists() and not (tmp_path / "tunnel.json").exists()
     peer.stop_locked(tmp_path)
     signal.assert_not_called()

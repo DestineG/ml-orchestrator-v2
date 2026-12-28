@@ -602,9 +602,11 @@ class ReconcilerMixin(MasterContext):
         # Evidence probes may block on storage. Confirm outstanding paid releases first.
         now = scan.clock()
         allow_io = not any(d["release_requested"] and scan.paid_deadline(d, now) for d in self.leases())
-        recover_deadlines(self.db, self.storage, self.diag, allow_io=allow_io)
-        if allow_io:
-            prune_checkpoints(self.db, self.storage)
+        # Recovery and checkpoint cleanup scan multiple tasks in this registry.
+        with drive_observation(lambda: pending_bindings(self.root)):
+            recover_deadlines(self.db, self.storage, self.diag, allow_io=allow_io)
+            if allow_io:
+                prune_checkpoints(self.db, self.storage)
 
         self._dispatch_due(scan.clock(), dispatch_due)
 
@@ -702,7 +704,7 @@ class ReconcilerMixin(MasterContext):
         try:
             with (
                 self.diag.scope(device=did, generation=gen),
-                drive_observation(pending_bindings(self.root, d)),
+                drive_observation(lambda: pending_bindings(self.root, d)),
             ):
                 terminal = bool(verification and verification[0]["receipt_ref"]) or scan.sync(
                     self.db, self.storage, d, self.diag, clock=scan.clock
@@ -925,9 +927,9 @@ class ReconcilerMixin(MasterContext):
             self.finish(d, "lost", now, heartbeat_cutoff=now - timeout)
         else:
             # A very fast agent can exit between the storage and inventory reads.
-            terminal = scan.sync(self.db, self.storage, d, self.diag, clock=scan.clock)
-            if not self._release_if_due(scan, d):
-                self.finish(d, "finished" if terminal else item.state, scan.clock())
+            latest = self._storage_evidence(scan, d)
+            if not self._release_if_due(scan, d) and not latest.failed:
+                self.finish(d, "finished" if latest.terminal else item.state, scan.clock())
 
     def _lease_poll_delay(self, d: Json, now: float) -> float:
         if d["release_requested"]:

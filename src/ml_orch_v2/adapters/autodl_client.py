@@ -18,7 +18,14 @@ from urllib.parse import quote, urlsplit
 from ..agent import node_agent
 from ..agent.node_agent import redact
 from ..diagnostics import span
-from ..types import BalanceBelowFloor, CapacityBusy, Json, OrchError, ProviderAuthError
+from ..types import (
+    BalanceBelowFloor,
+    CapacityBusy,
+    CapacityUnavailable,
+    Json,
+    OrchError,
+    ProviderAuthError,
+)
 from ._transport import HOST_RE
 from .remote import validate_number
 
@@ -262,13 +269,9 @@ class ProvisionTimeout:
     """Only the last deadline check before dispatch publishes a fresh visibility window."""
 
     remaining: Callable[[], float]
-    refresh: Callable[[], None]
+    dispatch: Callable[[], float]
 
     def __call__(self) -> float:
-        return self.remaining()
-
-    def dispatch(self) -> float:
-        self.refresh()
         return self.remaining()
 
 
@@ -289,47 +292,54 @@ def request(
             yield resp
         return
 
-    deadline = time.monotonic() + timeout
-    if (outer := node_agent.HTTP_DEADLINE.get()) is not None:
-        deadline = min(deadline, outer)
-    node_agent.check_checkpoint()
-    u = urlsplit(url)
-    if u.scheme not in ("http", "https"):
-        raise ValueError("invalid AutoDL URL")
-    proxy = node_agent._resolve_proxy(u.scheme, u.hostname, proxy_mode)
-    client = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
-    target = (u.path or "/") + ("?" + u.query if u.query else "")
-    host = u.netloc
-    if proxy:
-        host = urlsplit(proxy if "://" in proxy else "http://" + proxy).netloc
-        if u.scheme == "http":
-            target = url
+    sent = False
+    try:
+        deadline = time.monotonic() + timeout
+        if (outer := node_agent.HTTP_DEADLINE.get()) is not None:
+            deadline = min(deadline, outer)
+        node_agent.check_checkpoint()
+        u = urlsplit(url)
+        if u.scheme not in ("http", "https"):
+            raise ValueError("invalid AutoDL URL")
+        proxy = node_agent._resolve_proxy(u.scheme, u.hostname, proxy_mode)
+        client = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+        target = (u.path or "/") + ("?" + u.query if u.query else "")
+        host = u.netloc
+        if proxy:
+            host = urlsplit(proxy if "://" in proxy else "http://" + proxy).netloc
+            if u.scheme == "http":
+                target = url
 
-    class TimedResponse(http.client.HTTPResponse):
-        def __init__(self, sock: socket.socket, *args: Any, **kwargs: Any) -> None:
-            super().__init__(sock, *args, **kwargs)
-            node_agent.limit_response(self, deadline, timeout)
+        class TimedResponse(http.client.HTTPResponse):
+            def __init__(self, sock: socket.socket, *args: Any, **kwargs: Any) -> None:
+                super().__init__(sock, *args, **kwargs)
+                node_agent.limit_response(self, deadline, timeout)
 
-    with closing(client(host, timeout=node_agent._time_left(deadline))) as conn:
-        conn.response_class = TimedResponse
-        if proxy and u.scheme == "https":
-            conn.set_tunnel(u.hostname or "", u.port or 443)
-        # The worker may finish DNS, proxy CONNECT and TLS after a release.
-        # Only the caller can refresh the lease intent and send the paid POST.
-        node_agent._connect(conn, deadline)
-        remaining = dispatch()
-        deadline = min(deadline, time.monotonic() + remaining)
-        sock = conn.sock
-        if sock is None:
-            raise OSError("AutoDL connection closed before dispatch")
-        sock.settimeout(node_agent._time_left(deadline))
-        conn.request(method, target, body, headers)
-        sock.settimeout(node_agent._time_left(deadline))
-        with conn.getresponse() as resp:
-            node_agent._time_left(deadline)
-            if not 200 <= resp.status < 300:
-                raise OSError(resp.status, "AutoDL API request failed")
-            yield resp
+        with closing(client(host, timeout=node_agent._time_left(deadline))) as conn:
+            conn.response_class = TimedResponse
+            if proxy and u.scheme == "https":
+                conn.set_tunnel(u.hostname or "", u.port or 443)
+            # Only the caller can refresh intent after DNS, proxy CONNECT and TLS.
+            node_agent._connect(conn, deadline)
+            sock = conn.sock
+            if sock is None:
+                raise OSError("AutoDL connection closed before dispatch")
+            remaining = dispatch()
+            deadline = min(deadline, time.monotonic() + remaining)
+            sock.settimeout(node_agent._time_left(deadline))
+            # A failure inside request() may already have delivered the POST.
+            sent = True
+            conn.request(method, target, body, headers)
+            sock.settimeout(node_agent._time_left(deadline))
+            with conn.getresponse() as resp:
+                node_agent._time_left(deadline)
+                if not 200 <= resp.status < 300:
+                    raise OSError(resp.status, "AutoDL API request failed")
+                yield resp
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        if sent:
+            raise
+        raise CapacityUnavailable("AutoDL connection failed before dispatch") from exc
 
 
 class AutoDLClient:
@@ -378,7 +388,12 @@ class AutoDLClient:
             if transport is not None:
                 payload = transport(method, path, body, eff_timeout)
             else:
-                token = self.token()
+                try:
+                    token = self.token()
+                except (OSError, ValueError) as exc:
+                    if not isinstance(timeout, ProvisionTimeout):
+                        raise
+                    raise ProviderAuthError("AutoDL token unavailable before dispatch") from exc
                 url = self._settings.api_base + path
                 encoded = json.dumps(body).encode("utf-8") if body is not None else b""
                 headers = {

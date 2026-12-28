@@ -472,12 +472,13 @@ class AutoDLAdapter(DetachedLease):
             return InstanceProof("UNKNOWN", warning="AutoDL UUID excluded from management")
         rows = self.list_instances() if inventory is None else inventory
         matches: list[Json] = []
-        gone_uid = ""
+        absent = InstanceProof("ABSENT")
         for row in rows:
             ref = row_uuid(row)
             if ref in self.ignore_instance_uuids:
                 continue
-            gone = str(row.get("status") or "").lower() in GONE_STATUSES
+            status = str(row.get("status") or "").lower()
+            gone = status in GONE_STATUSES
             if not uid and not gone and not row_name(row).strip():
                 return InstanceProof("UNKNOWN", warning="AutoDL instance name missing")
             if uid and ref == uid and not is_managed_row(row, did):
@@ -485,15 +486,15 @@ class AutoDLAdapter(DetachedLease):
             if not is_managed_row(row, did):
                 continue
             if gone:
+                absent = InstanceProof("ABSENT", ref, status)
                 if uid == ref:
-                    return InstanceProof("ABSENT", uid)
-                gone_uid = ref
+                    return absent
             else:
                 matches.append(row)
         if not matches:
             if uid:
                 return self._probe_uuid(uid, did, require_name=True)
-            return InstanceProof("ABSENT", gone_uid)
+            return absent
         if uid:
             matches = [row for row in matches if row_uuid(row) == uid]
         if len(matches) != 1:
@@ -658,22 +659,34 @@ class AutoDLAdapter(DetachedLease):
     ) -> ProvisionTimeout:
         """Re-arm visibility at dispatch, then check the claim after the marker write."""
 
-        def refresh() -> None:
-            nonlocal deadline
-            # Token I/O and connection setup can consume the entire original window.
-            # stop_by forbids a new POST, but cannot prove an earlier POST had no effect.
-            marker = "powering_on" if self.pinned_instance_uuid else "pending"
-            until = min(visibility_limit, time.time() + self.pending_verify_timeout_s)
-            write_marker(slot / marker, str(until))
-            deadline = min(deadline, until)
+        def validate() -> float:
+            cancelled = self._bootstrap_cancelled(slot, fence, deadline)
+            now = time.time()
+            if cancelled or now >= deadline:
+                raise CapacityUnavailable("lease cancelled or expired before AutoDL provisioning")
+            return now
 
         def remaining() -> float:
-            left = 0.0 if self._bootstrap_cancelled(slot, fence, deadline) else deadline - time.time()
-            if left <= 0:
-                raise CapacityUnavailable("lease cancelled or expired before AutoDL provisioning")
-            return min(self.control_timeout_s, left)
+            return min(self.control_timeout_s, deadline - validate())
 
-        return ProvisionTimeout(remaining, refresh)
+        def dispatch() -> float:
+            marker = slot / ("powering_on" if self.pinned_instance_uuid else "pending")
+            window = self.pending_verify_timeout_s
+            start = latest = time.time()
+            while True:
+                until = min(visibility_limit, latest + window)
+                try:
+                    write_marker(marker, str(until))
+                except OSError as exc:
+                    raise CapacityUnavailable("AutoDL intent write failed before dispatch") from exc
+                checked = validate()
+                if until >= min(visibility_limit, checked + window):
+                    return min(self.control_timeout_s, deadline - checked)
+                # Publishing and rechecking the fence can themselves block. Allow
+                # for the measured cost on retry, bounded by the last legal POST.
+                latest = min(deadline, checked + max(0.01, checked - start))
+
+        return ProvisionTimeout(remaining, dispatch)
 
     def _power_on_pinned(
         self, slot: Path, spec: EnsureSpec, uid: str, deadline: float, profile: ImageProfile
@@ -692,6 +705,7 @@ class AutoDLAdapter(DetachedLease):
                     (slot / "rejected").touch()
                     raise CapacityBusy("AutoDL pinned instance occupied")
                 write_marker(owner, spec.fence)
+            timeout = None
             try:
                 snap = self._client.instance_snapshot(uid)
                 if self._bootstrap_cancelled(slot, spec.fence, deadline):
@@ -718,7 +732,7 @@ class AutoDLAdapter(DetachedLease):
                     write_marker(slot / "instance_uuid", uid)
                 return installed
             except (OSError, OrchError) as exc:
-                if isinstance(exc, OSError) and (slot / "powering_on").exists():
+                if isinstance(exc, OSError) and timeout is not None:
                     (slot / "uncertain").touch()
                     raise PendingVerify(uid, detail=redact(str(exc))[:512]) from exc
                 # A read failed before power_on, or the provider explicitly declined it.
@@ -946,12 +960,13 @@ class AutoDLAdapter(DetachedLease):
         d = slot.parent
         try:
             return (
-                transport_cancelled()
-                or (d / "release").exists()
-                or (slot / "aborted").exists()
-                or (slot / "task").read_text(encoding="utf-8") != fence
-                # slots() excludes released devices and selects the latest generation.
+                # Complete potentially slow identity reads before the last
+                # cancellation, release and deadline checks at dispatch.
+                (slot / "task").read_text(encoding="utf-8") != fence
                 or slots(self.root, d.name) != [slot]
+                or (slot / "aborted").exists()
+                or transport_cancelled()
+                or (d / "release").exists()
                 or time.time() >= deadline
             )
         except (OSError, ValueError):
@@ -1057,10 +1072,24 @@ class AutoDLAdapter(DetachedLease):
         except Exception:  # noqa: BLE001 - unknown health
             return HealthResult(False, "UNREACHABLE", checked_at=time.time())
 
+    def _pin_ready_for_inspection(self, owner: str) -> bool:
+        # The initial power_on holds the device lock through rejection or
+        # acknowledgement. Never publish its provisional UUID to inventory.
+        d = lease(self.root, owner)
+        if not (d / "1" / "starting").exists():
+            return True
+        try:
+            with slot_lock(d, timeout=0):
+                return self._owner() == owner
+        except TimeoutError:
+            return False
+
     def inspect(self, device_lease_id: str | None = None) -> list[InspectResult]:
         if self.pinned_instance_uuid:
             owner = self._owner()
             if not owner or device_lease_id not in (None, owner):
+                return []
+            if not self._pin_ready_for_inspection(owner):
                 return []
             device_lease_id = owner
         known = slots(self.root, device_lease_id)
@@ -1258,6 +1287,16 @@ class AutoDLAdapter(DetachedLease):
                 return replace(result, clean=False, warning=warning)
             return result
 
+    def _absence_warning(self, did: str, observed_at: float, status: str = "") -> str | None:
+        if self.pinned_instance_uuid:
+            return "AutoDL pinned instance missing"
+        # An acknowledged UUID can take time to appear in both list and
+        # snapshot. Only an explicit terminal state proves early deletion.
+        first = lease(self.root, did) / "1"
+        if status not in GONE_STATUSES and self._provision_pending(first, observed_at):
+            return "AutoDL creation still pending"
+        return None
+
     def _release_one_instance(self, did: str, instance_uuid: str, status: str) -> str | None:
         """Stop, then optionally destroy, verifying each transition by UUID."""
         if status in GONE_STATUSES:
@@ -1269,17 +1308,19 @@ class AutoDLAdapter(DetachedLease):
         removing = status in ("releasing", "removing")
         if status not in STOPPED_STATUSES and not removing:
             if status not in STOPPING_STATUSES:
+                observed_at = time.time()
                 try:
                     self._power_off(did, instance_uuid, status)
                 except OSError as exc:
                     if not self.pinned_instance_uuid and is_not_found_error(exc):
-                        return None
+                        return self._absence_warning(did, observed_at)
                     raise
             stop_deadline = time.time() + 60.0
             while True:
+                observed_at = time.time()
                 proof = self._probe_uuid(instance_uuid, did)
                 if proof.state == "ABSENT":
-                    return "AutoDL pinned instance disappeared" if self.pinned_instance_uuid else None
+                    return self._absence_warning(did, observed_at, proof.status)
                 if proof.state == "UNKNOWN":
                     return proof.warning
                 if proof.status in STOPPED_STATUSES:
@@ -1294,21 +1335,23 @@ class AutoDLAdapter(DetachedLease):
         if not removing:
             save_wait_deadline = time.time() + min(self.save_image_timeout_s, 180.0)
             while True:
+                observed_at = time.time()
                 try:
                     self._client.release_instance(instance_uuid)
                     break
                 except OSError as exc:
                     if is_not_found_error(exc):
-                        return None
+                        return self._absence_warning(did, observed_at)
                     if is_saving_image_error(exc) and time.time() < save_wait_deadline:
                         time.sleep(3.0)
                         continue
                     raise
         rel_deadline = time.time() + 45.0
         while True:
+            observed_at = time.time()
             proof = self._probe_uuid(instance_uuid, did)
             if proof.state == "ABSENT":
-                return None
+                return self._absence_warning(did, observed_at, proof.status)
             if proof.state == "UNKNOWN":
                 return proof.warning
             if time.time() >= rel_deadline:
@@ -1373,11 +1416,10 @@ class AutoDLAdapter(DetachedLease):
         if proof.state == "UNKNOWN":
             return ReleaseResult(False, warning=proof.warning)
         if proof.state == "ABSENT":
-            if self.pinned_instance_uuid:
-                return ReleaseResult(False, warning="AutoDL pinned instance missing")
-            if not proof.uid and self._provision_pending(first, observed_at):
-                return ReleaseResult(False, warning="AutoDL creation still pending")
+            if warning := self._absence_warning(did, observed_at, proof.status):
+                return ReleaseResult(False, warning=warning)
             never_created = not (proof.uid or backend_ref or any(d.glob("*/active")))
+            (first / "pending").unlink(missing_ok=True)
             (d / "released").touch()
             return ReleaseResult(True, balance=self.snapshot(), never_created=never_created)
 

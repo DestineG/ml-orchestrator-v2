@@ -571,30 +571,52 @@ def _function_scope(args: ast.arguments, scope: dict[str, str]) -> dict[str, str
     return local
 
 
-def _lambda_scope(
-    args: ast.arguments, call: ast.Call, scope: dict[str, str], imports: dict[str, str]
-) -> dict[str, str]:
-    # Defaults and arguments resolve at the call site, even in a class body.
-    # Free variables in the lambda still use the enclosing lexical scope.
-    local = _function_scope(args, scope)
+def _positional_values(values: list[ast.expr]) -> Iterator[ast.expr]:
+    for value in values:
+        if isinstance(value, ast.Starred):
+            assert isinstance(value.value, (ast.Tuple, ast.List)), (
+                f"unresolved lambda unpacking at line {value.lineno}: {ast.unparse(value)}"
+            )
+            yield from _positional_values(value.value.elts)
+        else:
+            yield value
+
+
+def _keyword_values(mapping: ast.expr) -> Iterator[tuple[str, ast.expr]]:
+    assert isinstance(mapping, ast.Dict), f"unresolved lambda unpacking at line {mapping.lineno}"
+    for key, value in zip(mapping.keys, mapping.values, strict=True):
+        if key is None:
+            yield from _keyword_values(value)
+        else:
+            assert isinstance(key, ast.Constant) and isinstance(key.value, str), (
+                f"unresolved lambda keyword at line {key.lineno}"
+            )
+            yield key.value, value
+
+
+def _lambda_bindings(args: ast.arguments, call: ast.Call) -> Iterator[tuple[str | None, ast.expr]]:
+    """Yield expressions in evaluation order, including those captured by *args or **kwargs."""
     positional = [*args.posonlyargs, *args.args]
     defaults = positional[len(positional) - len(args.defaults) :]
-    values = {arg.arg: value for arg, value in zip(defaults, args.defaults, strict=True)}
+    for arg, value in zip(defaults, args.defaults, strict=True):
+        yield arg.arg, value
     for arg, default in zip(args.kwonlyargs, args.kw_defaults, strict=True):
         if default is not None:
-            values[arg.arg] = default
-    for arg, value in zip(positional, call.args, strict=False):
-        if isinstance(value, ast.Starred):
-            break
-        values[arg.arg] = value
+            yield arg.arg, default
+    names = (arg.arg for arg in positional)
+    for value in _positional_values(call.args):
+        yield next(names, None), value
     keyword_names = {arg.arg for arg in (*args.args, *args.kwonlyargs)}
     for kw in call.keywords:
-        if kw.arg is not None and kw.arg in keyword_names:
-            values[kw.arg] = kw.value
-    for name, value in values.items():
-        if isinstance(value, (ast.Name, ast.Attribute)):
-            local[name] = _qualified(value, imports)
-    return local
+        pairs = _keyword_values(kw.value) if kw.arg is None else [(kw.arg, kw.value)]
+        for name, value in pairs:
+            yield name if name in keyword_names else None, value
+
+
+def _alias(value: ast.expr, imports: dict[str, str]) -> str:
+    while isinstance(value, ast.NamedExpr):
+        value = value.value
+    return _qualified(value, imports) if isinstance(value, (ast.Name, ast.Attribute)) else "<local>"
 
 
 def _scoped_nodes(
@@ -616,13 +638,21 @@ def _scoped_nodes(
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
             imports[node.id] = "<local>"
         yield node, imports, active
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Lambda):
-            # Evaluate defaults and call arguments before resolving the immediate body.
+        if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+            bound = _alias(node.value, imports)
+            yield from visit(node.value, imports, active)
+            imports[node.target.id] = bound
+            return
+        if active and isinstance(node, ast.Call) and isinstance(node.func, ast.Lambda):
+            # Capture each binding before a later walrus can rebind its source.
+            # Free variables still see the enclosing scope after argument evaluation.
             function = node.func
-            yield from visit(function.args, imports, active)
-            for argument in (*node.args, *node.keywords):
+            bindings = {}
+            for name, argument in _lambda_bindings(function.args, node):
+                if name is not None:
+                    bindings[name] = _alias(argument, imports)
                 yield from visit(argument, imports, active)
-            local = _lambda_scope(function.args, node, scope, imports)
+            local = _function_scope(function.args, scope) | bindings
             yield from _scoped_nodes([function.body], postponed, local, active)
             return
         if isinstance(node, ast.If) and _qualified(node.test, imports) in {
@@ -956,12 +986,38 @@ def test_python38_rejects_immediate_lambda_before_rebinding(source: str) -> None
         "from importlib import import_module as load\n(lambda load=load: load('ml_orch_v2'))()",
         "import importlib as lib\n(lambda *, load=lib.import_module: load('zoneinfo'))()",
         "from collections import deque as Q\n(lambda **kw: Q[int])(Q=int)",
+        "from collections import deque as Q\n(lambda T: T[int])(*(Q,))",
+        "from collections import deque as Q\n(lambda T: T[int])(*[Q])",
+        'from collections import deque as Q\n(lambda T: T[int])(**{"T": Q})',
+        "from collections import deque as Q\n(lambda T=Q, x=None: T[int])(x=(Q := int))",
+        "from collections import deque as Q\n(lambda T, x: T[int])(Q, (Q := int))",
+        'from collections import deque as Q\n(lambda T, x: T[int])(**{"T": Q, "x": (Q := int)})',
+        "from collections import deque as Q\n(lambda x, T: T[int])((y := Q), y)",
     ],
-    ids=("positional", "keyword", "default", "keyword-only-default", "free-variable"),
+    ids=(
+        "positional",
+        "keyword",
+        "default",
+        "keyword-only-default",
+        "free-variable",
+        "star-tuple",
+        "star-list",
+        "double-star",
+        "captured-default",
+        "earlier-positional",
+        "earlier-keyword",
+        "later-positional",
+    ),
 )
 def test_python38_rejects_immediate_lambda_aliases(source: str) -> None:
     with pytest.raises(AssertionError, match="remote.bootstrap:2"):
         _check_python38("remote.bootstrap", source)
+
+
+@pytest.mark.parametrize("args", ["*values", "**mapping", "**{name: value}"])
+def test_python38_rejects_unresolved_lambda_unpacking(args: str) -> None:
+    with pytest.raises(AssertionError, match="unresolved lambda"):
+        _check_python38("probe", f"(lambda T: T[int])({args})")
 
 
 @pytest.mark.parametrize("source", ["import ml_orch_v2.types", "from . import types"])
@@ -978,6 +1034,10 @@ from collections import deque as Late
 (lambda: Q[int])()
 (lambda Late: Late[int])(Q)
 (lambda T=Late: T[int])(T=Q)
+(lambda T=Late: T[int])(*[Q])
+(lambda T=Late: T[int])(**{"T": Q})
+(lambda T=Q, x=None: T[int])(x=(Q := Late))
+from typing import Deque as Q
 g = lambda Q=Q: (Q[int], Late[int])
 @wrap(Q[int])
 def f(Q: Q[int] = Q[int]) -> Q[int]:
