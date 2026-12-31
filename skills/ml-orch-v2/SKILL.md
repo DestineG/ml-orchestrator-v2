@@ -21,7 +21,7 @@ Use Python 3.12+ on the controller (zero third-party runtime dependencies). The 
 | Backend | Required on controller / target |
 |---|---|
 | Local compute | Target Python / trainer env only (no extra CLI) |
-| Colab (`type = "colab"`) | Installed & authenticated `colab` CLI (`transport = "auto"` or `"cli"`) + recognized SSH key |
+| Colab (`type = "colab"`) | Installed & authenticated `colab` CLI (`google-colab-cli`, `transport = "auto"` or `"cli"`) + recognized SSH key |
 | Google Drive (`type = "gdrive"`) | Authorized local `rclone` (`rclone listremotes`); set proxy env on Windows if needed |
 | SSH (`type = "ssh"`) | OpenSSH `ssh` client with non-interactive key auth |
 | Slurm (`type = "slurm"`) | `sbatch` / `squeue` / `scancel` on the remote Linux submit host (accessed via `ssh`) |
