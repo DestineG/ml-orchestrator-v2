@@ -5,7 +5,28 @@ description: Plan, submit, queue, monitor, resume and release grant-scoped ML jo
 
 # Operate ml-orch-v2
 
-Use Python 3.12+ on the controller. The standalone `node_agent.py` requires Python 3.8+ on workers. Pass `--root PATH` before subcommands to share a private state directory (default `.ml-orch-v2`). Never place cloud credentials in commands, task environments, or workflows. On Windows, JSON arguments accept `@path.json`.
+Use Python 3.12+ on the controller (zero third-party runtime dependencies). The standalone `node_agent.py` requires Python 3.8+ on workers and is shipped automatically. Always pass an **absolute** `--root PATH` before subcommands (one per project/experiment; never place state inside a `skill-hub` install directory). Never place cloud credentials in commands, task environments, or workflows. On Windows, JSON arguments accept `@path.json`.
+
+## Install, verify & prerequisites
+
+- **Install CLI + MCP server** (requires `uv`; fetches Python 3.12+ automatically):
+  ```sh
+  uv tool install "git+https://github.com/DestineG/ml-orchestrator-v2"
+  ml-orch-v2 --help
+  ```
+  Upgrade with `uv tool install --reinstall "git+https://github.com/DestineG/ml-orchestrator-v2"`. If `ml-orch-v2` is not found on `PATH`, run `uv tool update-shell` and reopen the shell.
+- **MCP scoping**: `ml-orch-v2-mcp` binds a single `--root` per process. Configure it only per-workspace (`ml-orch-v2-mcp --root <ABS_PROJECT_PATH>/.ml-orch-v2`), never as a global MCP server.
+- **Backend prerequisites (check on demand via `Get-Command` / `command -v`)**:
+
+| Backend | Required on controller / target |
+|---|---|
+| Local compute | Target Python / trainer env only (no extra CLI) |
+| Colab (`type = "colab"`) | Installed & authenticated `colab` CLI (`transport = "auto"` or `"cli"`) + recognized SSH key |
+| Google Drive (`type = "gdrive"`) | Authorized local `rclone` (`rclone listremotes`); set proxy env on Windows if needed |
+| SSH (`type = "ssh"`) | OpenSSH `ssh` client with non-interactive key auth |
+| Slurm (`type = "slurm"`) | `sbatch` / `squeue` / `scancel` on the remote Linux submit host (accessed via `ssh`) |
+| AutoDL Pro (`type = "autodl"`) | `AUTODL_TOKEN` or `token_file` + registered SSH public key (no extra CLI) |
+| Remote workers | Python 3.8+ (`node_agent.py` is stdlib-only) |
 
 ## Authorization & pre-flight (paid work)
 
@@ -25,10 +46,10 @@ Effective scope is always **`user authorization ∩ Grant hard limits ∩ task c
 ## Lifecycle: submit, queue, monitor & cancel
 
 ```sh
-uv run --project . ml-orch-v2 --json grant create demo
-uv run --project . ml-orch-v2 --json run submit demo '{"command":["python","-c","print(42)"],"duration_s":60}' --key smoke-1
+ml-orch-v2 --root <ABS_ROOT> --json grant create demo
+ml-orch-v2 --root <ABS_ROOT> --json run submit demo '{"command":["python","-c","print(42)"],"duration_s":60}' --key smoke-1
 # Long-job template for a Grant that authorizes store://data/code/repo
-uv run --project . ml-orch-v2 --json run submit GRANT '{"code_root":"store://data/code/repo","command":["python","../code/repo/train.py"],"duration_s":7200,"auto_extend_s":1800,"auto_extend_max_s":7200,"auto_extend_lead_s":300}' --key train-1 --exit-on-deadline-warning
+ml-orch-v2 --root <ABS_ROOT> --json run submit GRANT '{"code_root":"store://data/code/repo","command":["python","../code/repo/train.py"],"duration_s":7200,"auto_extend_s":1800,"auto_extend_max_s":7200,"auto_extend_lead_s":300}' --key train-1 --exit-on-deadline-warning
 ```
 
 `ok: true` only means the CLI/MCP call succeeded. Always inspect `phase`, `task_result`, `reason`, `log_gap`, `recovery_pending`, and `device_released` independently:
@@ -86,7 +107,7 @@ Use `wf create WF GRANT @flow.json --reuse-policy prefer` to supply the default 
 - **AutoDL Pro (#32–#34).** Set `type = "autodl"`, register an SSH public key and configure `token_file` or `AUTODL_TOKEN`. AutoDL always bills in CNY. Use `budgets.CNY` on the Grant and omit `billing_unit` from the target. For Blackwell, choose a CUDA 12.8+ profile with `cuda_v_from >= 128` and `sm_120` support. Use `data_center_list = ["beijingDC2"]` for that center. The private image endpoint is `POST /api/v1/dev/instance/pro/image/private/list`.
 - **Pinned adoption.** Match `shapes` and the installed image, set `pinned_instance_uuid` and use `release_mode = "stop"`. A stopped instance receives `power_on` in GPU mode. Release requires confirmed shutdown and retains the disk. Ephemeral instances default to `"release"`. A successful task may set `save_image_name` to save the system disk. For same-center runs, verify the shared dataset under `/autodl-fs/data` and pass its worker path to the trainer. See the [adoption recipe](references/recipes-and-recovery.md) for sealing boundaries and HTTP reverse forwarding.
 - **Failure evidence.** Consult `trainer_started` and `failure_phase` when `exit_code` is null. Inspect `diagnose RUN --op autodl` for API timing. Check `auto_extend_failed` for a sanitized reason and `remaining_allowance_s`. Both MCP `run_extend` forms bypass blocking waits.
-- **MCP differences**: `uv run --project . ml-orch-v2-mcp --root PATH` (discover exact schemas via `tools/list`). Submission/tick default to `wait: false`; `reconcile` defaults to `dispatch_due: false`; `wf_watch` takes `workflow_id` (and optional `interval`), not `spec`; `run_fetch` writes only a new bare filename under `ROOT/exports/`; `run_stop`, `lease_release`, and `grant_revoke` fence dispatch immediately in SQLite before queued backend cleanup.
+- **MCP differences**: `ml-orch-v2-mcp --root <ABS_ROOT>` (workspace-scoped only; discover exact schemas via `tools/list`). Submission/tick default to `wait: false`; `reconcile` defaults to `dispatch_due: false`; `wf_watch` takes `workflow_id` (and optional `interval`), not `spec`; `run_fetch` writes only a new bare filename under `ROOT/exports/`; `run_stop`, `lease_release`, and `grant_revoke` fence dispatch immediately in SQLite before queued backend cleanup.
 
 ## On-demand references
 

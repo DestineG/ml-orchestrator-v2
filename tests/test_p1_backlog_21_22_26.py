@@ -180,7 +180,7 @@ def test_22_wait_exit_on_deadline_warning_does_not_stop_vm(tmp_path: Path) -> No
 
 
 def test_26_skill_doc_mirrored_and_contains_auto_extend_guidance() -> None:
-    repo_skill = Path(__file__).resolve().parents[1] / "docs" / "SKILL.md"
+    repo_skill = Path(__file__).resolve().parents[1] / "skills" / "ml-orch-v2" / "SKILL.md"
     text = repo_skill.read_text(encoding="utf-8")
     assert "auto_extend_s" in text
     assert "auto_extend_max_s" in text

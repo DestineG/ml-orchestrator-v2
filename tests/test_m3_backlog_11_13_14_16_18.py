@@ -138,8 +138,10 @@ def test_18_deadline_approaching_warning_and_opt_in_auto_extend(tmp_path: Path) 
 
 
 def test_16_skill_md_includes_runtime_issue_md_alignment() -> None:
-    """#16: docs/SKILL.md pre-flight alignment prompts for runtime issue .md logging."""
-    skill_text = (Path(__file__).resolve().parents[1] / "docs" / "SKILL.md").read_text(encoding="utf-8")
+    """#16: skills/ml-orch-v2/SKILL.md pre-flight alignment prompts for runtime issue .md logging."""
+    skill_text = (
+        Path(__file__).resolve().parents[1] / "skills" / "ml-orch-v2" / "SKILL.md"
+    ).read_text(encoding="utf-8")
     assert "fallback_stages" in skill_text
     assert "auto_extend_s" in skill_text
     assert ".md" in skill_text
