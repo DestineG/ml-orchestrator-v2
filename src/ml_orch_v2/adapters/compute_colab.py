@@ -266,7 +266,7 @@ class ColabAdapter(DetachedLease):
                     raise OSError("conflicting Colab sessions reports")
                 expected = int(match[1]) if match[1] is not None else None
                 continue
-            if re.fullmatch(r"(?i)no (?:[\w-]+ )*sessions(?: found)?\.?", line):
+            if re.fullmatch(r"(?i)no (?:[\w-]+ )*sessions(?: found(?: on server)?)?\.?", line):
                 if rows or expected:
                     raise OSError("conflicting Colab sessions reports")
                 expected = 0
